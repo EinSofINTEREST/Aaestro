@@ -286,16 +286,17 @@ the messages, and submits each one as a run. The tab is for operators; a user-ro
 not see it.
 
 **새 세션** at the top creates one. Pick the target kind (`graph` or `agent`) and a name from
-the ready deployments, optionally a deployment (needed only when the same name runs in more
+the ready deployments (a graph target needs a `ready` deployment; an agent target also takes a
+`degraded` one), optionally a deployment (needed only when the same name runs in more
 than one), the required `input_key`, and optionally `history_key` and `result_key` (graph) or
 `reply_key` (agent). Empty optional fields are not sent. After **만들기** the list refreshes
 and the new session opens. When no deployment is ready the form says so and cannot be sent.
 
 The list shows each session's id, target, status, active run and last activity. **보기** opens
 the detail: a summary line and the turns in order — sequence, role, state, time, run id, and
-the text, shown as plain text. A turn the session ignored carries the reason: `followup` (a run
-was active and the message's followup was `ignore`) or `submission` (the run could not be
-submitted).
+the text, shown as plain text. A turn the session ignored carries the reason: `followup` — either
+a run was active and the message's followup was `ignore`, or (on a `steer` turn) the instruction
+could not be delivered to the active run — or `submission` (the run could not be submitted).
 
 Below the turns, write a message and press **보내기**. The **followup** choice — what to do
 with the message when a run is still active — can be chosen only while the session has an
@@ -303,12 +304,15 @@ active run: `new_run` (the default; a new run after the current one), `steer` (a
 for the active run) or `ignore`. Without an active run it is disabled and not sent; the message
 becomes a new run. **세션 닫기** closes the session. After sending or closing, the detail and
 the list refresh. Sending to a session the server already closed shows
-"세션이 닫혔습니다" and the screen switches to the closed state.
+"세션이 닫혔습니다" and the screen switches to the closed state. When the server closed the
+session for being idle and put the message into the session that carries it on, the status line
+says "새 세션 <id> 로 이어졌습니다" and the screen opens that new session.
 
 A failed action stays as a line above the list until the next action or **닫기**; a failed list
 or detail load is cleared by the next successful one. Switching sessions, reconnecting with a
-token, or logging in as another account clears what was on screen, and a slow answer for a
-session that is no longer selected is dropped.
+token, or logging in as another account clears what was on screen (after a token reconnect the
+open tab is drawn again from the new connection), and a slow answer for a session or list that
+is no longer current is dropped.
 
 ### 권한 — who may do what
 

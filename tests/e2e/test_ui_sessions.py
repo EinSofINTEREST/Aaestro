@@ -67,6 +67,10 @@ class Fake:
         self.hold: set[str] = set()  # 이 세션의 상세 조회는 release() 까지 답하지 않는다
         self.held: list = []
         self.closed_on_send: set[str] = set()  # 화면은 open 인데 서버는 이미 닫은 세션
+        self.hold_lists = (
+            0  # 다음 목록 조회 몇 번을 release() 까지 붙잡는다 (그때의 목록으로 답한다)
+        )
+        self.carry_to: dict[str, str] = {}  # 조용히 닫혀 메시지가 이어받은 세션으로 가는 세션
 
     def add(self, sid: str, turns: list[dict] | None = None, **kwargs) -> None:
         self.sessions[sid] = session(sid, **kwargs)
@@ -108,6 +112,10 @@ class Fake:
                 self.sessions[sid]["target"] = body["target"]
                 return answer(self.sessions[sid], 201)
             mine = [s for s in self.sessions.values() if s["owner"] == self.user]
+            if self.hold_lists:
+                self.hold_lists -= 1
+                self.held.append((route, {"sessions": mine}))
+                return None
             return answer({"sessions": mine})
         if path.startswith("/v1/sessions/"):
             parts = path.split("/")
@@ -120,6 +128,9 @@ class Fake:
             if parts[4] == "messages":
                 body = json.loads(req.post_data)
                 self.posts.append((path, body))
+                if sid in self.carry_to:
+                    self.sessions[sid]["status"] = "closed"
+                    sid = self.carry_to[sid]
                 if sid in self.closed_on_send:
                     self.sessions[sid]["status"] = "closed"
                     error = {"code": "GRAPH_006", "message": "session closed"}
@@ -238,17 +249,19 @@ def test_ignored_turn_shows_its_reason_and_text_is_not_html(ui):
             turn(1, XSS, run_id="run-7"),
             turn(2, "중간 응답", role="assistant", run_id="run-7"),
             turn(3, "끼어든 말", state="ignored", ignored_by="followup"),
+            turn(4, "방향 바꿔", role="steer", state="ignored", ignored_by="followup"),
         ],
     )
     open_tab(page)
     view(page, "s-a")
     turns = page.locator("#session-turns li")
-    expect(turns).to_have_count(3)
+    expect(turns).to_have_count(4)
     expect(turns.nth(0)).to_contain_text(XSS)  # 글자 그대로
     expect(page.locator("#session-turns img")).to_have_count(0)
     assert page.evaluate("() => window.__xss") is None
     expect(turns.nth(2)).to_contain_text("무시됨")
-    expect(turns.nth(2)).to_contain_text("followup")
+    expect(turns.nth(2)).to_contain_text("followup (ignore) 대로 무시됨")
+    expect(turns.nth(3)).to_contain_text("진행 중 run 에 지시를 전달하지 못함")
     expect(page.locator("#session-followup")).to_be_enabled()
     folder = Path(os.environ.get("AAESTRO_E2E_SCREENSHOTS", ""))
     if folder.name:
@@ -316,3 +329,71 @@ def test_another_account_sees_nothing_of_the_first(ui):
     expect(page.locator("#session-detail")).to_be_hidden()
     expect(page.locator("#tab-sessions")).not_to_contain_text("alice 의 말")
     expect(page.locator("#tab-sessions")).not_to_contain_text("s-a")
+
+
+def reconnect_with_token(page) -> None:
+    page.click("#token-auth summary")
+    page.fill("#token", "other-token")
+    page.click("#auth button[type=submit]")
+
+
+def test_token_reconnect_clears_and_redraws_the_tab(ui):
+    page, fake, _ = ui
+    fake.add("s-a", turns=[turn(1, "A 의 비밀")])
+    open_tab(page)
+    view(page, "s-a")
+    fake.sessions["s-a"]["owner"] = "bob"  # 새 연결에서는 보이지 않는 세션
+    reconnect_with_token(page)
+    expect(page.locator("#sessions tbody")).to_contain_text("세션이 없습니다")
+    expect(page.locator("#session-detail")).to_be_hidden()
+    expect(page.locator("#tab-sessions")).not_to_contain_text("A 의 비밀")
+    # 재연결 뒤 새 세션 폼도 다시 채워진다
+    expect(page.locator("#session-name")).to_have_value("chat")
+    expect(page.locator("#session-create-button")).to_be_enabled()
+
+
+def test_a_detail_held_across_a_token_reconnect_is_dropped(ui):
+    page, fake, _ = ui
+    fake.add("s-a", turns=[turn(1, "A 의 비밀")])
+    open_tab(page)
+    fake.hold.add("s-a")
+    page.locator("#sessions tbody tr", has_text="s-a").get_by_role("button", name="보기").click()
+    page.wait_for_function("() => document.querySelector('#session-detail-note').textContent")
+    fake.sessions["s-a"]["owner"] = "bob"
+    reconnect_with_token(page)
+    expect(page.locator("#sessions tbody")).to_contain_text("세션이 없습니다")
+    fake.release()
+    page.wait_for_timeout(300)
+    expect(page.locator("#session-detail")).to_be_hidden()
+    expect(page.locator("#tab-sessions")).not_to_contain_text("A 의 비밀")
+
+
+def test_a_late_list_does_not_overwrite_a_newer_one(ui):
+    page, fake, _ = ui
+    fake.add("s-old")
+    fake.hold_lists = 1
+    open_tab(page)  # 첫 목록 조회는 붙잡힌다 (s-old 만 있을 때의 목록)
+    page.wait_for_function("() => document.querySelector('#sessions-note').textContent")
+    del fake.sessions["s-old"]
+    fake.add("s-new")
+    page.click("#tabs button[data-tab=sessions]")  # 두 번째 조회는 바로 답한다
+    expect(page.locator("#sessions tbody")).to_contain_text("s-new")
+    fake.release()
+    page.wait_for_timeout(300)
+    expect(page.locator("#sessions tbody")).to_contain_text("s-new")
+    expect(page.locator("#sessions tbody")).not_to_contain_text("s-old")
+
+
+def test_a_message_to_a_quietly_closed_session_follows_the_carry(ui):
+    page, fake, _ = ui
+    fake.add("s-a")
+    fake.add("s-b")
+    fake.carry_to["s-a"] = "s-b"
+    open_tab(page)
+    view(page, "s-a")
+    page.fill("#session-text", "이어서")
+    page.click("#session-send")
+    expect(page.locator("#status")).to_contain_text("새 세션 s-b 로 이어졌습니다")
+    expect(page.locator("#session-detail-title")).to_have_text("세션 s-b")
+    expect(page.locator("#session-turns")).to_contain_text("이어서")
+    expect(page.locator("#sessions tbody tr", has_text="s-a")).to_contain_text("closed")
