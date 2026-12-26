@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -101,7 +102,10 @@ def _cpu_exceeds(requested: float, limit: float) -> bool:
     부동소수 합은 상한과 같은 합을 넘는 값으로 만든다 (0.1 × 3 = 0.30000000000000004).
     합한 뒤 반올림한다 — Docker 는 컨테이너마다 반올림하므로 나노코어 미만 자릿수에서만 갈린다.
     """
-    return round(requested * 1_000_000_000) > round(limit * 1_000_000_000)
+    scaled, ceiling = requested * 1_000_000_000, limit * 1_000_000_000
+    if math.isinf(scaled) or math.isinf(ceiling):
+        return requested > limit  # 자릿수가 넘치는 선언 — 반올림할 수 없다, 그대로 견준다
+    return round(scaled) > round(ceiling)
 
 
 def _quota_error(message: str, **details: object) -> AaestroError:

@@ -1149,9 +1149,6 @@ class DeploymentManager:
                 },
                 deployer=deployer,
             )
-            # 기동 검사 (`AgentLauncher.admit`) 가 이 배포의 몫을 그 주체에게 센다
-            self._deployers[record.deployment_id] = deployer
-            self._limits[deployer] = limits
             # 이름 점유는 없다 — 컨테이너 · 사이드카 · 포트 · 토큰이 배포마다 따로다 (#476).
             # 배포 id 는 없을 때만 만든다 — 충돌한 기존 기록을 덮지 않는다 (#794).
             # 생성도 기동처럼 추적한다 — 생성을 기다리는 사이 온 해체가 끊고 기다리게 (#825).
@@ -1174,6 +1171,10 @@ class DeploymentManager:
                     retryable=True,  # 다시 보내면 새 id 를 받는다
                     details={"deployment_id": record.deployment_id},
                 )
+            # 기록이 생긴 뒤에 기억한다 — 생성이 실패 · 취소된 id 가 남지 않게. 기동 검사
+            # (`AgentLauncher.admit`) 가 이 배포의 몫을 그 주체에게 센다 (#1109)
+            self._deployers[record.deployment_id] = deployer
+            self._limits[deployer] = limits
         return record, topology, manifests
 
     def _check_deployment_count(self, deployer: str) -> UserLimits | None:

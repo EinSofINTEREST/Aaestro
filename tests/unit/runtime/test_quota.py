@@ -270,3 +270,11 @@ def test_one_byte_past_the_user_memory_ceiling_is_rt_006():
     with pytest.raises(AaestroError) as exc_info:
         check_user_totals(limits, ResourceTotals(memory_bytes=1024**2 + 1))
     assert_rt_006(exc_info)
+
+
+def test_cpu_figure_too_large_to_scale_is_still_compared():
+    # 유한하지만 나노코어로 곱하면 무한대가 되는 선언 — 반올림 예외 대신 초과로 판정한다
+    from aaestro.runtime.quota import _cpu_exceeds
+
+    assert _cpu_exceeds(float("1" + "0" * 300), 2.0) is True
+    assert _cpu_exceeds(2.0, float("1" + "0" * 300)) is False
