@@ -111,7 +111,10 @@ compose 명령은 [site.md](site.md) 2절의 `site()` 함수로 돌린다. `SITE
    c.execute("DROP TRIGGER IF EXISTS memory_entries_no_update")
    c.execute("DROP TRIGGER IF EXISTS memory_tombstones_no_update")
    c.execute("DROP TRIGGER IF EXISTS memory_judgments_no_update")
+   tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
    for t in ("memory_entries", "memory_tombstones", "memory_judgments"):
+       if t not in tables:  # 옛 서비스가 만든 DB 에는 뒤의 두 표가 아직 없다
+           continue
        c.execute(f"UPDATE {t} SET space = 'local:' || ? || substr(space, ?) "
                  "WHERE space LIKE 'local:' || ? || ':%'", (new, len("local:" + old) + 1, old))
    c.execute("UPDATE memory_entries SET agent = ? WHERE agent = ?", (new, old))

@@ -107,6 +107,16 @@ async def run_curation_pass(
     결정 모델이 없거나 답하지 못하면 (unavailable) 판정을 기록하지 않는다 — 다음 회차에 다시
     후보다. 저장된 reject 의 적용은 결정 모델 없이 한다 (이미 내린 판정이다).
 
+    정지는 그 회차 하나에만 걸린다 — 다음 회차는 후보 구성이 달라 비율이 내려가거나 새 판정이
+    ``MIN_RATIO_SAMPLE`` 건 미만이면 다시 기록 · 적용하고, 이미 저장된 reject 는 결정 모델 ·
+    비율 검사 없이 적용한다. 질문이 의심스러우면 호출 쪽이 ``record`` 모드로 돌린다.
+
+    비율 검사가 꺼지는 경우 (알려진 한계): ``max_candidates`` 가 ``MIN_RATIO_SAMPLE`` 보다 작으면
+    ``ValueError`` 다. provider 의 ``max_questions`` 가 그보다 작으면 회차마다 WARN 을 남기고
+    상한만 지킨다 (프로세스에 한 번만 남기려면 모듈 상태가 필요하다 — 07 전역 상태 금지). 큰
+    태그 · 본문으로 ``max_state_chars`` 에 들도록 후보가 10건 미만으로 줄어든 회차도 비율을 보지
+    않는다 — 회차 상한 (``max_deactivations``) 만 지킨다.
+
     shortcut: 저장소를 이벤트 루프에서 직접 부른다 — 루프 등록 단계에서 저장소 worker 스레드로
     옮긴다 (09 Write Path 5).
 
@@ -122,10 +132,13 @@ async def run_curation_pass(
     ):
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise ValueError(f"{name} must be a positive integer")
+    if max_candidates < MIN_RATIO_SAMPLE:
+        # 비율 검사가 영영 돌지 않는 설정이다 — 호출 코드의 오류다
+        raise ValueError(f"max_candidates must be at least {MIN_RATIO_SAMPLE}")
     if question.kind is not QuestionKind.PREDICATE:
         # choice 의 reject 는 uncertain 과 같다 (01) — 비활성화의 근거가 되지 못한다
         raise ValueError("curation question must be a predicate")
-    _expose_halted(metrics, space)
+    _expose_statuses(metrics, space)
     pass_id = str(uuid4())
     context: dict[str, object] = {
         LogField.MEMORY_SPACE: space,
@@ -136,6 +149,13 @@ async def run_curation_pass(
     }
     if decision is not None:
         context[LogField.AGENT] = decision.agent
+        if decision.provider.max_questions < MIN_RATIO_SAMPLE:
+            log.warning(
+                "memory curation reject ratio check is off, provider asks too few questions",
+                **context,
+                max_questions=decision.provider.max_questions,
+                min_sample=MIN_RATIO_SAMPLE,
+            )
     try:
         decisions, candidates, unavailable = await _judge(
             store,
@@ -311,12 +331,16 @@ def _band_fields(bands: Counter[str]) -> dict[str, int]:
     return {band.value: bands[band] for band in Band}
 
 
-def _expose_halted(metrics: Metrics | None, space: str) -> None:
-    # 같은 회차의 inc 바로 앞이라 첫 스크레이프에 1 로 처음 나타날 수 있다 — 경보가 새 시계열도 본다
-    if metrics is not None:
-        metrics.counter("aaestro_memory_curation_passes_total").labels(
-            space=space_label(space), status=STATUS_HALTED
-        )
+def _expose_statuses(metrics: Metrics | None, space: str) -> None:
+    # increase() 는 첫 샘플을 보지 못한다 — 회차 시작에 상태 셋과 비활성화 수를 0 으로 세운다.
+    # 같은 회차의 inc 가 첫 스크레이프 전에 오면 1 로 처음 나타날 수 있다 — 경보가 새 시계열도 본다
+    if metrics is None:
+        return
+    label = space_label(space)
+    passes = metrics.counter("aaestro_memory_curation_passes_total")
+    for status in (STATUS_COMPLETED, STATUS_HALTED, STATUS_FAILED):
+        passes.labels(space=label, status=status)
+    metrics.counter("aaestro_memory_curation_deactivations_total").labels(space=label)
 
 
 def _count_pass(metrics: Metrics | None, space: str, status: str) -> None:

@@ -186,7 +186,7 @@ spec:
     budget_tokens: 2000
 ```
 
-> **구현 상태**: 위 `curation` 선언은 받는다 (스키마 · 배포 검증, #1223). 정리 루프는 아직 Memory Service 에 연결되지 않았다 — 회차 엔진은 #1220 에서 진행 중이고 루프 등록 · provider · 모드 (record | enforce) 설정은 다음 단계다 (provider · 모드는 memoryset 이 아니라 Memory Service 설정이 정한다).
+> **구현 상태**: 위 `curation` 선언은 받는다 (스키마 · 배포 검증, #1223). 정리 루프는 아직 Memory Service 에 연결되지 않았다 — 회차 엔진은 `memory/curation.py` 에 있고 아직 호출하는 곳이 없다 — 루프 등록 · provider · 모드 (record | enforce) 설정은 다음 단계다 (provider · 모드는 memoryset 이 아니라 Memory Service 설정이 정한다).
 > 옛 키 `retention` (`ttl_days` · `compaction`) 과 모르는 키는 로드에서 `MOD_003` 이다 (`extra="forbid"`). `question` 형식 위반은 로드 `MOD_003`, 해석은 배포 검증이 한다 — decisionset · 질문이 없으면 `MOD_001`, predicate 가 아니면 `MOD_003` (모든 부착 위치).
 
 ### Attachment — 스코프별 선언 위치
@@ -466,7 +466,7 @@ agentd 가 태스크 프롬프트를 구성할 때:
 2. **회차**: 항목 수가 `trigger_entries` 를 넘은 space 가 회차 대상이다. 한 회차의 비활성화는
    `max_tombstones_per_pass` 까지이고, 비활성화한 항목은 `grace_days` 가 지난 뒤에야 지운다 (그 안에 복원할 수 있다).
    기본은 기록만 하는 모드다 (provider · 모드는 Memory Service 설정)
-   > **구현 상태**: 선언은 받는다 (스키마 · 배포 검증). 정리 루프는 아직 Memory Service 에 연결되지 않았다 — 회차 엔진은 #1220, 루프 등록 · 설정은 다음 단계.
+   > **구현 상태**: 선언은 받는다 (스키마 · 배포 검증). 정리 루프는 아직 Memory Service 에 연결되지 않았다 — 엔진은 `memory/curation.py` 에 있고 아직 호출하는 곳이 없다 — 루프 등록 · provider · 모드 설정은 다음 단계다.
    > 요약 (summarize) 압축과 요약 유지보수 그래프는 제거됐다 (#1217).
 3. **Service run 필수**: 상주 그래프의 run scope 는 정리 없이는 무한 성장 —
    service 그래프가 부착하는 run scope memoryset 은 `curation` 선언 필수 (배포 검증, `MOD_003`)
@@ -515,10 +515,14 @@ aaestro_memory_curation_deactivations_total{space}     # 정리 회차가 비활
 > 후보를 오래된 순으로 묶음 한 요청에 묻고 (state 는 space 설명과 항목의 kind · tags · 나이 · importance · 정정 여부 ·
 > 자르고 `defang` 을 지난 본문 — 태그도 `defang` 을 지난다, `decision_use` 는 `curation`. 본문 몫 200자로도 provider 의
 > `max_state_chars` 를 넘으면 최신 후보부터 다음 회차로 미룬다 — 하나도 들지 않으면 묻지 않고 WARN), 새 판정이 10건 이상이고 그 reject 비율이 0.5 를 넘으면 (10건 미만이면 비율을 보지 않는다) 아무것도
-> 기록 · 적용하지 않고 `halted` (ERROR, 경보 `MemoryCurationHalted`) 다. 아니면 act · uncertain · reject 를 한
+> 기록 · 적용하지 않고 `halted` (ERROR, 경보 `MemoryCurationHalted`) 다. 정지는 그 회차 하나뿐이다 — 다음 회차는 후보 구성이 달라지거나 새 판정이
+> 10건 미만이면 다시 기록 · 적용하고, 이미 저장된 reject 는 결정 모델 · 비율 검사 없이 적용한다 (질문이 의심스러우면 `record` 모드로 돌린다).
+> 비율 검사가 꺼지는 경우 (알려진 한계): `max_candidates` 가 10 미만이면 `ValueError`, provider `max_questions` 가 10 미만이면 회차마다 WARN 만 남기고,
+> 큰 태그 · 본문 탓에 `max_state_chars` 에 맞추느라 후보가 10건 미만으로 준 회차도 비율을 보지 않는다 — 셋 다 회차 상한만 지킨다. 정지하지 않으면 act · uncertain · reject 를 한
 > 트랜잭션으로 기록하고, `enforce` 만 저장된 reject 를 회차 상한까지 비활성화한다 (`decided_by: curation:<question ref>`,
 > 고정 사유) — 기본 `record` 는 tombstone 을 쓰지 않는다. 결정 모델이 없거나 답하지 못하면 판정을 기록하지 않는다.
-> 운영자가 복원한 항목은 다시 비활성화하지 않는다. **아직 아무도 이 함수를 부르지 않는다** — Memory Service 루프 등록 ·
+> 운영자가 복원한 항목은 다시 비활성화하지 않는다. 회차 시작에 `aaestro_memory_curation_passes_total` 의 세 상태와
+> `aaestro_memory_curation_deactivations_total` 을 0 으로 노출한다. **아직 아무도 이 함수를 부르지 않는다** — Memory Service 루프 등록 ·
 > 설정 키 · memoryset 정책 연결은 후속 단계다
 
 메모리 메트릭의 `space` 라벨은 **space id** 다 (별칭이 아니다 — 별칭은 에이전트 관점의

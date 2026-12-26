@@ -308,6 +308,7 @@ async def test_string_enforce_mode_deactivates(store):
         ({"max_deactivations": -1}, "max_deactivations"),
         ({"max_deactivations": True}, "max_deactivations"),
         ({"max_candidates": 0}, "max_candidates"),
+        ({"max_candidates": 9}, "at least 10"),
         (
             {"question": Question(name="c", kind=QuestionKind.CHOICE, ask="a", options=["x", "y"])},
             "predicate",
@@ -433,3 +434,73 @@ async def test_half_rejects_at_sample_floor_pass(store):
     assert result.status == "completed"
     assert judgment_rows(store) == 10
     assert len(deactivated(store, ids)) == 5
+
+
+async def test_pass_exposes_every_status_and_deactivations_at_zero(store):
+    # increase() 는 첫 샘플을 보지 못한다 — 한 회차 뒤에 상태 셋과 비활성화 수가 모두 있어야 한다
+    seed(store, 2)
+    metrics = Metrics()
+
+    await run(
+        store,
+        client_of(FakeDecisionModel({QUESTION.name: ACT})),
+        mode=CurationMode.RECORD,
+        metrics=metrics,
+    )
+
+    space = {"space": "local:researcher:longterm"}
+    get = metrics.registry.get_sample_value
+    assert get("aaestro_memory_curation_passes_total", space | {"status": "completed"}) == 1.0
+    assert get("aaestro_memory_curation_passes_total", space | {"status": "halted"}) == 0.0
+    assert get("aaestro_memory_curation_passes_total", space | {"status": "failed"}) == 0.0
+    assert get("aaestro_memory_curation_deactivations_total", space) == 0.0
+
+
+async def test_provider_below_sample_floor_warns_ratio_check_off(store):
+    # max_questions 5 — 새 판정이 10건에 닿지 못한다. 거절하지 않고 회차마다 WARN
+    ids = seed(store, 5)
+    fake = FakeDecisionModel({QUESTION.name: REJECT}, max_questions=5)
+
+    with capture_logs() as logs:
+        result = await run(store, client_of(fake), limit=3)
+
+    warns = [e for e in logs if e["log_level"] == "warning" and "ratio check" in e["event"]]
+    assert len(warns) == 1
+    assert warns[0]["max_questions"] == 5
+    assert result.status == "completed"
+    assert len(deactivated(store, ids)) == 3  # 회차 상한만 지킨다
+
+
+async def test_run_space_metrics_label_drops_run_id(store):
+    # run 마다 시계열이 생기지 않게 라벨은 run:<alias> 다 (09 메트릭)
+    space = "run:run-7f3a:scratch"
+    seed(store, 3, space=space)
+    metrics = Metrics()
+
+    await run_curation_pass(
+        store,
+        client_of(FakeDecisionModel({QUESTION.name: (ACT, UNCERTAIN, REJECT)})),
+        space=space,
+        description="run scratch",
+        question=QUESTION,
+        question_ref=REF,
+        keep_kinds=[],
+        max_deactivations=5,
+        mode=CurationMode.ENFORCE,
+        clock=clock,
+        metrics=metrics,
+    )
+
+    label = {"space": "run:scratch"}
+    get = metrics.registry.get_sample_value
+    assert get("aaestro_memory_curation_passes_total", label | {"status": "completed"}) == 1.0
+    assert get("aaestro_memory_curation_passes_total", label | {"status": "halted"}) == 0.0
+    assert get("aaestro_memory_curation_passes_total", label | {"status": "failed"}) == 0.0
+    assert get("aaestro_memory_curation_deactivations_total", label) == 1.0
+    curation = [
+        s
+        for m in metrics.registry.collect()
+        if m.name.startswith("aaestro_memory_curation")
+        for s in m.samples
+    ]
+    assert curation and all("run-7f3a" not in s.labels.get("space", "") for s in curation)
