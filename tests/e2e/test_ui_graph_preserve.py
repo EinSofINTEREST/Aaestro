@@ -34,7 +34,7 @@ DECLARATION = {
             "checkpointer": "postgres",
         },
         "memory": {
-            "spaces": [{"ref": "memorysets/run-scratch@0.1.0", "as": "scratch"}],
+            "spaces": [{"ref": "memorysets/run-scratch@0.2.0", "as": "scratch"}],
         },
         "service": {
             "idle": {"min_delay_s": 30, "max_delay_s": 600, "multiplier": 3.0},

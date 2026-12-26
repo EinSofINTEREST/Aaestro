@@ -39,7 +39,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 IN_MEMORY = {"AAESTRO_MEMORY__PATH": '":memory:"'}  # 값은 YAML 로 읽혀 따옴표가 필요하다
 ENFORCER = "enforcer-token"
 GRAPH = RESEARCH_PIPELINE
-SCRATCH = {"ref": "memorysets/run-scratch@0.1.0", "as": "scratch"}
+SCRATCH = {"ref": "memorysets/run-scratch@0.2.0", "as": "scratch"}
 RUN = "run-1"
 
 

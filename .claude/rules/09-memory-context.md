@@ -33,7 +33,7 @@
 ### Scope Rules
 
 1. **run scope**: run 종료 후 read-only 전환 — 시간이 지났다는 이유로 지우지 않는다 (기억에
-   TIMEOUT 은 없다 — 지울 기억은 메모리 정리 판정과 운영자 조작이 정한다). Service run 은 iteration 이 이어지는 동안 계속 누적 + compaction 적용.
+   TIMEOUT 은 없다 — 지울 기억은 메모리 정리 판정과 운영자 조작이 정한다). Service run 은 iteration 이 이어지는 동안 계속 누적 + 정리 (`curation`) 선언 필수.
    > **구현 상태**: 레지스트리는 run space 를 판정하고 (#608, Access Enforcement 9), Memory Service 는
    > 요청 헤더 `X-Aaestro-Run` 의 run 에 대해 레지스트리의 run 스냅샷 (`POST /v1/access/runs`) 으로 run
    > space 를 조립해 space 마다 판정을 묻는다 (#609). agentd 는 태스크마다 그 태스크의 `run_id` 를
@@ -96,14 +96,14 @@ class MemoryEntry(BaseModel):
     tags: list[str]                     # 메타데이터 필터용
     source: MemorySource                # agent, run_id, task_id, node_id
     created_at: datetime
-    importance: float                   # 0.0~1.0 — retrieval 가중/ compaction 우선순위
+    importance: float                   # 0.0~1.0 — retrieval 가중
     supersedes: str | None              # 정정 시 이전 entry_id 참조
 ```
 
 ### Entry Rules
 
 1. **Append-only**: 항목 수정/삭제 금지 — 정정은 `supersedes` 로 새 항목 작성.
-   삭제는 retention 정책(시스템)의 정리 (`purge`) 와 운영자 delete 만 수행한다.
+   삭제는 정리 (`purge` — 비활성화 뒤 유예가 지난 것, 메모리 정리 절) 와 운영자 delete 만 수행한다.
    운영자의 비활성화 · 복원 (#1031) 은 항목을 고치지 않고 append-only 표 (`memory_tombstones` —
    `entry_id` · `space` · `op` (`deactivate` | `restore`) · `reason` · `decided_by` · `at`) 에 기록을 더하며,
    항목의 마지막 기록이 그 상태다. 운영자 조작은 Memory Service 관리 라우트
@@ -172,15 +172,12 @@ spec:
       vector_weight: 0.6         # RRF 병합 가중
       lexical_weight: 0.4
 
-  retention:
-    ttl_days: 365                # 초과 항목 삭제 (summary 는 제외)
-    compaction:
-      trigger_entries: 5000      # 항목 수 초과 시 compaction 대상
-      strategy: summarize        # raw observation → summary 로 압축
-      keep_kinds: [fact, summary]
-      importance:                # 선택 — 원문 유지 vs 요약을 결정 모델의 등급으로 (01 Decision Models 쓰임 5)
-        question: decisionsets/memory-curation@0.1.0#importance   # rating — 에이전트 밖의 모듈이라 전체 ref
-                                 # act(질문의 act_level 이상)면 원문 유지. uncertain/unavailable 은 저장된 importance 로
+  curation:                      # 정리 선언 — 결정 모델 판정으로만 비활성화 (#599)
+    trigger_entries: 5000        # 항목 수가 이것을 넘으면 정리 회차 대상 (필수, 양의 정수)
+    keep_kinds: [fact, summary]  # 판정하지 않고 남기는 kind (필수)
+    question: decisionsets/memory-curation@0.1.0#worth_keeping   # predicate — 에이전트 밖의 모듈이라 전체 ref (필수)
+    grace_days: 7                # 비활성화 뒤 지우기까지 유예 (기본 7)
+    max_tombstones_per_pass: 50  # 한 회차의 비활성화 상한 (기본 50)
 
   recall:                        # 자동 주입 기본값 (에이전트 manifest 로 override 가능)
     auto: true
@@ -189,7 +186,8 @@ spec:
     budget_tokens: 2000
 ```
 
-> **구현 상태**: 위 memoryset 예시의 `compaction.importance` 는 v0.1 스키마가 아직 받지 않는다. 지금은 모르는 키로 `MOD_003` 거절된다 (`extra="forbid"`).
+> **구현 상태**: 위 `curation` 선언은 받는다 (스키마 · 배포 검증, #1223). 정리 루프는 아직 Memory Service 에 연결되지 않았다 — 회차 엔진은 #1220 에서 진행 중이고 루프 등록 · provider · 모드 (record | enforce) 설정은 다음 단계다 (provider · 모드는 memoryset 이 아니라 Memory Service 설정이 정한다).
+> 옛 키 `retention` (`ttl_days` · `compaction`) 과 모르는 키는 로드에서 `MOD_003` 이다 (`extra="forbid"`). `question` 형식 위반은 로드 `MOD_003`, 해석은 배포 검증이 한다 — decisionset · 질문이 없으면 `MOD_001`, predicate 가 아니면 `MOD_003` (모든 부착 위치).
 
 ### Attachment — 스코프별 선언 위치
 
@@ -200,7 +198,7 @@ Space 는 스코프에 대응하는 아티팩트에서 선언한다 — 선언 �
 spec:
   memory:
     spaces:
-      - ref: memorysets/agent-longterm@0.1.0
+      - ref: memorysets/agent-longterm@0.2.0
         as: longterm             # 에이전트 코드/프롬프트에서 부르는 space 별칭
 ```
 
@@ -209,7 +207,7 @@ spec:
 spec:
   memory:
     spaces:
-      - ref: memorysets/run-scratch@0.1.0
+      - ref: memorysets/run-scratch@0.2.0
         as: scratch
 ```
 
@@ -218,7 +216,7 @@ spec:
 spec:
   memory:
     spaces:
-      - ref: memorysets/domain-knowledge@0.1.0
+      - ref: memorysets/domain-knowledge@0.2.0
         as: knowledge
         mode: rw                 # 멤버 기본 권한 (rw | ro)
 ```
@@ -228,7 +226,7 @@ spec:
 spec:
   memory:
     spaces:
-      - ref: memorysets/org-facts@0.1.0
+      - ref: memorysets/org-facts@0.2.0
         as: org
         writers: [librarian]     # write 가능 에이전트 명시 — 미지정 시 read-only
 ```
@@ -263,7 +261,7 @@ Memory Space ──┬── Vector index    (embedding — 의미 검색)
 4. **Materialize 는 id 점조회**: 검색 hit 의 항목은 저장소에서 **hit id 로 조회**한다
    (`MemoryStore.get_many`, space 당 한 쿼리). 최근 N건 scan 결과 맵으로 hit 을 항목으로 바꾸지
    않는다 — scan 상한이 곧 기억의 지평선이 되어, 인덱스에 있어도 상한보다 오래된 기억이 조용히
-   버려진다. 저장소에 없는 hit (TTL 삭제 뒤 인덱스 지연) 은 DEBUG 로그와 함께 그 hit 만 탈락한다.
+   버려진다. 저장소에 없는 hit (운영자 delete · 정리 purge 뒤 인덱스 지연) 은 DEBUG 로그와 함께 그 hit 만 탈락한다.
    **정정 해석도 같은 점조회다**: `Recall.search` 가 hit id 들 중 다른 항목이 `supersedes` 로 가리키는 것
    (`MemoryStore.superseded`, 쿼리 한 번) 을 거른다 — 서비스·HTTP·`memory_search` tool 이 같은 규칙을 쓰고,
    원본과 정정이 모두 최근 N건 밖이어도 대체된 기억이 주입되지 않는다
@@ -456,25 +454,24 @@ agentd 가 태스크 프롬프트를 구성할 때:
 7. **추가 탐색은 tool 로**: auto-recall 이후의 검색은 모델이 `memory_search` tool 을
    명시 호출 — 루프마다 자동 재검색하지 않는다 (비용/노이즈 제어)
 
-## Compaction & Retention
+## Curation — 메모리 정리
 
 무한 축적은 검색 품질과 비용을 망가뜨린다 — space 는 선언된 정책으로 다이어트한다.
+기억에 TTL 은 없다 (시간이 지났다는 이유로 지우지 않는다). 정리는 결정 모델 판정으로만 한다.
 
-1. **TTL**: `ttl_days` 초과 항목 삭제 — `keep_kinds` (기본 fact/summary) 는 예외
-2. **Compaction**: trigger (항목 수/기간) 도달 시 오래된 raw 항목들을 summary 로 압축
-   - 요약 생성은 시스템 유지보수 그래프 (service mode) 가 수행 — 프레임워크가
-     자체 메커니즘(에이전트+그래프)을 사용한다
-   - 원본은 summary 의 `source` 로 추적 가능하게 archive 후 TTL 삭제
-   > **구현 상태**: 요약 유지보수 그래프는 제거됐다 — 정리는 #599.
-3. **Importance 반영**: compaction 시 `importance` 높은 항목은 원문 유지 우선.
-   memoryset 이 `compaction.importance` 를 선언하면 유지보수 그래프의 에이전트가 항목마다
-   결정 모델에 등급(`rating`)을 묻고, 판정이 `act`(질문의 `act_level` 이상)면 저장된 `importance`
-   대신 그 판정으로 원문을 유지한다. `uncertain` / `unavailable` 은 저장된 `importance` 로 —
-   결정 모델이 없어도 compaction 은 같은 규칙으로 돈다. 요약문은 여전히 LLM 이 쓴다
-4. **Service run 필수**: 상주 그래프의 run scope 는 compaction 없이는 무한 성장 —
-   service 그래프가 부착하는 run scope memoryset 은 compaction 선언 필수 (배포 검증)
-5. **영구 스코프 retention 필수**: local/group/global memoryset 은 `retention`
-   (ttl 또는 compaction) 선언 필수 — 특히 group/global 은 다중 작성자로 성장이 빠르다
+1. **판정**: memoryset 의 `curation.question` (predicate, 예: `memory-curation@0.1.0#worth_keeping`,
+   state 조각 `space` · `memory`) 이 `reject` 인 항목만 비활성화한다 (tombstone). `act` · `uncertain` ·
+   unavailable 은 남긴다 — 결정 모델이 없으면 아무것도 지우지 않는다 (01 Decision Models 원칙 2).
+   `keep_kinds` 의 kind 는 판정하지 않고 남긴다
+2. **회차**: 항목 수가 `trigger_entries` 를 넘은 space 가 회차 대상이다. 한 회차의 비활성화는
+   `max_tombstones_per_pass` 까지이고, 비활성화한 항목은 `grace_days` 가 지난 뒤에야 지운다 (그 안에 복원할 수 있다).
+   기본은 기록만 하는 모드다 (provider · 모드는 Memory Service 설정)
+   > **구현 상태**: 선언은 받는다 (스키마 · 배포 검증). 정리 루프는 아직 Memory Service 에 연결되지 않았다 — 회차 엔진은 #1220, 루프 등록 · 설정은 다음 단계.
+   > 요약 (summarize) 압축과 요약 유지보수 그래프는 제거됐다 (#1217).
+3. **Service run 필수**: 상주 그래프의 run scope 는 정리 없이는 무한 성장 —
+   service 그래프가 부착하는 run scope memoryset 은 `curation` 선언 필수 (배포 검증, `MOD_003`)
+4. **영구 스코프 `curation` 필수**: local/group/global memoryset 은 `curation` 선언 필수 (`MOD_003`) —
+   특히 group/global 은 다중 작성자로 성장이 빠르다
 
 ## Storage Backends
 
@@ -552,7 +549,7 @@ space 전부가 `failed` 다 (호출자는 결과를 하나도 받지 못한다 
    회상 필터가 있으면 `reject` 만 빠지고 `uncertain` 은 남는지, provider 가 없을 때 필터 없이
    같은 주입이 나오는지 (FakeDecisionModel, [06-testing.md](06-testing.md))
 5. **Supersedes**: 정정 체인에서 최신 항목만 주입되는지
-6. **Compaction**: trigger 도달 → summary 생성 + 원본 archive 시나리오 (fake model).
-   `compaction.importance` 선언 시 `act` 등급 항목이 원문으로 남고 `unavailable` 이면 저장된
-   `importance` 로 같은 결과가 나오는지
+6. **Curation 선언**: 옛 키 `retention` 거절 (`MOD_003`), 영구 스코프 · service run scope 의 `curation`
+   누락 거절, `question` 형식 위반 (로드) · 해석 실패 (`MOD_001`) · predicate 가 아닌 질문 (`MOD_003`) 을
+   모든 부착 위치에서 확인. 정리 회차 자체는 FakeDecisionModel 로 `reject` 만 비활성화되는지
 7. **Eventual consistency**: 인덱싱 지연 중 검색 결과가 커밋 기준으로 안정적인지
