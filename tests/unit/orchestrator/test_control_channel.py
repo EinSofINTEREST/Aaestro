@@ -27,7 +27,7 @@ from aaestro.catalog import Catalog
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.http_auth import admit_first, require_token
 from aaestro.orchestrator.control import OPEN_ROUTES, create_app
-from aaestro.orchestrator.runstore import Gate, InMemoryRunStore, RunRecord
+from aaestro.orchestrator.runstore import Gate, GateDecision, InMemoryRunStore, RunRecord
 from aaestro.orchestrator.session_runs import SessionService
 from aaestro.orchestrator.sessions import InMemorySessionStore, SessionCreator
 from tests.fixtures.access import STEWARD, WORKER, access_workspace
@@ -114,7 +114,7 @@ class Runs:
 
     async def decide(self, run_id: str, gate_id: str, verdict: str, **kw: Any) -> Any:
         self.decided.append({"run_id": run_id, **kw})
-        return SimpleNamespace(verdict=verdict, decided_at=2.0)
+        return GateDecision(verdict=verdict, decided_by="alice", decided_at=2.0)
 
     async def steer(self, _run_id: str, _text: str, **_: Any) -> Any:
         return SimpleNamespace(supported=True, node_id="n", task_id="t-1", agent="a")

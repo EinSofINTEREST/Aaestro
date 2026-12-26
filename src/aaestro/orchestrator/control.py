@@ -86,7 +86,6 @@ from aaestro.orchestrator.login import (
 )
 from aaestro.orchestrator.owners import OPERATOR, UserScope, external_access, require_owner
 from aaestro.orchestrator.runstore import (
-    RESUMING_VERDICTS,
     UNFINISHED_STATUSES,
     WAITING_HUMAN,
     refuse_version_drift,
@@ -1945,7 +1944,7 @@ def _mount_runs(api: APIRouter, runs: RunService, channel_runs: APIRouter) -> No
             "gate_id": request.gate_id,
             "verdict": decision.verdict,
             "decided_at": decision.decided_at,
-            "status": "running" if decision.verdict in RESUMING_VERDICTS else "stopped",
+            "status": "running" if decision.resumes else "stopped",
         }
 
     @channel_runs.get("/v1/runs/{run_id}/gate")
