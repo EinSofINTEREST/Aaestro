@@ -89,5 +89,21 @@ td textarea { width: 100%; box-sizing: border-box; min-height: 5rem; font-family
 .approval-heading h3 { margin: 0; font-size: 1rem; overflow-wrap: anywhere; }
 .approval-owner { color: #52606d; margin: .5rem 0; }
 .approval-targets { margin: .5rem 0 .8rem; padding-left: 1.3rem; line-height: 1.5; overflow-wrap: anywhere; }
-@media (max-width: 600px) { .columns { grid-template-columns: 1fr; } .actions { flex-wrap: wrap; } .external-badge { margin-top: .25rem; } }
+#session-create fieldset { min-width: 0; }
+#session-action-error, #sessions-error, #session-detail-error { color: #b00020; font-weight: 600; overflow-wrap: anywhere; }
+#sessions-error:empty, #sessions-note:empty, #session-detail-error:empty, #session-detail-note:empty, #session-targets-note:empty { display: none; }
+#sessions { table-layout: fixed; }
+#sessions td { overflow-wrap: anywhere; vertical-align: top; }
+#sessions tr[aria-current="true"] { background: #eef3f8; }
+#session-detail { background: #fff; border: 1px solid #d9dee3; border-left: 4px solid #7cc4ff; padding: .8rem 1rem; margin: 1rem 0; }
+#session-detail h2 { margin-top: 0; overflow-wrap: anywhere; }
+#session-summary { line-height: 1.5; overflow-wrap: anywhere; }
+#session-turns { padding-left: 0; list-style: none; display: grid; gap: .5rem; }
+.session-turn { border: 1px solid #e4e7eb; padding: .5rem .6rem; min-width: 0; }
+.session-turn-meta { color: #52606d; font-size: .9em; overflow-wrap: anywhere; }
+.session-turn-text { white-space: pre-wrap; overflow-wrap: anywhere; margin: .3rem 0 0; font: inherit; max-height: 16rem; overflow-y: auto; }
+.session-turn-ignored { color: #805000; font-weight: 600; margin: .3rem 0 0; }
+#session-text { display: block; width: 100%; box-sizing: border-box; padding: .4rem; font: inherit; resize: vertical; }
+#session-followup-hint { display: block; color: #52606d; margin: .2rem 0 .5rem; overflow-wrap: anywhere; }
+@media (max-width: 600px) { .columns { grid-template-columns: 1fr; } .actions { flex-wrap: wrap; } .external-badge { margin-top: .25rem; } #sessions th:nth-child(4), #sessions td:nth-child(4), #sessions th:nth-child(5), #sessions td:nth-child(5) { display: none; } }
 input[readonly] { background: #eee; color: #555; }
