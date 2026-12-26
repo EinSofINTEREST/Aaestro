@@ -1972,7 +1972,8 @@ function syncSessionForm() {
   if (followup.disabled) followup.value = DEFAULT_FOLLOWUP;
   $("#session-followup-hint").textContent = !shownSession ? "" : !open ? "닫힌 세션에는 보낼 수 없습니다."
     : active ? `진행 중 run ${shownSession.active_run} — 다음 메시지를 어떻게 할지 고르세요.` : "진행 중 run 이 없어 새 run 으로 제출합니다.";
-  $("#session-text").disabled = !open;
+  // 상세를 읽지 못한 동안에도 쓰던 글은 고칠 수 있게 둔다 — 닫힌 것을 아는 세션만 끈다 (보내기는 위에서 막는다)
+  $("#session-text").disabled = Boolean(shownSession) && !open;
   $("#session-send").disabled = !open || sessionBusy;
   $("#session-close").disabled = !open || sessionBusy;
 }
@@ -2065,9 +2066,12 @@ $("#session-message").addEventListener("submit", (event) => {
       if (selectedSessionId !== id) return;
       // 보내는 사이 새로 쓴 글은 옮겨 간 세션에 남긴다 — 상세를 바꾸면 (clearSessionDetail) 비워지므로
       const typed = $("#session-text").value;
+      const picked = followup.value;
       const opening = showSessionDetail(outcome.session_id);
       if (typed !== text) $("#session-text").value = typed;
       await opening;
+      // 보내는 사이 바꾼 followup 도 옮겨 간 세션에서 고를 수 있으면 되살린다
+      if (picked !== chosen && selectedSessionId === outcome.session_id && !followup.disabled) followup.value = picked;
       return;
     }
     status(sent);

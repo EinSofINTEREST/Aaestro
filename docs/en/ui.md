@@ -307,6 +307,8 @@ the list refresh. Sending to a session the server already closed shows
 "세션이 닫혔습니다" and the screen switches to the closed state. When the server closed the
 session for being idle and put the message into the session that carries it on, the status line
 says "새 세션 <id> 로 이어졌습니다" and the screen opens that new session.
+Creating a new session or picking another one clears the message draft you were writing — this is
+intended; drafts are not kept per session.
 
 A failed action stays as a line above the list until the next action or **닫기**; a failed list
 or detail load is cleared by the next successful one. Switching sessions, reconnecting with a

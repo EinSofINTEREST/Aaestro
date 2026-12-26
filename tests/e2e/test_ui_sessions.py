@@ -72,6 +72,7 @@ class Fake:
         )
         self.hold_posts = False  # 메시지 보내기 응답을 release() 까지 붙잡는다
         self.carry_to: dict[str, str] = {}  # 조용히 닫혀 메시지가 이어받은 세션으로 가는 세션
+        self.fail_detail: set[str] = set()  # 이 세션의 상세 조회는 500 으로 답한다
 
     def add(self, sid: str, turns: list[dict] | None = None, **kwargs) -> None:
         self.sessions[sid] = session(sid, **kwargs)
@@ -123,6 +124,9 @@ class Fake:
             parts = path.split("/")
             sid = parts[3]
             if len(parts) == 4:
+                if sid in self.fail_detail:
+                    error = {"code": "INTERNAL_001", "message": "boom"}
+                    return answer({"error": {**error, "details": {}}}, 500)
                 if sid in self.hold:
                     self.held.append((route, self.detail(sid)))
                     return None
@@ -288,6 +292,7 @@ def test_sending_to_a_closed_session_says_so(ui):
     expect(page.locator("#session-send")).to_be_disabled()
     expect(page.locator("#session-action-error")).to_be_visible()
     expect(page.locator("#session-text")).to_have_value("늦은 말")
+    expect(page.locator("#session-text")).to_be_disabled()
 
 
 def test_close_refreshes_detail_and_list(ui):
@@ -299,6 +304,7 @@ def test_close_refreshes_detail_and_list(ui):
     expect(page.locator("#sessions tbody tr", has_text="s-a")).to_contain_text("closed")
     expect(page.locator("#session-summary")).to_contain_text("상태: closed")
     expect(page.locator("#session-close")).to_be_disabled()
+    expect(page.locator("#session-text")).to_be_disabled()
 
 
 def test_a_late_detail_of_a_is_not_drawn_over_b(ui):
@@ -402,6 +408,8 @@ def test_a_message_to_a_quietly_closed_session_follows_the_carry(ui):
     expect(page.locator("#session-detail-title")).to_have_text("세션 s-b")
     expect(page.locator("#session-turns")).to_contain_text("이어서")
     expect(page.locator("#sessions tbody tr", has_text="s-a")).to_contain_text("closed")
+    # 보낸 글 그대로면 옮겨 간 세션의 입력은 비어 있다
+    expect(page.locator("#session-text")).to_have_value("")
 
 
 def test_input_edited_while_sending_is_kept(ui):
@@ -445,3 +453,62 @@ def test_text_written_while_a_carried_message_is_sent_is_kept(ui):
     expect(page.locator("#session-detail-title")).to_have_text("세션 s-b")
     expect(page.locator("#session-turns")).to_contain_text("이어서")
     expect(page.locator("#session-text")).to_have_value("다음 글")
+
+
+def test_followup_changed_while_a_carried_message_is_sent_is_kept(ui):
+    page, fake, _ = ui
+    fake.add("s-a", active_run="run-7")
+    fake.add("s-b")  # 이어받은 메시지가 run 을 시작해 진행 중 run 이 생긴다
+    fake.carry_to["s-a"] = "s-b"
+    open_tab(page)
+    view(page, "s-a")
+    fake.hold_posts = True
+    page.fill("#session-text", "이어서")
+    page.select_option("#session-followup", "steer")
+    page.click("#session-send")
+    page.wait_for_function("() => document.querySelector('#session-send').disabled")
+    page.select_option("#session-followup", "ignore")
+    fake.release()
+    expect(page.locator("#session-detail-title")).to_have_text("세션 s-b")
+    expect(page.locator("#session-summary")).to_contain_text("진행 중 run: run-1")
+    expect(page.locator("#session-send")).to_be_enabled()
+    expect(page.locator("#session-followup")).to_be_enabled()
+    expect(page.locator("#session-followup")).to_have_value("ignore")
+
+
+def test_unchanged_followup_resets_after_a_carried_message(ui):
+    page, fake, _ = ui
+    fake.add("s-a", active_run="run-7")
+    fake.add("s-b")
+    fake.carry_to["s-a"] = "s-b"
+    open_tab(page)
+    view(page, "s-a")
+    page.fill("#session-text", "이어서")
+    page.select_option("#session-followup", "steer")
+    page.click("#session-send")
+    expect(page.locator("#session-detail-title")).to_have_text("세션 s-b")
+    expect(page.locator("#session-summary")).to_contain_text("진행 중 run: run-1")
+    expect(page.locator("#session-send")).to_be_enabled()
+    expect(page.locator("#session-followup")).to_be_enabled()
+    # 보내는 사이 바꾸지 않았으면 보낸 값을 남기지 않고 기본값이다
+    expect(page.locator("#session-followup")).to_have_value("new_run")
+
+
+def test_text_kept_across_a_carry_stays_editable_when_the_new_detail_fails(ui):
+    page, fake, _ = ui
+    fake.add("s-a")
+    fake.add("s-b")
+    fake.carry_to["s-a"] = "s-b"
+    fake.fail_detail.add("s-b")
+    open_tab(page)
+    view(page, "s-a")
+    fake.hold_posts = True
+    page.fill("#session-text", "이어서")
+    page.click("#session-send")
+    page.wait_for_function("() => document.querySelector('#session-send').disabled")
+    page.fill("#session-text", "다음 글")
+    fake.release()
+    expect(page.locator("#session-detail-error")).to_contain_text("세션을 읽지 못했습니다")
+    expect(page.locator("#session-text")).to_have_value("다음 글")
+    expect(page.locator("#session-text")).to_be_editable()
+    expect(page.locator("#session-send")).to_be_disabled()
