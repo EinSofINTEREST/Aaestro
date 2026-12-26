@@ -442,7 +442,7 @@ async def test_an_iteration_hint_that_misses_the_checkpoint_is_nf_001():
 
 async def test_a_service_fork_inheriting_run_memory_records_its_rows():
     spaced = three_node_service(
-        memory={"spaces": [{"ref": "memorysets/run-scratch@0.1.0", "as": "scratch"}]}
+        memory={"spaces": [{"ref": "memorysets/run-scratch@0.2.0", "as": "scratch"}]}
     )
     runtime = scripted()
     runs, _ = await service_with_source(runtime, topology=spaced)

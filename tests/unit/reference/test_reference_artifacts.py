@@ -169,6 +169,7 @@ def test_published_promptsets_are_all_covered():
         "promptsets/planner@0.1.0",
         "promptsets/planner@0.2.0",
         "promptsets/planner@0.3.0",
+        "promptsets/planner@0.4.0",
         "promptsets/researcher@0.1.0",
         "promptsets/researcher@0.2.0",
         "promptsets/writer@0.1.0",
@@ -225,24 +226,24 @@ def test_promptset_rejects_a_missing_required_variable(registry):
     ],
 )
 def test_memoryset_declares_the_expected_scope(registry, name, scope):
-    memoryset = MemorysetLoader(registry).load(f"memorysets/{name}@0.1.0")
+    memoryset = MemorysetLoader(registry).load(f"memorysets/{name}@0.2.0")
 
     assert memoryset.scope is scope
 
 
-def test_run_scope_memoryset_declares_compaction(registry):
-    """service 그래프의 run scope 는 compaction 없이 무한 성장한다 (09 Compaction 4)."""
-    memoryset = MemorysetLoader(registry).load("memorysets/run-scratch@0.1.0")
+def test_run_scope_memoryset_declares_curation(registry):
+    """service 그래프의 run scope 는 curation 없이 무한 성장한다 (09 Curation 3)."""
+    memoryset = MemorysetLoader(registry).load("memorysets/run-scratch@0.2.0")
 
-    assert memoryset.declares_compaction is True
+    assert memoryset.declares_curation is True
 
 
 @pytest.mark.parametrize("name", ["agent-longterm", "domain-knowledge"])
-def test_persistent_memorysets_declare_retention(registry, name):
-    """영구 스코프는 보존 정책 필수 — 특히 공용 space 는 성장이 빠르다."""
-    memoryset = MemorysetLoader(registry).load(f"memorysets/{name}@0.1.0")
+def test_persistent_memorysets_declare_curation(registry, name):
+    """영구 스코프는 curation 필수 — 특히 공용 space 는 성장이 빠르다."""
+    memoryset = MemorysetLoader(registry).load(f"memorysets/{name}@0.2.0")
 
-    assert memoryset.manifest.spec.retention.is_declared
+    assert memoryset.declares_curation
 
 
 # --- 에이전트 manifest ----------------------------------------------------------
@@ -362,13 +363,13 @@ def test_service_graphs_bound_the_failure_streak(graph):
     assert service.max_failure_streak > 0
 
 
-def test_service_run_scope_declares_compaction(registry):
-    """상주 그래프가 붙이는 run scope 는 compaction 선언이 필수다."""
+def test_service_run_scope_declares_curation(registry):
+    """상주 그래프가 붙이는 run scope 는 curation 선언이 필수다."""
     topology = topology_of(FEED_MONITOR)
     loader = MemorysetLoader(registry)
 
     for space in topology.spec.memory.spaces:
-        assert loader.load(space.ref).declares_compaction
+        assert loader.load(space.ref).declares_curation
 
 
 def test_connections_reference_graph_nodes():

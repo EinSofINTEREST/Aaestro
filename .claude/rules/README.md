@@ -175,12 +175,12 @@ Essential for:
 
 Covers:
 - Memory scopes (run / local / group / global) and graph-state boundary rules
-- Memoryset modules — versioned policies for index, retention, recall
+- Memoryset modules — versioned policies for index, curation, recall
 - Hybrid index design (vector + lexical + metadata, RRF merge)
-- Retrieval API, context assembly budgets, provenance rules, recall filtering and
-  compaction importance through the decision model
+- Retrieval API, context assembly budgets, provenance rules, recall filtering
+  through the decision model
 - Access enforcement — identity tokens, per-request space decisions
-- Compaction, retention, and storage backends
+- Curation (decision-model judged cleanup) and storage backends
 
 Key for:
 - Giving agents durable, searchable context without breaking isolation

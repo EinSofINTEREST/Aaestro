@@ -210,7 +210,9 @@ GRAPH_001: 토폴로지 검증 실패 / 전달 예산 `reference` 를 둘 원문
            배포 검증과 run 제출 · 재개 · fork 가 같은 코드, 04 Node Approval) / 결정을 이을 슬롯이 없음 (결정은 기록하지 않는다, #1001)
 GRAPH_002: Node 실행 실패 (에이전트 에러 wrapping)
 GRAPH_003: State schema 불일치 / 병합 실패 — superstep 병합 실패 (병렬 노드의 같은 키 쓰기, LangGraph
-           `InvalidUpdateError`) 도 이 코드다. 실행과 남은 쓰기를 다시 적용하는 재개 읽기 모두 (#845)
+           `InvalidUpdateError`) 도 이 코드다. 실행과 남은 쓰기를 다시 적용하는 재개 읽기 모두 (#845).
+           노드 출력 하나의 직렬화 크기가 상한 (`MAX_NODE_OUTPUT_BYTES`, 1 MiB) 을 넘어 병합하지 않은 것도 이 코드다
+           (`details.kind: size` · `field` · `size_bytes` · `limit` · `node_id`, 값은 싣지 않는다, 04 Graph Rules 4, #793)
 GRAPH_004: Max iterations 초과 (mission)
 GRAPH_005: Service iteration 연속 실패 임계 초과 — run 정지
 GRAPH_006: Run 상태가 요청한 조작과 맞지 않음 (상태 충돌, HTTP 409) — service run 재개는 `halted` 와
@@ -477,7 +479,7 @@ log.info(f"task {task_id} done in {elapsed}ms")
 | `decision_source` | str  | 판정 출처 (`fresh`/`cache`/`unreachable`, 레지스트리에 묻지 않는 토큰 모드의 메모리 접근은 `token`) |
 | `grant_id`      | str    | 부여 기록 id |
 | `decided_by`    | str    | 결정 주체 (`declaration`/`operator`/권한 에이전트 이름) |
-| `decision_use`  | str    | 결정 모델 쓰임 (`recall_filter`/`input_screen`/`memory_screen`/`tool_gate`/`node`/`compaction`) |
+| `decision_use`  | str    | 결정 모델 쓰임 (`recall_filter`/`input_screen`/`memory_screen`/`tool_gate`/`node`/`curation`) |
 | `question`      | str    | decisionset 질문 참조 (`alias.question`) |
 | `band`          | str    | 판정 구간 (`act`/`uncertain`/`reject`) |
 | `probability`   | float  | 판정 확률 (0.0~1.0) |
@@ -563,7 +565,7 @@ aaestro_model_requests_total{agent, provider, model, status, fallback_index}
 aaestro_model_tokens_total{agent, model, direction}      # direction: input|output
 
 # Decision metrics (01 Decision Models)
-aaestro_decision_calls_total{agent, provider, model, use, status}   # use: recall_filter|input_screen|memory_screen|tool_gate|node|compaction
+aaestro_decision_calls_total{agent, provider, model, use, status}   # use: recall_filter|input_screen|memory_screen|tool_gate|node|curation
 aaestro_decision_bands_total{agent, use, question, band}            # band: act|uncertain|reject — uncertain 비율이 구간 건강도
 aaestro_decision_duration_seconds{agent, provider}
 aaestro_decision_unavailable_total{agent, provider, reason}         # reason: timeout|error|circuit_open — 원래 경로로 간 횟수

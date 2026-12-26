@@ -88,12 +88,15 @@ enforcer 토큰은 강제 지점 라우트 (판정 · 신원 · 변경 알림) �
 위의 `401` 을 받는다: 있는 라우트, 없는 라우트, 틀린 메서드, 끝에 붙은 `/` 가 모두 같은 답이라 라우트
 표를 열거할 수 없다. 거절 문구는 청중과 무관하게 하나다. 그 뒤 라우트마다 자기 호출자로 더 좁힌다.
 
-채널 토큰 ([channels.md](channels.md#채널-토큰)) 은 세션 만들기 (`POST /v1/sessions`) 에 닿고, **채널이 만든
+채널 토큰 ([channels.md](channels.md#채널-토큰)) 은 세션 만들기 (`POST /v1/sessions`) 와 인증 확인 (`GET /v1/auth` —
+본문 없는 `204`, 토큰을 증명할 뿐이다. 운영자 토큰 · operator 로그인 세션도 같다) 에 닿고, **채널이 만든
 세션** (`created_by`) 에 한해 세션 조회 · 메시지 보내기 (`GET /v1/sessions/{id}`, `POST /v1/sessions/{id}/messages`) 에,
 **채널이 제출한 run** (run 기록의 `submitted_by` — 채널 세션의 run 이 이것을 단다) 에 한해 run 조회 · 게이트 조회 ·
 게이트 결정 · steer 에 닿는다. 운영자의 세션 · run, 모르는 것, 형식이 틀린 id, 기록 없는 `direct-` run 에 이 라우트들을 부르면
 토큰이 닿지 못하는 다른 라우트와 같은 `401` 이라 있는지 드러나지 않는다. run 제출 · direct invoke · 배포 목록 ·
-세션 목록과 닫기는 운영자 전용이다.
+세션 목록과 닫기는 운영자 전용이다. 세션 조회는 `carried_to` 를 싣는다 — 조용해진 이 세션을 이어받은 세션의 id, 없으면
+`null`. 이어받은 세션은 `created_by` 를 물려받으므로 채널 토큰은 이미 읽을 수 있는 id 만 본다. control plane 을 채널
+게이트웨이보다 먼저 올린다 (옛 control plane 에는 둘 다 없다).
 
 ### 로그인 세션 (웹 UI)
 
@@ -1986,7 +1989,7 @@ plane (레지스트리) 을 먼저 업그레이드하고** 프록시를 그 뒤�
 ```
 
 ```json
-{"agent": "planner", "node": true, "spaces": {"scratch": "memorysets/run-scratch@0.1.0"},
+{"agent": "planner", "node": true, "spaces": {"scratch": "memorysets/run-scratch@0.2.0"},
  "inherited": {"origin.scratch": {"run_id": "run-0", "alias": "scratch"}}, "version": 42}
 ```
 

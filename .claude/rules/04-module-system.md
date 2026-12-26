@@ -42,7 +42,7 @@ Solution (= Graph, goal 단위, mode: mission | service)
 예:
   skillsets/web-search@0.2.0
   promptsets/researcher@0.1.0
-  memorysets/agent-longterm@0.1.0
+  memorysets/agent-longterm@0.2.0
   decisionsets/research-triage@0.1.0
   skillpacks/docs@1.0.0
   agents/01mahhb0e8wr7ksc8j61hcqqw0@0.1.0
@@ -319,7 +319,7 @@ spec:
 
 ## Memoryset Modules
 
-컨텍스트 메모리 space 의 정책(scope, 인덱스, 보존/compaction, recall 기본값)을 선언하는
+컨텍스트 메모리 space 의 정책(scope, 인덱스, 정리 `curation`, recall 기본값)을 선언하는
 모듈. 상세 스펙과 규칙은 [09-memory-context.md](09-memory-context.md).
 
 모듈 시스템 관점 요지:
@@ -327,6 +327,9 @@ spec:
 1. 디렉토리: `modules/memorysets/{name}/{version}/memoryset.yaml`
 2. 참조: 에이전트 manifest / 그래프 config 의 `memory.spaces` 선언으로만
 3. Embedding 모델/차원 변경 = **version bump + 전체 재인덱싱** (minor 이상)
+   정리 선언 `spec.curation` (`trigger_entries` · `keep_kinds` · `question` 필수, `grace_days` · `max_tombstones_per_pass` 선택) 은 결정 모델 판정으로만
+   비활성화한다 — 옛 `retention` (`ttl_days` · `compaction`) 은 모르는 키로 `MOD_003`. 영구 스코프와 service 그래프가 부착한 run scope 는 필수.
+   `question` 은 전체 ref 이고 해석 · predicate 검사는 배포 검증이 한다 (`MOD_001` · `MOD_003`) — 선언만 구현 (정리 루프 연결은 후속, 09)
 4. Shared scope 의 access grant 는 모듈이 아니라 **그래프 선언** 소관 —
    memoryset 은 정책만, 권한은 배선이 결정
 
@@ -440,7 +443,7 @@ spec:
 질문 참조는 `alias.question` — manifest 의 쓰임(`recall_filter` / `input_screen` / `tool_gates`)과
 그래프 decision 노드(그 노드의 에이전트 alias 로 해석)가 쓴다. memoryset 은 에이전트 밖의
 모듈이라 전체 ref `decisionsets/{name}@{version}#question` 으로 가리킨다
-([09-memory-context.md](09-memory-context.md) compaction).
+([09-memory-context.md](09-memory-context.md) curation).
 
 ## Skillpack Modules
 
@@ -691,19 +694,19 @@ spec:
 
   nodes:
     - id: writer
-      agent: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.4.0
+      agent: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.4.2
       input_map: {query: state.query, notes: state.notes}
       output_map: {draft: output.draft}
 
     - id: screen                      # 결정 노드 — LLM 루프 없이 결정 한 번
-      agent: agents/01mahhb0e8wr7ksc8j61hcqqw0@0.4.0     # 결정을 내리는 에이전트: provider·decisionset 은 그 manifest
+      agent: agents/01mahhb0e8wr7ksc8j61hcqqw0@0.4.1     # 결정을 내리는 에이전트: provider·decisionset 은 그 manifest
       decision:
         question: review.draft_meets_goal          # alias.question — planner 의 spec.decision.sets
         state: {query: state.query, draft: state.draft}   # 질문의 state 조각 ← graph state
       output_map: {screen: decision.band}          # decision.value | band | probability | distribution
 
     - id: reviewer                    # LLM 리뷰어 — notes 는 생성이라 결정 모델이 못 한다
-      agent: agents/01mahhb0e8wr7ksc8j61hcqqw0@0.4.0
+      agent: agents/01mahhb0e8wr7ksc8j61hcqqw0@0.4.1
       input_map: {query: state.query, draft: state.draft}
       output_map: {approved: output.approved, notes: output.notes}
 
@@ -745,7 +748,7 @@ spec:
 ```yaml
 nodes:
   - id: publisher
-    agent: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.4.0
+    agent: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.4.2
     approval: before
     approval_timeout_s: 3600    # 선택 — Gate.deadline 이 되고, 지나면 만료된다 (6)
     on_reject: stop             # 선택 — stop (기본) | skip_iteration (service 만, 8)
@@ -868,7 +871,7 @@ spec:
         strategy: summarize
         over_tokens: 4000        # 필드의 추정 토큰이 이 값을 넘으면
         keep_last: 3             # 최근 3건은 원문으로 두고 나머지를 요약 1건으로 접는다
-        compactor: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.4.0   # 요약을 쓰는 에이전트 — 이 그래프의 노드 에이전트여야 한다
+        compactor: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.4.2   # 요약을 쓰는 에이전트 — 이 그래프의 노드 에이전트여야 한다
         template: summarize_state        # 그 에이전트 promptset 의 템플릿 이름
 ```
 
@@ -1031,6 +1034,21 @@ connections:
    - 노드가 state 전체를 덮어쓰는 패턴 금지 — 선언된 키만 병합
    - 리스트 필드의 크기는 `state.compaction` 으로 다스린다 — 노드가 스스로 잘라 돌려주는 대신
      경계에서 한 번 (State Compaction)
+   - **노드 출력 하나의 크기 상한** (#793, `orchestrator/state.py` `MAX_NODE_OUTPUT_BYTES`, 1 MiB — 설정 키 없음):
+     `output_map` 으로 만든 갱신 (에이전트 노드 · decision 노드 · `approval: after` 가 보류할 출력 모두 같은
+     `merge_output`) 을 runtime 의 Control API 본문과 같은 모양 (압축 JSON, UTF-8, `ensure_ascii` 없음) 으로 직렬화한
+     바이트 수로 잰다. state 전체가 아니라 그 노드의 갱신만 재고, 비용은 출력 크기에 비례한다. 상한과 같으면 통과하고 넘으면
+     병합하지 않고 노드가 `GRAPH_003` (`retryable=False`, `details`: `kind: size` · `field` (가장 큰 필드) · `size_bytes` ·
+     `limit` · `node_id` — 값은 싣지 않는다) 으로 실패한다. checkpoint 에는 병합 전 state 가 남는다. 근거: Agent Control API 본문
+     상한 4 MiB (`agentd.server.MAX_BODY_BYTES`) — 직렬화 바이트라 JSON 이스케이프가 이미 들어 있고, 상한 크기의 출력 셋과
+     TaskRequest 봉투를 한 노드가 읽어도 4 MiB 안에 든다. JSON 으로 만들 수 없는 값은 `str` 로 재고 그래도 잴 수 없는 필드 (짝 없는
+     surrogate · 순환 참조) 는 그 필드만 세지 않는다 — 필드마다 재므로 옆 필드는 그대로 재고, 크기 검사가 새 실패를 만들지 않는다. 병합은 압축보다 먼저라 `state.compaction`
+     을 선언해도 한 노드의 큰 출력은 실패한다. 실패는 기존 노드 실패 규칙을 따른다 (mission run 실패, service 는 iteration 실패 →
+     `max_failure_streak` 뒤 `GRAPH_005`). 재개로는 풀리지 않는다 — 임대 만료로 가져온 재개는 같은 `task_id` 라
+     agentd 완료 캐시가 같은 출력을 돌려주고, 실패로 끝난 run 의 재개 (`epoch` 가 오른다, 02 Idempotency) 는 같은 입력으로
+     노드를 다시 돌려 같은 크기의 출력을 낼 것이다. 에이전트 · 그래프를 고쳐 버전을 올리고 새 run 을 제출한다. 여러 노드 출력이 쌓여 뒤 요청이 4 MiB 를 넘는
+     것은 막지 않는다 — `input_budget` (Delivery Budget) 과 `state.compaction` 의 몫이다. 실패 로그는 builder 의 ERROR
+     `node output exceeds state size limit` (`field` · `size_bytes` · `limit`) 이고 새 메트릭은 없다
 5. **Subgraphs**: 그래프는 다른 그래프를 노드로 참조 가능
    (`graph: graphs/sub-review@1.0.0`) — 순환 참조는 검증에서 차단
 
@@ -1141,7 +1159,8 @@ graphs/{name}.yaml
      하위 호환 추가 (신규 tool, optional 파라미터) = minor
    - Promptset: 필수 변수 추가·삭제 등 변수 스키마 breaking 변경 = **major** /
      optional 변수 추가·문구 수정 = minor/patch
-   - Memoryset: 임베딩 모델/차원 변경 = minor 이상 (전체 재인덱싱 수반)
+   - Memoryset: 임베딩 모델/차원 변경 = minor 이상 (전체 재인덱싱 수반) /
+     `curation` 의 `question` 교체 · 필드 추가·제거 = minor 이상 (정리 판정이 달라진다), 수치 (`grace_days` 등) 조정 = patch
    - Decisionset: 질문 삭제·이름 변경·`kind` 변경·보기/등급 집합 변경 = **major** /
      `ask` 문구 수정 = minor (구간 재보정 수반) / 구간 · `use_bands` 만 조정 = patch
    - Skillpack: skill 삭제·이름 변경 = **major** / skill 추가·`description` 변경(모델이 skill 을

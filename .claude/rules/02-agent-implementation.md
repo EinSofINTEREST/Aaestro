@@ -184,7 +184,7 @@ spec:
 
   memory:                       # 컨텍스트 메모리 space — 09 참조
     spaces:
-      - ref: memorysets/agent-longterm@0.1.0
+      - ref: memorysets/agent-longterm@0.2.0
         as: longterm
 
   decision:                     # 결정 모델 — 01 Decision Models. 선택: 없으면 모든 쓰임이 원래 경로다

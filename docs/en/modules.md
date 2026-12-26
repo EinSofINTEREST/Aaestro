@@ -39,7 +39,7 @@ control plane, Memory Service) print the file and the offending keys on one line
 non-zero. A misspelled narrowing declaration (`allowed_tool`, `egres`,
 `mod`) therefore cannot fall back to a wider default. Declarations in the rules that the v0.1
 schema does not accept yet (e.g. memoryset
-`compaction.importance`) are rejected the same way.
+`retention`, the old memoryset retention key) are rejected the same way.
 
 The agent daemon inside the container validates its manifest with the same strictness as the
 control plane, so "a validated declaration" means the same thing in every process. The cost: a
@@ -52,7 +52,7 @@ field.
 |---|---|---|
 | **Skillset** | Python tools (capabilities) | `modules/skillsets/{name}/{version}/` |
 | **Promptset** | Jinja2 templates + variable schemas | `modules/promptsets/{name}/{version}/` |
-| **Memoryset** | Memory policy — scope, index, retention, recall | `modules/memorysets/{name}/{version}/` |
+| **Memoryset** | Memory policy — scope, index, curation, recall | `modules/memorysets/{name}/{version}/` |
 | **Decisionset** | Typed decision questions — wording, options, probability bands | `modules/decisionsets/{name}/{version}/` |
 | **Skillpack** | Agent Skills directories (`SKILL.md` + files), unmodified | `modules/skillpacks/{name}/{version}/` |
 | **Agent** | Contract — model, modules, protocols, resources | `agents/{name}/manifest.yaml` |
@@ -442,14 +442,21 @@ render rules is tracked by the framework version.
 ## Memorysets
 
 A memoryset pins the policy of a memory space: scope (`run | local | group | global`),
-embedding model (fixed per version), chunking, hybrid search weights, retention/compaction,
-and recall defaults (k, min score, token budget). `recall.k` is capped at 200, the Memory
+embedding model (fixed per version), chunking, hybrid search weights, curation (decision-model
+judged cleanup — there is no TTL), and recall defaults (k, min score, token budget). `recall.k` is capped at 200, the Memory
 Service search limit (`MOD_003` above it). Attachment location must match the
 scope: manifest (local), graph (run), `groups/<name>.yaml` (group),
 `groups/global.yaml` (global).
 Deploy validation enforces it (`MOD_003` on a mismatch, `MOD_001` for a group or graph space that
 does not resolve), and rejects a `service` graph that attaches a run-scope memoryset without
-`retention.compaction` (`MOD_003`).
+`curation` (`MOD_003`); every permanent scope (local, group, global) must declare `curation` too. The
+`curation.question` (a full `decisionsets/{name}@{version}#question` ref) is resolved at every attachment
+location: a missing decisionset or question is `MOD_001`, a question that is not a `predicate` is `MOD_003`.
+The old `retention` key (`ttl_days`, `compaction`) is rejected at load (`MOD_003`). Only `reject` deactivates an
+entry; `act`, `uncertain` and an unavailable provider keep it. Status: the declaration is accepted (schema and deploy
+validation), but the cleanup loop is not yet wired into the Memory Service (the round engine is #1220; the loop
+registration and the provider / mode (record | enforce) setting are the next step). The shipped modules are
+`memorysets/{agent-longterm,domain-knowledge,org-facts,run-scratch}@0.2.0`.
 
 ## Skillpacks
 
@@ -698,7 +705,7 @@ spec:
         strategy: summarize
         over_tokens: 4000
         keep_last: 3
-        compactor: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.4.0
+        compactor: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.4.2
         template: summarize_state
 ```
 
@@ -881,7 +888,7 @@ mission graphs and agent nodes can.
 ```yaml
 nodes:
   - id: publisher
-    agent: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.4.0
+    agent: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.4.2
     approval: before
     approval_timeout_s: 3600    # optional — the gate expires this long after it is reached
     on_reject: stop             # optional — stop (default) | skip_iteration (service only)

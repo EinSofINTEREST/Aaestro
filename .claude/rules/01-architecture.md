@@ -290,7 +290,7 @@ spec:
 
   memory:                        # 그룹 스코프 memory space — 09 참조
     spaces:
-      - ref: memorysets/domain-knowledge@0.1.0
+      - ref: memorysets/domain-knowledge@0.2.0
         as: knowledge
         mode: rw                 # 멤버 기본 권한 (rw | ro)
 
@@ -504,7 +504,7 @@ TypeSafe 의 Jev 이지만, 시스템은 Jev 가 아니라 **`DecisionModel` 계
 2. **없어도 같은 답에 이른다**: provider 가 없거나 닿지 않으면 `uncertain` 과 같이 취급해
    원래 경로로 간다. 결정 모델을 빼도 정확성은 같고 비용·지연·노이즈만 달라져야 한다 —
    그렇지 않은 쓰임은 결정 모델의 자리가 아니다
-3. **결정은 기록된다**: 결정 노드의 답은 graph state 에, 회상 필터·compaction 의 답은 로그와
+3. **결정은 기록된다**: 결정 노드의 답은 graph state 에, 회상 필터·메모리 정리의 답은 로그와
    메트릭에 남는다. **edge 조건 안에서 결정 모델을 부르지 않는다** — checkpoint 에서 재개할 때
    다시 판정하면 같은 run 이 다른 길로 간다
 4. **질문은 모듈이다**: 질문 문구·보기·등급·구간은 `decisionsets/{name}@{version}` 으로 버전
@@ -524,7 +524,7 @@ TypeSafe 의 Jev 이지만, 시스템은 Jev 가 아니라 **`DecisionModel` 계
 | 입력 판별 — 도구 결과·A2A 응답·기억에 지시문이 섞였는가 | predicate | manifest `spec.decision.input_screen` | 표시 없음 | [02](02-agent-implementation.md), [09](09-memory-context.md) |
 | 리뷰 1차 판정 — 초안이 기준을 넘는가 | rating / predicate | 그래프 decision 노드 | LLM 리뷰어로 | [04](04-module-system.md) |
 | 분기 판정 — 조건이 읽을 불리언·소수 선택지 | predicate / choice | 그래프 decision 노드 | 기본 edge 로 | [04](04-module-system.md) |
-| compaction 중요도 — 원문 유지 vs 요약 | rating | memoryset `compaction.importance` | 저장된 `importance` | [09](09-memory-context.md) |
+| 메모리 정리 — 이 기억이 남길 가치가 있는가 | predicate | memoryset `curation.question` | 남김 (`reject` 만 비활성화) | [09](09-memory-context.md) |
 | 도구 게이트 — 부수효과 호출이 태스크 입력과 맞는가 | predicate | manifest `spec.decision.tool_gates` | 차단 + 사유 (설정) | [02](02-agent-implementation.md) |
 
 ### 쓰지 않는 곳
@@ -541,7 +541,7 @@ TypeSafe 의 Jev 이지만, 시스템은 Jev 가 아니라 **`DecisionModel` 계
 
 ### 📋 Planned (v0.1.0 — bootstrap)
 
-> **구현 상태**: 아래 "Decision Models" 항목의 선언 중 memoryset `compaction.importance` 는 스키마가 아직 받지 않아 모르는 키로 거절된다 (`MOD_003`). 그래프 노드 `decision` 은 구현됐다 (#598 — 04 Decision Nodes). 구간 보정 명령 `aaestro decision calibrate` 도 구현됐다 (#601 — 06 Calibration) — 단건 · 묶음 두 모양을 보정하고 구간은 쓰임별로 선언할 수 있다 (#989, 04 Decisionset Rules 2). manifest `spec.decision` 과 설정 `decision:` 은 스키마 · 배포 검증까지 받는다 (#593). 이그레스 프록시의 결정 provider 종단과 agentd 의 provider 클라이언트 생성은 있다 (#595). 회상 필터와 도구 결과의 입력 판별 (#596), 회상 기억의 입력 판별 (#785 — 태스크당 묶음 한 요청), 도구 게이트 (#597) 가 그 클라이언트를 부른다 — manifest 쓰임은 모두 연결됐다.
+> **구현 상태**: 아래 "Decision Models" 항목의 선언 중 memoryset `curation` (메모리 정리, #599 · #1223) 은 선언만 받는다 — 스키마 · 배포 검증까지이고 정리 루프는 아직 Memory Service 에 연결되지 않았다 (회차 엔진 #1220 진행 중, 루프 등록 · 설정은 다음 단계). 옛 키 `retention` 은 모르는 키로 거절된다 (`MOD_003`). 그래프 노드 `decision` 은 구현됐다 (#598 — 04 Decision Nodes). 구간 보정 명령 `aaestro decision calibrate` 도 구현됐다 (#601 — 06 Calibration) — 단건 · 묶음 두 모양을 보정하고 구간은 쓰임별로 선언할 수 있다 (#989, 04 Decisionset Rules 2). manifest `spec.decision` 과 설정 `decision:` 은 스키마 · 배포 검증까지 받는다 (#593). 이그레스 프록시의 결정 provider 종단과 agentd 의 provider 클라이언트 생성은 있다 (#595). 회상 필터와 도구 결과의 입력 판별 (#596), 회상 기억의 입력 판별 (#785 — 태스크당 묶음 한 요청), 도구 게이트 (#597) 가 그 클라이언트를 부른다 — manifest 쓰임은 모두 연결됐다.
 
 - **Core Framework**
   - Agent interface + manifest schema (pydantic)
@@ -560,7 +560,7 @@ TypeSafe 의 Jev 이지만, 시스템은 Jev 가 아니라 **`DecisionModel` 계
   - Skillset / promptset / memoryset / decisionset / skillpack loaders + local registry
 - **Decision Models**
   - `DecisionModel` 계약 + Jev provider 어댑터 + 판정 구간
-  - 회상 필터 · 입력 판별 · 그래프 decision 노드 · 도구 게이트 · compaction 중요도
+  - 회상 필터 · 입력 판별 · 그래프 decision 노드 · 도구 게이트 · 메모리 정리
 - **Memory System**
   - Memory Service (space + access token) / 하이브리드 인덱스 (vector + lexical)
   - Auto-recall + `memory_search` tool
@@ -912,7 +912,8 @@ observability:
    질문이 해석되고, 그 질문을 쓰는 에이전트가 `spec.decision.provider` 를 선언했으며, provider 가
    decisionset 의 `locale` 을 지원하는가. 그래프 decision 노드의 `output_map` 이 `decision.` 키만
    읽는가 — manifest 쓰임은 alias · 질문 해석 `MOD_001`, 질문 종류 · locale `MOD_003`, 질문 state 조각이 쓰임의 슬롯과 다름 `MOD_004`, 설정에 없는
-   provider `VAL_002` (02 Manifest Rules 8)
+   provider `VAL_002` (02 Manifest Rules 8). memoryset 의 `curation.question` 도 모든 부착 위치 (manifest · group · global · 그래프) 에서 같이 해석한다 —
+   decisionset · 질문이 없으면 `MOD_001`, predicate 가 아니면 `MOD_003`
 10. 모든 모델 provider (primary · fallback · 노드/배포 override) 가 프록시가 종단하는 provider 이고 (`MODEL_PROVIDERS`),
     프록시를 쓰면 `runtime.egress_proxy.providers` 에 있으며, override 의 provider 는 manifest 가
     선언한 집합 안인가. 프록시를 쓰면 그 provider 에 프록시의 **실제 upstream** 이 있는가 — 배포마다
@@ -925,7 +926,7 @@ observability:
     템플릿 본문은 읽지 않는다 — 빈 렌더는 agentd 기동이 거절한다 (`MOD_003`)
 12. memory 부착 선언이 memoryset 정책과 맞는가 — 그룹 · 그래프가 부착한 ref 가 해석되고 (`MOD_001`),
     부착 위치 (manifest · group · global · 그래프) 가 memoryset 의 `spec.scope` 와 같으며 (`MOD_003`),
-    service 그래프가 부착한 run scope memoryset 이 compaction 을 선언하는가 (`MOD_003`)
+    영구 스코프 (local · group · global) memoryset 과 service 그래프가 부착한 run scope memoryset 이 `curation` 을 선언하는가 (`MOD_003`)
 
 ## Scalability Considerations
 
