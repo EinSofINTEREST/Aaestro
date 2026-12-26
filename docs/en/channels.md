@@ -185,6 +185,14 @@ connection permission. A binding may target a graph or agent of any group.
      guarantee that it lands). The gateway answers `Your message was passed to the task in progress.`. When
      the run cannot take it (an approval wait, between nodes, a node that does not support it) the message is
      **not** started as a new run; the gateway answers `The task in progress cannot take your message right now; it was not started as a new request.`.
+     Only an instruction the run accepted enters the session history of later runs. While it is being passed
+     the turn reads `steered`; if the run ends meanwhile, the next run waits for the outcome before it is
+     assembled (up to 20 seconds — the steer call is cut at 10 seconds in total, plus 10 seconds for the
+     outcome write: the session store's 5-second lock wait and slack).
+     The periodic check does not wait: it leaves such a session to its next pass. An instruction the run
+     refused, a steer call that ran past its 10 seconds (its outcome is unknown), and one still unsettled
+     after the 20 seconds (the passing process died) are settled as `ignored` (`ignored_by: followup`) and
+     stay out of the history (#1197).
    - `ignore` — the message is recorded and dropped, with no notice.
 
    A session whose `idle_close_s` has passed without activity is closed by the control plane and the
@@ -571,6 +579,13 @@ is disabled for the app, startup fails with `CFG_002`.
 
 - The `steer` follow-up is passed to the control plane's session; whether it lands is up to the run (accepted at the
   next turn boundary, not guaranteed). An agent target accepts the `new_run` follow-up only.
+- A steer can be settled as `ignored` although the agent of that run may have read it; later runs then do not see it in
+  their history. This happens when the steer call ran past its 10-second total limit, when the outcome could not be
+  written (a storage failure right after the agent accepted it — the turn stays unsettled until the 20-second limit),
+  or when the control plane that passed it died or stalled. A next run waits up to 20 seconds for an unsettled steer
+  before it starts.
+- A session that takes over a closed one carries an excerpt of the old turns; a steer of the old session that was still
+  unsettled when the excerpt was taken is left out of it.
 - A watched session, turn or run that answers `401` (or `NF_001`) is treated as gone and its watch is closed — at the end of
   the poll cycle. The control plane answers the same `401` when the channel token itself is refused (a wrong or rotated token), so the
   gateway cannot tell a vanished session from a refused token. If **every** answer of a cycle is `401` and the auth check below fails too, it takes it for a token problem and

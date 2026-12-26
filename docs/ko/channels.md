@@ -170,6 +170,11 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
    - `steer` — 진행 중 run 에 메시지를 넘긴다 (다음 턴 경계에서 접수 — 반영 보장은 아니다). 게이트웨이는
      `Your message was passed to the task in progress.` 로 답한다. run 이 받을 수 없으면 (승인 대기 · 노드 사이 ·
      미지원) 새 run 으로 **시작하지 않고** `The task in progress cannot take your message right now; it was not started as a new request.` 로 답한다.
+     run 이 접수한 지시만 이후 run 의 세션 이력에 실린다. 전달하는 동안 턴은 `steered` 로 보이고, 그 사이 run 이
+     끝나면 다음 run 은 결과를 기다린 뒤 조립된다 (최대 20초 — steer 호출을 총 10초에서 끊고 결과 쓰기 몫 10초 (세션 저장소의 잠금 대기 5초 + 여유) 를
+     더했다). 주기 확인은 기다리지 않고 그 세션을 다음 주기로 미룬다. run 이 거절한 지시, 10초를 넘긴 steer 호출 (결과를
+     모른다), 20초가 지나도 정해지지 않은 지시 (전달하던 프로세스가 죽음) 는 `ignored` (`ignored_by: followup`) 로
+     확정되고 이력에 실리지 않는다 (#1197).
    - `ignore` — 메시지를 기록하고 버린다. 안내는 없다.
 
    `idle_close_s` 가 지나도록 활동이 없던 세션은 control plane 이 닫고, 메시지는 이어받는 세션에 들어간다
@@ -502,6 +507,11 @@ run 은 보거나 결정하지 못한다. run 목록 · drain · cancel · resum
 
 - `steer` 후속 메시지는 control plane 의 세션에 넘겨지고 반영 여부는 run 이 정한다 (다음 턴 경계에서 접수, 보장 아님).
   에이전트 대상은 `new_run` 후속만 받는다.
+- 그 run 의 에이전트가 보았을 수 있는 steer 도 `ignored` 로 확정될 수 있고, 그러면 이후 run 의 이력에서 빠진다.
+  steer 호출이 총 10초 상한을 넘긴 경우, 에이전트가 접수한 직후 결과를 쓰지 못한 경우 (저장소 장애 — 20초 상한까지
+  정해지지 않은 채 남는다), 전달한 control plane 이 죽거나 멈춘 경우다. 다음 run 은 정해지지 않은 steer 를 최대 20초
+  기다린 뒤 시작한다.
+- 닫힌 세션을 이어받은 세션은 옛 턴의 발췌를 싣는다 — 발췌를 뜰 때 아직 정해지지 않은 옛 세션의 steer 는 빠진다.
 - 세션 · 턴 · run 감시가 `401` (또는 `NF_001`) 로 답하면 사라진 것으로 보고 주기 끝에 그 감시를 닫는다. 채널 토큰 자체가 거절돼도
   (틀리거나 바뀐 토큰) control plane 은 같은 `401` 로 답하므로 게이트웨이는 사라진 세션과 거절된 토큰을 구별하지 못한다.
   한 주기의 답이 **전부** `401` 이고 아래의 인증 확인도 실패하면 토큰 문제로 보고 아무것도 닫지 않는다 (ERROR `channel token refused for every watch,

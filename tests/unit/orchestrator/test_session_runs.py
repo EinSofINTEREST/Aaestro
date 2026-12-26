@@ -8,7 +8,9 @@ run 이 하나만 뜨는지를 본다. 실제 sleep 은 없다 — 시계는 주
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
+import threading
 from typing import Any
 
 import httpx
@@ -18,6 +20,7 @@ from structlog.testing import capture_logs
 
 from aaestro.core.agent import TaskResult
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.orchestrator import session_runs
 from aaestro.orchestrator.checkpoint import CheckpointerKind, mark_checkpointer_kind
 from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.run import RunManager
@@ -26,6 +29,9 @@ from aaestro.orchestrator.runstore import RunRecord, SqliteRunStore
 from aaestro.orchestrator.session_runs import (
     SESSION_CLAIM_GRACE_S,
     SESSION_SWEEP_INTERVAL_S,
+    STEER_DELIVERY_DEADLINE_S,
+    STEER_WAIT_ROUNDS,
+    MessageOutcome,
     SessionMessage,
     SessionService,
     SessionTarget,
@@ -35,6 +41,8 @@ from aaestro.orchestrator.sessions import (
     IgnoreCause,
     InMemorySessionStore,
     SessionCreator,
+    SessionRecord,
+    SessionStatus,
     SqliteSessionStore,
     TurnRole,
     TurnState,
@@ -1024,9 +1032,10 @@ async def test_a_retry_after_a_cancelled_steer_does_not_deliver_it_again(run_sto
     )
     await runtime.steering.wait()
     first.cancel()
+    # 취소된 요청도 전달 결과를 기록한 뒤에 끝난다 (#1197) — 전달을 끝내야 취소가 올라온다
+    runtime.steer_gate.set()
     with pytest.raises(asyncio.CancelledError):
         await first
-    runtime.steer_gate.set()
     retry = await sessions.post(
         session.session_id, message("brief", followup="steer", message_id="m-1")
     )
@@ -1060,29 +1069,636 @@ async def test_a_steer_carries_a_stable_steer_id_derived_from_the_message(run_st
     assert unkeyed is None
 
 
-async def test_a_steer_accepted_while_the_run_ends_reaches_the_next_history(run_store):
-    """F — 전달하는 사이 run 이 끝나 다음 run 이 조립돼도 접수된 steer 가 이력에 있다."""
-    runtime = SteeringRuntime()
-    sessions = wired(runtime, run_store, InMemorySessionStore())
+def ticking(sessions: SessionService, *, clock: Clock | None = None) -> asyncio.Event:
+    """전달 중 steer 를 기다리는 sleep 대역 — 기다림을 알리고, ``clock`` 이면 마감을 넘긴다."""
+    waiting = asyncio.Event()
+    ticks = 0
+
+    async def tick(_delay: float) -> None:
+        nonlocal ticks
+        ticks += 1
+        if ticks > 1000:  # 끝나지 않는 기다림을 멈춤 대신 실패로 드러낸다
+            raise AssertionError("the delivering steer was never resolved")
+        waiting.set()
+        if clock is not None:
+            clock.now += STEER_DELIVERY_DEADLINE_S + 1
+        await asyncio.sleep(0)
+
+    sessions.sleep = tick
+    return waiting
+
+
+async def _steer_while_the_run_ends(
+    runtime: SteeringRuntime, sessions: SessionService
+) -> tuple[str, MessageOutcome]:
+    """run "one" 이 도는 중 "two" 를 큐에 두고 steer 를 보낸다 — 전달이 멈춘 사이 run 이 끝나고
+    다음 run 의 제출이 확정을 기다리는지 본 뒤 전달을 끝낸다."""
     session = await sessions.create(GRAPH_TARGET)
     runtime.gate.clear()
     await sessions.post(session.session_id, message("one"))
     await until(lambda: len(runtime.inputs) == 1)
     await sessions.post(session.session_id, message("two"))
     runtime.steer_gate.clear()
+    waiting = ticking(sessions)
 
     steering = asyncio.create_task(
         sessions.post(session.session_id, message("brief", followup="steer"))
     )
     await runtime.steering.wait()
-    runtime.gate.set()  # 전달이 끝나기 전에 run 이 끝나고 큐의 다음 메시지가 조립된다
-    await until(lambda: len(runtime.inputs) == 2)
+    runtime.gate.set()  # 전달이 확정되기 전에 run 이 끝난다
+    await until(waiting.is_set)  # 다음 run 의 제출이 확정을 기다린다
+    assert len(runtime.inputs) == 1
     runtime.steer_gate.set()
     outcome = await steering
     await settle(sessions)
+    return session.session_id, outcome
+
+
+async def test_a_steer_accepted_while_the_run_ends_reaches_the_next_history(run_store):
+    """F — 전달하는 사이 run 이 끝나면 다음 run 의 제출이 확정을 기다려 접수된 steer 를 싣는다."""
+    runtime = SteeringRuntime()
+    sessions = wired(runtime, run_store, InMemorySessionStore())
+
+    _, outcome = await _steer_while_the_run_ends(runtime, sessions)
 
     assert outcome.result == "steered"
     assert ("steer", "brief") in history_of(runtime.inputs[1])
+
+
+# --- #1197: 전달에 실패하는 steer 의 창 -------------------------------------------------
+
+
+async def test_steer_delivery_fails_after_the_next_run_is_assembled_keeps_it_out_of_history(
+    run_store,
+):
+    """#1197 — 전달이 멈춘 사이 run 이 끝나고 그 뒤 전달이 실패하면 지시는 다음 이력에 없다."""
+    runtime = SteeringRuntime(supported=False)
+    store = InMemorySessionStore()
+    sessions = wired(runtime, run_store, store)
+
+    sid, outcome = await _steer_while_the_run_ends(runtime, sessions)
+
+    assert outcome.result == "steer_unavailable"
+    assert store.turns(sid)[outcome.seq - 1].state == TurnState.IGNORED
+    assert ("steer", "brief") not in history_of(runtime.inputs[1])
+
+
+@pytest.mark.parametrize(
+    ("supported", "state", "carried"),
+    [(False, TurnState.IGNORED, False), (True, TurnState.STEERED, True)],
+    ids=["delivery-fails", "delivery-accepted"],
+)
+async def test_steer_cancelled_mid_delivery_records_the_delivery_result(
+    run_store, supported, state, carried
+):
+    """#1197 — 요청이 전달 도중 취소돼도 전달 결과대로 확정하고 취소를 올린다."""
+    runtime = SteeringRuntime(supported=supported)
+    store = InMemorySessionStore()
+    sessions = wired(runtime, run_store, store)
+    session = await sessions.create(GRAPH_TARGET)
+    runtime.gate.clear()
+    await sessions.post(session.session_id, message("one"))
+    await until(lambda: len(runtime.inputs) == 1)
+    runtime.steer_gate.clear()
+
+    steering = asyncio.create_task(
+        sessions.post(session.session_id, message("brief", followup="steer"))
+    )
+    await runtime.steering.wait()
+    steering.cancel()
+    runtime.steer_gate.set()
+    with pytest.raises(asyncio.CancelledError):
+        await steering
+    steer = next(t for t in store.turns(session.session_id) if t.role == TurnRole.STEER)
+    assert steer.state == state
+    runtime.gate.set()
+    await settle(sessions)
+    await sessions.post(session.session_id, message("two"))
+    await settle(sessions)
+    await sessions.post(session.session_id, message("three"))
+    await settle(sessions)
+
+    assert not sessions.deliveries
+    for later in runtime.inputs[1:]:
+        assert (("steer", "brief") in history_of(later)) is carried
+
+
+async def test_a_delivering_steer_left_by_a_dead_process_expires_before_the_next_run(run_store):
+    """#1197 — delivering 만 남기고 죽은 프로세스 — 다음 run 이 마감 뒤 ignored 로 확정하고 낸다."""
+    clock = Clock()
+    runtime = ChatRuntime()
+    store = InMemorySessionStore(clock=clock)
+    sessions = wired(runtime, run_store, store, clock=clock)
+    session = await sessions.create(GRAPH_TARGET)
+    runtime.gate.clear()
+    first = await sessions.post(session.session_id, message("one"))
+    await until(lambda: len(runtime.inputs) == 1)
+    await sessions.post(session.session_id, message("two"))
+    # 전달 호출 없이 턴만 남긴다 — 확정하기 전에 죽은 프로세스
+    store.append_turn(
+        session.session_id,
+        TurnRole.STEER,
+        "brief",
+        run_id=first.run_id,
+        state=TurnState.DELIVERING,
+    )
+    waiting = ticking(sessions, clock=clock)
+
+    runtime.gate.set()
+    await settle(sessions)
+
+    assert waiting.is_set()
+    steer = store.turns(session.session_id)[2]
+    assert (steer.state, steer.ignored_by) == (TurnState.IGNORED, IgnoreCause.FOLLOWUP)
+    assert [i["message"] for i in runtime.inputs] == ["one", "two"]
+    assert ("steer", "brief") not in history_of(runtime.inputs[1])
+
+
+async def test_sweep_expires_overdue_delivering_steers_also_in_closed_sessions():
+    """#1197 — 주기 확인도 마감이 지난 delivering 턴을 ignored 로 확정한다 (닫힌 세션 포함)."""
+    clock = Clock()
+    store = InMemorySessionStore(clock=clock)
+    sessions = SessionService(store=store, clock=clock)
+    record = SessionRecord(
+        session_id="s-1",
+        owner="operator",
+        created_by=SessionCreator.OPERATOR,
+        target={"agent": ECHO, "input_key": "q"},
+        created_at=clock.now,
+        last_activity=clock.now,
+    )
+    store.create(record)
+    store.append_turn("s-1", TurnRole.STEER, "old", state=TurnState.DELIVERING)
+    store.close_session("s-1", now=clock.now)
+    clock.now += STEER_DELIVERY_DEADLINE_S + 1
+    store.create(dataclasses.replace(record, session_id="s-2"))
+    store.append_turn("s-2", TurnRole.STEER, "fresh", state=TurnState.DELIVERING)
+
+    await sessions.sweep()
+
+    old, fresh = store.turns("s-1")[0], store.turns("s-2")[0]
+    assert (old.state, old.ignored_by) == (TurnState.IGNORED, IgnoreCause.FOLLOWUP)
+    assert fresh.state == TurnState.DELIVERING
+
+
+async def test_a_steer_already_resolved_is_not_overwritten_by_the_deadline():
+    """#1197 — 마감 확정은 조건부다 — 그 사이 steered 로 확정된 턴은 건드리지 않는다."""
+    clock = Clock()
+    store = InMemorySessionStore(clock=clock)
+    sessions = SessionService(store=store, clock=clock)
+    store.create(
+        SessionRecord(
+            session_id="s-1",
+            owner="operator",
+            created_by=SessionCreator.OPERATOR,
+            target={"agent": ECHO, "input_key": "q"},
+            created_at=clock.now,
+            last_activity=clock.now,
+        )
+    )
+    store.append_turn("s-1", TurnRole.STEER, "brief", state=TurnState.DELIVERING)
+    stale = store.turns("s-1")
+    store.set_turn_state("s-1", 1, TurnState.STEERED, expect=TurnState.DELIVERING)
+    clock.now += STEER_DELIVERY_DEADLINE_S + 1
+
+    assert await sessions._expire_steers(stale, now=clock.now) == []
+    assert store.turns("s-1")[0].state == TurnState.STEERED
+
+
+async def test_a_delivering_steer_reads_as_steered_outside(run_store):
+    """#1197 — 전달 중은 내부 상태다 — post 결과 · 재전송 · 턴 조회 모두 steered 로 보인다."""
+    runtime = SteeringRuntime()
+    store = InMemorySessionStore()
+    sessions = wired(runtime, run_store, store)
+    session = await sessions.create(GRAPH_TARGET)
+    runtime.gate.clear()
+    await sessions.post(session.session_id, message("one"))
+    await until(lambda: len(runtime.inputs) == 1)
+    runtime.steer_gate.clear()
+
+    steering = asyncio.create_task(
+        sessions.post(session.session_id, message("brief", followup="steer", message_id="m-1"))
+    )
+    await runtime.steering.wait()
+    replay = await sessions.post(
+        session.session_id, message("brief", followup="steer", message_id="m-1")
+    )
+    turn = store.turns(session.session_id)[replay.seq - 1]
+    view = turn_view(turn)
+    runtime.steer_gate.set()
+    outcome = await steering
+    runtime.gate.set()
+    await settle(sessions)
+
+    assert turn.state == TurnState.DELIVERING
+    assert view["state"] == "steered" and "ignored_by" not in view
+    assert replay.result == "steered" and replay.run_id
+    assert outcome.result == "steered" and outcome.seq == replay.seq
+    assert len(runtime.steers) == 1
+
+
+async def test_two_services_on_one_store_deliver_one_steer_once(run_store):
+    """#1197 — 같은 저장소의 두 서비스가 같은 지시를 동시에 받아도 전달은 한 번이다."""
+    runtime = SteeringRuntime()
+    sessions = wired(runtime, run_store, InMemorySessionStore())
+    other = SessionService(store=sessions.store, runs=sessions.runs, clock=sessions.clock)
+    session = await sessions.create(GRAPH_TARGET)
+    runtime.gate.clear()
+    await sessions.post(session.session_id, message("one"))
+    await until(lambda: len(runtime.inputs) == 1)
+
+    outcomes = await asyncio.gather(
+        *(
+            s.post(session.session_id, message("brief", followup="steer", message_id="m-1"))
+            for s in (sessions, other)
+        )
+    )
+    runtime.gate.set()
+    await settle(sessions, other)
+
+    assert len(runtime.steers) == 1
+    assert {o.result for o in outcomes} == {"steered"}
+    assert outcomes[0].seq == outcomes[1].seq
+
+
+def test_history_leaves_out_delivering_steers_for_every_reader():
+    """#1197 — 이력 조립 (`_ordered`) 이 delivering 을 싣지 않는다 — 새 run 입력 · 이어받기 발췌 ·
+    닫기 요약 · 창 접기가 모두 이 한 곳을 쓴다 (이어받기 발췌는 확정을 기다리지 않는다)."""
+    from aaestro.orchestrator.session_runs import _history
+
+    store = InMemorySessionStore()
+    store.create(
+        SessionRecord(
+            session_id="s-1",
+            owner="operator",
+            created_by=SessionCreator.OPERATOR,
+            target={"agent": ECHO, "input_key": "q"},
+            created_at=1.0,
+            last_activity=1.0,
+        )
+    )
+    store.append_turn("s-1", TurnRole.USER, "one", run_id="r-1", state=TurnState.DONE)
+    store.append_turn("s-1", TurnRole.STEER, "pending", run_id="r-1", state=TurnState.DELIVERING)
+    store.append_turn("s-1", TurnRole.STEER, "taken", run_id="r-1", state=TurnState.STEERED)
+
+    entries = _history(store.turns("s-1"), before=float("inf"))
+
+    assert [(e["role"], e["text"]) for e in entries] == [("user", "one"), ("steer", "taken")]
+
+
+async def _one_running(runtime: ChatRuntime, sessions: SessionService) -> tuple[str, str]:
+    """run "one" 을 붙잡아 둔 세션 — (세션 id, run id)."""
+    session = await sessions.create(GRAPH_TARGET)
+    runtime.gate.clear()
+    first = await sessions.post(session.session_id, message("one"))
+    await until(lambda: len(runtime.inputs) == 1)
+    return session.session_id, first.run_id
+
+
+async def test_a_steer_cancelled_while_its_turn_is_stored_is_still_delivered_once(run_store):
+    """#1197 qa 1 — 턴을 남기는 도중 취소돼도 새 턴이면 전달 · 확정한 뒤 취소를 올린다."""
+    runtime = SteeringRuntime()
+    store = InMemorySessionStore()
+    sessions = wired(runtime, run_store, store)
+    sid, _ = await _one_running(runtime, sessions)
+    entered, release = threading.Event(), threading.Event()
+    real = store.append_turn
+
+    def slow_append(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("state") == TurnState.DELIVERING:
+            entered.set()
+            release.wait(5)
+        return real(*args, **kwargs)
+
+    store.append_turn = slow_append  # type: ignore[method-assign]
+    first = asyncio.create_task(
+        sessions.post(sid, message("brief", followup="steer", message_id="m-1"))
+    )
+    await asyncio.to_thread(entered.wait, 5)
+    first.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    store.append_turn = real  # type: ignore[method-assign]
+    steer = next(t for t in store.turns(sid) if t.role == TurnRole.STEER)
+    retry = await sessions.post(sid, message("brief", followup="steer", message_id="m-1"))
+    runtime.gate.set()
+    await settle(sessions)
+
+    assert steer.state == TurnState.STEERED
+    assert retry.result == "steered" and retry.seq == steer.seq
+    assert len(runtime.steers) == 1
+
+
+async def test_a_steer_delivery_over_the_total_limit_is_settled_ignored(run_store, monkeypatch):
+    """#1197 qa 2 — 전달 호출의 총 시간이 상한을 넘으면 결과를 모르므로 ignored 로 정한다."""
+    monkeypatch.setattr(session_runs, "STEER_DELIVERY_TIMEOUT_S", 0)
+    runtime = SteeringRuntime()
+    store = InMemorySessionStore()
+    sessions = wired(runtime, run_store, store)
+    sid, _ = await _one_running(runtime, sessions)
+    runtime.steer_gate.clear()  # 전달 호출이 돌아오지 않는다
+
+    try:
+        with capture_logs() as logs:
+            steering = asyncio.create_task(sessions.post(sid, message("brief", followup="steer")))
+            await until(steering.done)
+        outcome = steering.result()
+    finally:
+        runtime.steer_gate.set()
+        runtime.gate.set()
+        await settle(sessions)
+
+    assert outcome.result == "steer_unavailable"
+    steer = store.turns(sid)[outcome.seq - 1]
+    assert (steer.state, steer.ignored_by) == (TurnState.IGNORED, IgnoreCause.FOLLOWUP)
+    assert any(e["event"] == "session steer delivery timed out" for e in logs)
+
+
+async def test_the_sweep_defers_a_session_with_a_live_delivering_steer_instead_of_waiting(
+    run_store,
+):
+    """#1197 qa 4 — 주기 확인은 살아 있는 전달을 기다리지 않고 미루고, 마감 뒤 주기에 잇는다."""
+    clock = Clock()
+    runtime = ChatRuntime()
+    store = InMemorySessionStore(clock=clock)
+    sessions = wired(runtime, run_store, store, clock=clock)
+    slept: list[float] = []
+
+    async def record(delay: float) -> None:
+        slept.append(delay)
+        await asyncio.sleep(0)
+
+    sessions.sleep = record
+    session = await sessions.create(GRAPH_TARGET)
+    sid = session.session_id
+    store.append_turn(sid, TurnRole.STEER, "brief", state=TurnState.DELIVERING)
+    store.append_turn(sid, TurnRole.USER, "two", state=TurnState.QUEUED)
+
+    await sessions.sweep()
+
+    assert slept == []
+    assert store.turns(sid)[1].state == TurnState.QUEUED
+    assert runtime.inputs == []
+
+    clock.now += STEER_DELIVERY_DEADLINE_S + 1
+    await sessions.sweep()
+    await settle(sessions)
+
+    assert store.turns(sid)[0].state == TurnState.IGNORED
+    assert [i["message"] for i in runtime.inputs] == ["two"]
+    assert ("steer", "brief") not in history_of(runtime.inputs[0])
+
+
+@pytest.mark.parametrize("path", ["graph_ended_elsewhere", "unfinished_direct", "replied_direct"])
+async def test_the_sweeps_check_of_an_active_run_defers_a_live_delivering_steer(run_store, path):
+    """#1197 qa B — 주기 확인이 run 을 마무리하는 세 경로도 전달 중 steer 를 기다리지 않는다."""
+    store = (
+        InMemorySessionStore()
+    )  # 저장소는 벽시계, 서비스는 1000.0 — 마감이 오지 않는 살아 있는 전달
+    direct = FakeDirect()
+    if path == "graph_ended_elsewhere":
+        runtime = ChatRuntime()
+        # 종료 훅 없이 — 다른 프로세스가 구동해 끝난 run 처럼 세션이 그 run 을 쥔 채 남는다
+        sessions = wired(runtime, run_store, store, hook=False)
+        session = await sessions.create(GRAPH_TARGET)
+        run_id = (await sessions.post(session.session_id, message("one"))).run_id
+        await settle(sessions, idle=False)
+        inputs: list[dict[str, Any]] = runtime.inputs
+    else:
+        sessions = SessionService(store=store, direct=direct)  # type: ignore[arg-type]
+        session = await sessions.create(
+            SessionTarget(agent=ECHO, input_key="q", history_key="past", reply_key="answer")
+        )
+        run_id = "direct-9"
+        assert store.claim_active(session.session_id, run_id, now=sessions.clock())
+        if path == "unfinished_direct":
+            sessions._unfinished[run_id] = (session.session_id, {})
+        else:
+            store.append_turn(
+                session.session_id,
+                TurnRole.ASSISTANT,
+                "re:one",
+                message_id=f"reply:{run_id}",
+                run_id=run_id,
+            )
+        inputs = direct.inputs
+    sid = session.session_id
+    submitted = len(inputs)
+    store.append_turn(sid, TurnRole.STEER, "brief", run_id=run_id, state=TurnState.DELIVERING)
+    queued = store.append_turn(sid, TurnRole.USER, "two", state=TurnState.QUEUED)
+    assert queued
+    slept: list[float] = []
+
+    async def record(delay: float) -> None:
+        slept.append(delay)
+        await asyncio.sleep(0)
+
+    sessions.sleep = record
+
+    await sessions.sweep()
+
+    assert slept == []
+    assert store.get(sid).active_run == ""  # 마무리는 했다 — 다음 run 제출만 미뤘다
+    assert store.turns(sid)[queued[0].seq - 1].state == TurnState.QUEUED
+    assert len(inputs) == submitted
+
+
+async def test_a_wait_whose_clocks_disagree_ends_after_its_round_cap(run_store):
+    """#1197 qa 5 — 두 시계가 어긋나 마감이 오지 않아도 기다림은 반복 상한에서 끝난다."""
+    runtime = ChatRuntime()
+    store = (
+        InMemorySessionStore()
+    )  # 저장소는 벽시계, 서비스는 1000.0 에 멈춘 시계 — 마감이 오지 않는다
+    sessions = wired(runtime, run_store, store)
+    rounds = 0
+
+    async def count(_delay: float) -> None:
+        nonlocal rounds
+        rounds += 1
+        if rounds > 1000:
+            raise AssertionError("the wait never ended")
+        await asyncio.sleep(0)
+
+    sessions.sleep = count
+    sid, run_id = await _one_running(runtime, sessions)
+    await sessions.post(sid, message("two"))
+    store.append_turn(sid, TurnRole.STEER, "brief", run_id=run_id, state=TurnState.DELIVERING)
+
+    with capture_logs() as logs:
+        runtime.gate.set()
+        await settle(sessions)
+
+    assert rounds == STEER_WAIT_ROUNDS
+    assert [i["message"] for i in runtime.inputs] == ["one", "two"]
+    assert ("steer", "brief") not in history_of(runtime.inputs[1])
+    assert store.turns(sid)[2].state == TurnState.DELIVERING
+    assert any(e["event"] == "session steer wait gave up, going on without it" for e in logs)
+
+
+async def test_the_closing_summary_waits_for_a_delivering_steer_and_carries_it():
+    """#1197 qa 6a — 닫힌 세션의 요약은 전달 중 steer 의 확정을 기다려 접수된 것을 싣는다."""
+    clock = Clock()
+    store = InMemorySessionStore(clock=clock)
+    sessions = SessionService(store=store, direct=FakeDirect(), clock=clock)  # type: ignore[arg-type]
+    store.create(
+        SessionRecord(
+            session_id="s-1",
+            owner="operator",
+            created_by=SessionCreator.OPERATOR,
+            target={
+                "agent": ECHO,
+                "input_key": "q",
+                "history_key": "past",
+                "compactor": ECHO,
+                "compactor_template": "summarize",
+            },
+            created_at=clock.now,
+            last_activity=clock.now,
+        )
+    )
+    store.append_turn("s-1", TurnRole.USER, "one", run_id="r-1", state=TurnState.DONE)
+    store.append_turn("s-1", TurnRole.STEER, "brief", run_id="r-1", state=TurnState.DELIVERING)
+    store.close_session("s-1", now=clock.now)
+    summarized: list[list[tuple[str, str]]] = []
+
+    async def accept_then_tick(_delay: float) -> None:
+        # 전달한 쪽 (다른 프로세스일 수 있다) 이 기다리는 사이 접수로 확정한다
+        store.set_turn_state("s-1", 2, TurnState.STEERED, expect=TurnState.DELIVERING)
+        await asyncio.sleep(0)
+
+    async def summarize(_session: SessionRecord, entries: list[dict[str, Any]]) -> str:
+        summarized.append([(e["role"], e["text"]) for e in entries])
+        return "summary"
+
+    sessions.sleep = accept_then_tick
+    sessions._summarize = summarize  # type: ignore[method-assign]
+
+    await sessions._summarize_closed("s-1")
+
+    assert summarized == [[("user", "one"), ("steer", "brief")]]
+    assert store.get("s-1").status == SessionStatus.COMPACTED
+
+
+class BrokenSteerRuntime(SteeringRuntime):
+    """전달 호출이 타입 없는 예외로 끝나는 런타임."""
+
+    async def steer(self, run_id, text, *, by, node=None, steer_id=None) -> SteerReceipt:
+        raise RuntimeError("transport blew up")
+
+
+async def test_a_steer_whose_delivery_raises_is_settled_ignored_and_reraised(run_store):
+    """#1197 qa 6b — 전달이 예상 밖 예외로 끝나도 ignored 로 확정하고 그 예외를 올린다."""
+    runtime = BrokenSteerRuntime()
+    store = InMemorySessionStore()
+    sessions = wired(runtime, run_store, store)
+    sid, _ = await _one_running(runtime, sessions)
+
+    with pytest.raises(RuntimeError, match="transport blew up"):
+        await sessions.post(sid, message("brief", followup="steer"))
+    runtime.gate.set()
+    await settle(sessions)
+
+    steer = next(t for t in store.turns(sid) if t.role == TurnRole.STEER)
+    assert (steer.state, steer.ignored_by) == (TurnState.IGNORED, IgnoreCause.FOLLOWUP)
+
+
+async def test_a_failed_resolve_after_a_delivery_error_keeps_the_original_error(run_store):
+    """#1197 qa 6b — 확정 쓰기마저 실패하면 원래 예외를 올리고 확정 실패는 WARN 으로 남긴다."""
+    runtime = BrokenSteerRuntime()
+    store = InMemorySessionStore()
+    sessions = wired(runtime, run_store, store)
+    sid, _ = await _one_running(runtime, sessions)
+    real = store.set_turn_state
+
+    def refuse_resolve(*args: Any, **kwargs: Any) -> bool:
+        if kwargs.get("expect") == TurnState.DELIVERING:
+            raise AaestroError(
+                category=ErrorCategory.STORAGE, code=ErrorCode.STOR_003, message="locked"
+            )
+        return real(*args, **kwargs)
+
+    store.set_turn_state = refuse_resolve  # type: ignore[method-assign]
+    with capture_logs() as logs, pytest.raises(RuntimeError, match="transport blew up"):
+        await sessions.post(sid, message("brief", followup="steer"))
+    store.set_turn_state = real  # type: ignore[method-assign]
+    runtime.gate.set()
+    await settle(sessions)
+
+    warned = [e for e in logs if e["event"] == "session steer not resolved after a delivery error"]
+    assert [e["error_code"] for e in warned] == ["STOR_003"]
+
+
+async def test_a_steer_after_close_started_is_not_delivered_and_settles_ignored(run_store):
+    """#1197 qa 8 — 닫기가 시작된 뒤의 steer 는 전달을 띄우지 않고 ignored 로 정한다."""
+    runtime = SteeringRuntime()
+    store = InMemorySessionStore()
+    sessions = wired(runtime, run_store, store)
+    sid, _ = await _one_running(runtime, sessions)
+
+    await sessions.close()
+    outcome = await sessions.post(sid, message("brief", followup="steer"))
+    runtime.gate.set()
+    await settle(sessions, idle=False)
+    await sessions.runs.close()
+
+    assert outcome.result == "steer_unavailable"
+    assert runtime.steers == []
+    assert not sessions.deliveries
+    steer = store.turns(sid)[outcome.seq - 1]
+    assert (steer.state, steer.ignored_by) == (TurnState.IGNORED, IgnoreCause.FOLLOWUP)
+
+
+class GatedDirect(FakeDirect):
+    """실행과 steer 전달을 붙잡는 direct 대역 — ``supported`` 로 접수 · 거절을 고른다."""
+
+    def __init__(self, *, supported: bool) -> None:
+        super().__init__()
+        self.supported = supported
+        self.gate = asyncio.Event()
+        self.steering = asyncio.Event()
+        self.steer_gate = asyncio.Event()
+
+    async def invoke(self, task: DirectTask) -> TaskResult:
+        self.inputs.append(dict(task.request.input))
+        await self.gate.wait()
+        return TaskResult.completed(
+            task.request, output={"answer": f"re:{task.request.input['q']}"}
+        )
+
+    async def steer(self, run_id, text, *, by, steer_id=None) -> DirectSteerReceipt:
+        self.steering.set()
+        await self.steer_gate.wait()
+        return DirectSteerReceipt(task_id="t", agent=ECHO, supported=self.supported)
+
+
+@pytest.mark.parametrize("supported", [True, False], ids=["accepted", "refused"])
+async def test_an_agent_session_waits_for_a_delivering_steer_before_its_next_run(supported):
+    """#1197 — direct 대상도 다음 run 이 전달 확정을 기다려 접수된 것만 싣는다."""
+    direct = GatedDirect(supported=supported)
+    sessions = SessionService(store=InMemorySessionStore(), direct=direct)  # type: ignore[arg-type]
+    session = await sessions.create(
+        SessionTarget(agent=ECHO, input_key="q", history_key="past", reply_key="answer")
+    )
+    await sessions.post(session.session_id, message("hi"))
+    await until(lambda: len(direct.inputs) == 1)
+    await sessions.post(session.session_id, message("more"))
+    waiting = ticking(sessions)
+
+    steering = asyncio.create_task(
+        sessions.post(session.session_id, message("brief", followup="steer"))
+    )
+    await direct.steering.wait()
+    direct.gate.set()
+    await until(waiting.is_set)
+    assert len(direct.inputs) == 1
+    direct.steer_gate.set()
+    outcome = await steering
+    await settle(sessions)
+
+    assert outcome.result == ("steered" if supported else "steer_unavailable")
+    past = [(e["role"], e["text"]) for e in direct.inputs[1]["past"]]
+    assert (("steer", "brief") in past) is supported
 
 
 # --- PR #1194 리뷰 (B · D) ----------------------------------------------------------------

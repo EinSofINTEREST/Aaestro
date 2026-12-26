@@ -61,6 +61,7 @@ from aaestro.orchestrator.sessions import (
 from aaestro.orchestrator.state import resolve_graph_state, state_fields
 from aaestro.orchestrator.summarizer import SUMMARY_TIMEOUT_S, StateSummarizer
 from aaestro.resilience import cancel_all_and_wait, outlast_thread
+from aaestro.runtime.control import DEFAULT_STEER_TIMEOUT_S
 from aaestro.runtime.deployments import DeploymentStatus
 from aaestro.runtime.direct import DIRECT_GRAPH
 
@@ -107,6 +108,24 @@ SUMMARY_GRACE_S = 180.0
 
 DEFAULT_SESSION_STEERED_BY = "operator"
 
+STEER_DELIVERY_TIMEOUT_S = DEFAULT_STEER_TIMEOUT_S
+"""steer 전달 호출 한 번의 총 시간 상한 — Control API 호출의 상한
+(`runtime.control.DEFAULT_STEER_TIMEOUT_S`, 재시도 없음) 과 같다. httpx 의 timeout 은 단계별이라
+여기서 총 시간으로 묶는다. 넘으면 결과를 모르는 것으로 보고 ignored 로 정한다."""
+
+STEER_DELIVERY_DEADLINE_S = STEER_DELIVERY_TIMEOUT_S + 10.0
+"""전달 중 (``delivering``) steer 를 기다리는 상한 — 턴을 남긴 시각부터. 전달 총 시간 상한에 결과
+쓰기 몫을 더했다: sqlite 세션 저장소의 잠금 대기 (`sqlite3.connect` 기본 busy timeout 5초,
+`SqliteSessionStore`) 에 프로세스 안 잠금 · 스레드 대기열 여유 5초 — 잠금 경합 중 접수된 steer 의
+확정 쓰기가 마감 확정에 지지 않게. 넘은 턴은 ignored 로 확정한다 (#1197) — 전달한 프로세스가 죽어도
+다음 run 이 막히지 않게."""
+
+STEER_DELIVERY_POLL_S = 0.2
+"""다음 run 제출이 전달 중 steer 의 확정을 다시 읽는 간격 — 다른 프로세스도 확정한다."""
+
+STEER_WAIT_ROUNDS = math.ceil(STEER_DELIVERY_DEADLINE_S / STEER_DELIVERY_POLL_S) + 1
+"""한 번의 기다림이 다시 읽는 횟수 상한 — 저장소와 서비스의 시계가 어긋나도 기다림이 끝나게."""
+
 MessageResult = Literal["submitted", "queued", "steered", "steer_unavailable", "ignored"]
 
 _HISTORY_ROLES = frozenset({TurnRole.USER, TurnRole.ASSISTANT, TurnRole.STEER})
@@ -115,6 +134,7 @@ _RESULT_OF_STATE: Mapping[TurnState, MessageResult] = {
     TurnState.QUEUED: "queued",
     TurnState.SUBMITTED: "submitted",
     TurnState.DONE: "submitted",
+    TurnState.DELIVERING: "steered",
     TurnState.STEERED: "steered",
     TurnState.IGNORED: "ignored",
 }
@@ -239,6 +259,8 @@ class SessionService:
     """run id → 이 프로세스가 돌리는 direct 실행. 끝나면 스스로 빠진다."""
     summaries: dict[str, asyncio.Task[None]] = field(default_factory=dict)
     """세션 id (닫힌 세션 요약) · ``<세션 id>:window`` (창 요약) → 이 프로세스가 돌리는 요약."""
+    deliveries: dict[str, asyncio.Task[SessionTurn]] = field(default_factory=dict)
+    """``<세션 id>:<seq>`` → 이 프로세스가 전달 중인 steer. 요청이 취소돼도 결과를 기록한다."""
     _sweeper: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
     _unfinished: dict[str, tuple[str, Mapping[str, Any]]] = field(
         default_factory=dict, init=False, repr=False
@@ -267,12 +289,14 @@ class SessionService:
             *([sweeper] if sweeper is not None else []),
             *self.tasks.values(),
             *self.summaries.values(),
+            *self.deliveries.values(),
         ]
         try:
             failures = await cancel_all_and_wait(owned)
         finally:
             self.tasks.clear()
             self.summaries.clear()
+            self.deliveries.clear()
         for err in failures.values():
             log.warning("session task ended with an error while closing", exc_info=err)
 
@@ -585,46 +609,89 @@ class SessionService:
         return outcome
 
     async def _steer(self, session: SessionRecord, message: SessionMessage) -> SessionTurn:
-        """지시를 진행 중 run 에 전달한다 — 턴을 **먼저** 저장소에 남기고 전달 결과로 확정한다.
+        """지시를 진행 중 run 에 전달한다 — 턴을 **먼저** ``delivering`` 으로 남기고 결과로 정한다.
 
         먼저 남기는 이유 둘: 같은 ``message_id`` 의 두 번째 요청 (동시 · 취소 뒤 재시도) 은 저장소의
         멱등 추가에서 기존 턴을 받아 전달하지 않는다 — 여러 control plane 이 저장소를 함께 쓰므로
-        프로세스 잠금으로는 막지 못한다. 그리고 전달하는 사이 run 이 끝나 다음 run 이 조립돼도
-        접수된 지시가 이력에 있다. 전달하지 못하면 이력에 실리지 않는 ignored 로 확정한다.
+        프로세스 잠금으로는 막지 못한다. 그리고 전달하는 사이 run 이 끝나면 다음 run 의 제출이 이
+        턴의 확정을 기다린다 (`_await_steers`) — 접수된 지시만 이력에 싣는다 (#1197).
+        추가 · 전달 · 확정은 요청의 취소를 넘긴다 — 새로 남긴 턴은 결과를 기록한 뒤에 취소를 올린다.
         """
         sid, run_id = session.session_id, session.active_run
-        appended = await asyncio.to_thread(
+        appended, canceled = await outlast_thread(
             self.store.append_turn,
             sid,
             TurnRole.STEER,
             message.text,
             message_id=message.message_id,
             run_id=run_id,
-            state=TurnState.STEERED,
+            state=TurnState.DELIVERING,
             require_open=True,
         )
         if appended is None:  # pragma: no cover - 세션은 지우지 않는다
             raise _unknown_session()
         if appended is False:
+            if canceled:
+                raise asyncio.CancelledError
             raise _not_open(await self.get(sid))
         turn, created = appended
         if not created:
+            if canceled:
+                raise asyncio.CancelledError
             return turn
+        if self._closing:
+            # 닫기가 시작됐다 — 소유하지 못할 전달을 띄우지 않는다. 보내지 않았으니 ignored 다
+            _, closed_canceled = await outlast_thread(
+                self.store.set_turn_state,
+                sid,
+                turn.seq,
+                TurnState.IGNORED,
+                expect=TurnState.DELIVERING,
+                ignored_by=IgnoreCause.FOLLOWUP,
+            )
+            if canceled or closed_canceled:
+                raise asyncio.CancelledError
+            return await self._turn(sid, turn.seq)
+        key = f"{sid}:{turn.seq}"
+        delivery = asyncio.create_task(
+            self._send_steer(session, message, turn), name=f"session-steer:{key}"
+        )
+        self.deliveries[key] = delivery
+        delivery.add_done_callback(lambda _: self.deliveries.pop(key, None))
+        while not delivery.done():
+            try:
+                await asyncio.shield(delivery)
+            except asyncio.CancelledError:
+                # 요청의 취소 — 기록될 때까지 기다린 뒤 올린다 (태스크 자신의 취소는 아래서 난다)
+                canceled = canceled or not delivery.cancelled()
+        result = delivery.result()
+        if canceled:
+            raise asyncio.CancelledError
+        return result
+
+    async def _send_steer(
+        self, session: SessionRecord, message: SessionMessage, turn: SessionTurn
+    ) -> SessionTurn:
+        """전달하고 결과를 조건부 갱신으로 기록한다 — 마감 확정에 졌으면 저장소의 상태를 따른다."""
+        sid, run_id = session.session_id, session.active_run
         steer_id = (
             None if message.message_id is None else self.steer_id_for(sid, message.message_id)
         )
         accepted = False
         try:
-            if "graph" in session.target:
-                assert self.runs is not None  # noqa: S101 — graph 세션은 runs 가 있을 때만 열린다
-                receipt = await self.runs.steer(
-                    run_id, message.text, by=message.by, steer_id=steer_id
-                )
-                accepted = receipt is not None and receipt.supported
-            elif self.direct is not None:
-                accepted = (
-                    await self.direct.steer(run_id, message.text, by=message.by, steer_id=steer_id)
-                ).supported
+            # httpx 의 float timeout 은 단계별이라 한 호출이 그보다 길 수 있다 — 총 시간을 묶는다
+            async with asyncio.timeout(STEER_DELIVERY_TIMEOUT_S):
+                if "graph" in session.target:
+                    assert self.runs is not None  # noqa: S101 — graph 세션은 runs 가 있을 때만 열린다
+                    receipt = await self.runs.steer(
+                        run_id, message.text, by=message.by, steer_id=steer_id
+                    )
+                    accepted = receipt is not None and receipt.supported
+                elif self.direct is not None:
+                    receipt_direct = await self.direct.steer(
+                        run_id, message.text, by=message.by, steer_id=steer_id
+                    )
+                    accepted = receipt_direct.supported
         except AaestroError as err:
             # NF_001 (이미 끝남) · VAL_002 · 승인 대기 — 새 run 을 내지 않고 알린다
             log.info(
@@ -633,18 +700,98 @@ class SessionService:
                 run_id=run_id,
                 error_code=str(err.code),
             )
-        if accepted:
-            return turn
+        except TimeoutError:
+            # 결과를 모른다 — 마감 확정과 같은 쪽 (ignored) 으로 정한다
+            log.warning("session steer delivery timed out", session_id=sid, run_id=run_id)
+        except asyncio.CancelledError:
+            raise  # 닫기 — 결과를 모른다. delivering 으로 남겨 마감 확정이 정한다
+        except Exception:
+            try:
+                await self._resolve_steer(sid, turn.seq, run_id, accepted=False)
+            except Exception as err:  # noqa: BLE001 — 원래 예외를 가리지 않는다 (마감이 정한다)
+                log.warning(
+                    "session steer not resolved after a delivery error",
+                    session_id=sid,
+                    seq=turn.seq,
+                    run_id=run_id,
+                    error_code=_error_code(err),
+                )
+            raise
+        return await self._resolve_steer(sid, turn.seq, run_id, accepted=accepted)
+
+    async def _resolve_steer(
+        self, session_id: str, seq: int, run_id: str, *, accepted: bool
+    ) -> SessionTurn:
         # run_id 는 남는다 — 그 run 에 보내려다 못 한 지시 (ignored 라 이력에 실리지 않는다)
-        await asyncio.to_thread(
+        resolved = await asyncio.to_thread(
             self.store.set_turn_state,
-            sid,
-            turn.seq,
-            TurnState.IGNORED,
-            expect=TurnState.STEERED,
-            ignored_by=IgnoreCause.FOLLOWUP,
+            session_id,
+            seq,
+            TurnState.STEERED if accepted else TurnState.IGNORED,
+            expect=TurnState.DELIVERING,
+            ignored_by=None if accepted else IgnoreCause.FOLLOWUP,
         )
-        return await self._turn(sid, turn.seq)
+        if not resolved:
+            log.warning(
+                "session steer resolved after its deadline",
+                session_id=session_id,
+                seq=seq,
+                run_id=run_id or None,
+                accepted=accepted,
+            )
+        return await self._turn(session_id, seq)
+
+    async def _expire_steers(
+        self, turns: Sequence[SessionTurn], *, now: float
+    ) -> Sequence[SessionTurn]:
+        """마감이 지난 ``delivering`` 턴을 ignored 로 확정한다 — 아직 마감 전인 것을 돌려준다.
+
+        조건부 갱신이라 그 사이 확정된 턴 (전달한 쪽 · 다른 프로세스) 은 건드리지 않는다.
+        """
+        live: list[SessionTurn] = []
+        for turn in turns:
+            if turn.state != TurnState.DELIVERING:
+                continue
+            if now - turn.at <= STEER_DELIVERY_DEADLINE_S:
+                live.append(turn)
+                continue
+            expired = await asyncio.to_thread(
+                self.store.set_turn_state,
+                turn.session_id,
+                turn.seq,
+                TurnState.IGNORED,
+                expect=TurnState.DELIVERING,
+                ignored_by=IgnoreCause.FOLLOWUP,
+            )
+            if expired:
+                log.warning(
+                    "session steer delivery expired",
+                    session_id=turn.session_id,
+                    seq=turn.seq,
+                    run_id=turn.run_id or None,
+                )
+        return live
+
+    async def _await_steers(
+        self, session_id: str, *, wait: bool = True
+    ) -> Sequence[SessionTurn] | None:
+        """전달 중인 steer 가 확정될 때까지 (마감까지) 기다린 뒤의 턴들 — 이력을 만들기 전.
+
+        ``wait`` 가 거짓 (주기 확인) 이면 기다리지 않는다 — 살아 있는 전달이 있으면 None.
+        마감은 저장소 시계 (``at``) 와 이 서비스 시계를 견준다 — 둘이 어긋나도 끝나게 반복 수로도
+        묶는다. 상한에 닿으면 전달 중인 턴 없이 (이력은 그것을 싣지 않는다) 간다.
+        """
+        for _ in range(STEER_WAIT_ROUNDS):
+            turns = await asyncio.to_thread(self.store.turns, session_id)
+            if not any(t.state == TurnState.DELIVERING for t in turns):
+                return turns
+            if await self._expire_steers(turns, now=self.clock()):
+                if not wait:
+                    return None
+                await self.sleep(STEER_DELIVERY_POLL_S)
+            # 마감 확정 뒤에는 바로 다시 읽는다 — 그 사이 전달한 쪽이 확정했을 수 있다
+        log.warning("session steer wait gave up, going on without it", session_id=session_id)
+        return turns
 
     @staticmethod
     def steer_id_for(session_id: str, message_id: str) -> str:
@@ -694,12 +841,15 @@ class SessionService:
 
     # --- 큐 ---------------------------------------------------------------------
 
-    async def advance(self, session_id: str, *, raise_for: int | None = None) -> None:
+    async def advance(
+        self, session_id: str, *, raise_for: int | None = None, wait_steers: bool = True
+    ) -> None:
         """Submit the oldest queued message if the session has no run — 세션당 한 번에 하나.
 
         제출이 실패해도 세션은 막히지 않는다: 재시도할 수 있는 오류면 턴을 큐로 되돌리고 (주기
         확인이 다시 낸다), 아니면 그 턴을 ignored 로 둔다. ``raise_for`` 턴의 실패는 그 오류를
-        올린다.
+        올린다. ``wait_steers`` 가 거짓 (주기 확인) 이면 전달 중 steer 를 기다리지 않고 다음 주기로
+        미룬다 — 한 세션이 다른 세션의 확인을 붙잡지 않게.
         """
         tried: set[int] = set()
         while not self._closing:
@@ -713,7 +863,7 @@ class SessionService:
                 return
             tried.add(turn.seq)
             try:
-                submitted = await self._submit(session, turn)
+                submitted = await self._submit(session, turn, wait_steers=wait_steers)
             except AaestroError as err:
                 if turn.seq == raise_for:
                     raise
@@ -723,10 +873,15 @@ class SessionService:
             if submitted is not None:
                 return
 
-    async def _submit(self, session: SessionRecord, turn: SessionTurn) -> str | None:
-        """한 턴을 run 으로 낸다 — 낸 run id, 다른 쪽이 먼저 잡았으면 None (턴은 큐에 남는다)."""
+    async def _submit(
+        self, session: SessionRecord, turn: SessionTurn, *, wait_steers: bool = True
+    ) -> str | None:
+        """한 턴을 run 으로 낸다 — 낸 run id, 다른 쪽이 먼저 잡았거나 전달 중 steer 를 기다리지 않고
+        미뤘으면 None (턴은 큐에 남는다)."""
         sid, target = session.session_id, session.target
-        task_input = await self._input(sid, turn)
+        task_input = await self._input(sid, turn, wait_steers=wait_steers)
+        if task_input is None:
+            return None
         direct_task: DirectTask | None = None
         try:
             if "agent" in target:
@@ -883,7 +1038,9 @@ class SessionService:
         if run_id:
             await asyncio.to_thread(self.store.release_active, session_id, run_id)
 
-    async def _input(self, session_id: str, turn: SessionTurn) -> dict[str, Any]:
+    async def _input(
+        self, session_id: str, turn: SessionTurn, *, wait_steers: bool = True
+    ) -> dict[str, Any] | None:
         """run 입력 — 이번 메시지와 (선언했으면) 이어받은 앞 세션 · 창 요약 · 그 앞의 대화 이력.
 
         이어받은 몫은 run 을 시작할 때마다 계산한다 — 저장하지 않으므로 앞 세션의 요약이 끝나면
@@ -894,7 +1051,10 @@ class SessionService:
         task_input: dict[str, Any] = {str(target["input_key"]): turn.text}
         history_key = target.get("history_key")
         if history_key is not None:
-            turns = await asyncio.to_thread(self.store.turns, session_id)
+            found = await self._await_steers(session_id, wait=wait_steers)
+            if found is None:
+                return None
+            turns = found
             size = target.get("history_turns")
             history = _history(turns, before=turn.seq, size=size)
             task_input[str(history_key)] = [*await self._carried_or_none(session), *history]
@@ -1000,8 +1160,9 @@ class SessionService:
         if not self._compacts(session):
             return
         # 저장소 읽기 실패는 일시 장애일 수 있어 CLOSED 로 남겨 재시도한다 — 그 뒤의 준비 · 호출
-        # 실패는 다시 해도 같으므로 COMPACTION_FAILED 로 굳힌다 (주기 확인이 끝없이 띄우지 않게)
-        turns = await asyncio.to_thread(self.store.turns, session_id)
+        # 실패는 다시 해도 같으므로 COMPACTION_FAILED 로 굳힌다 (주기 확인이 끝없이 띄우지 않게).
+        # 닫을 때 전달 중이던 steer 는 확정을 기다린다 — 접수된 것만 요약에 실린다
+        turns = await self._await_steers(session_id) or []
         carried = await self._carried(session)
         try:
             entries = _newest_within([*carried, *_history(turns, before=math.inf)])
@@ -1140,10 +1301,12 @@ class SessionService:
             if self.tasks.get(task.run_id) is asyncio.current_task():
                 del self.tasks[task.run_id]
 
-    async def _finish(self, session_id: str, run_id: str, output: Mapping[str, Any]) -> None:
+    async def _finish(
+        self, session_id: str, run_id: str, output: Mapping[str, Any], *, wait_steers: bool = True
+    ) -> None:
         """끝난 run 을 마무리하고 큐를 잇는다."""
         await self._settle(session_id, run_id, output)
-        await self.advance(session_id)
+        await self.advance(session_id, wait_steers=wait_steers)
 
     async def _settle(self, session_id: str, run_id: str, output: Mapping[str, Any]) -> None:
         """끝난 run 을 마무리한다 — 답 턴이 먼저다: 다음 run 의 이력에 실려야 한다."""
@@ -1181,6 +1344,11 @@ class SessionService:
         """Repair sessions whose run ended elsewhere or died, then advance every queue."""
         # 닫힌 세션도 본다 — 진행 중이던 run 의 마무리 (답 턴 · 놓기) 는 닫기와 무관하다.
         # 큐 진행은 `advance` 가 열린 세션에서만 한다
+        try:
+            delivering = await asyncio.to_thread(self.store.turns_in_state, TurnState.DELIVERING)
+            await self._expire_steers(delivering, now=self.clock())
+        except Exception as err:  # noqa: BLE001 — 확정 실패가 큐 진행을 막지 않는다 (다음 주기)
+            log.warning("session steer expiry failed", error_code=_error_code(err))
         sessions = await asyncio.to_thread(self.store.list)
         for session in sessions:
             try:
@@ -1203,7 +1371,7 @@ class SessionService:
                 )
         for session_id in await asyncio.to_thread(self.store.sessions_with_queued):
             try:
-                await self.advance(session_id)
+                await self.advance(session_id, wait_steers=False)
             except Exception as err:  # noqa: BLE001 — 같다
                 log.warning(
                     "session queue not advanced", session_id=session_id, error_code=_error_code(err)
@@ -1241,7 +1409,8 @@ class SessionService:
             # shortcut: 임대가 만료된 running 도 진행 중으로 본다 (재개 대상이다) — 아무도 재개하지
             # 않으면 세션이 그 run 에 묶인다. 운영자가 재개하거나 세션을 닫는다
             if record.status not in UNFINISHED_STATUSES:
-                await self._finish(sid, run_id, await self._graph_output(run_id))
+                output = await self._graph_output(run_id)
+                await self._finish(sid, run_id, output, wait_steers=False)
             return
         if run_id in self.tasks:
             return
@@ -1249,12 +1418,12 @@ class SessionService:
             _, output = self._unfinished[run_id]
             await self._settle(sid, run_id, output)
             del self._unfinished[run_id]
-            await self.advance(sid)
+            await self.advance(sid, wait_steers=False)
             return
         turns = await asyncio.to_thread(self.store.turns, sid)
         if any(t.message_id == f"{REPLY_PREFIX}{run_id}" for t in turns):
             # 답 턴이 있으면 실행은 끝났다 — 마무리만 하고 다시 돌리지 않는다
-            await self._finish(sid, run_id, {})
+            await self._finish(sid, run_id, {}, wait_steers=False)
             return
         # shortcut: 다른 프로세스의 direct 실행이 살아 있는지 알 길이 없다 — 태스크 기본 상한을
         # 넘으면 끝난 것으로 본다. direct 실행 기록이 생기면 그것을 본다
@@ -1417,7 +1586,8 @@ def turn_view(turn: SessionTurn) -> dict[str, Any]:
         "seq": turn.seq,
         "role": str(turn.role),
         "text": turn.text,
-        "state": str(turn.state),
+        # 전달 중은 내부 상태다 — 밖에는 접수와 같은 steered 로 보인다
+        "state": str(TurnState.STEERED if turn.state == TurnState.DELIVERING else turn.state),
         "at": turn.at,
         "run_id": turn.run_id or None,
         "message_id": turn.message_id,
