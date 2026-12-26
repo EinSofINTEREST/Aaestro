@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal
@@ -643,7 +644,15 @@ def _mount_operator(api: APIRouter, registry: AccessRegistry) -> None:
         return {
             "agent": name,
             "version": registry.version(),
-            "rules": [rule_view(rule) for rule in registry.rules(name)],
+            "rules": [
+                rule_view(rule)
+                | (
+                    {"approve_until": registry.approve_until(rule)}
+                    if rule.effect is Effect.PENDING
+                    else {}
+                )
+                for rule in registry.rules(name)
+            ],
             # 운영자 화면이 한 번에 보는 것 — 기본 권한, 확장 상한, 최근 거부 (#283)
             "declared": [
                 {"kind": kind.value, "target": target, "mode": mode.value if mode else None}
@@ -696,6 +705,17 @@ def _mount_operator(api: APIRouter, registry: AccessRegistry) -> None:
     async def pendings() -> dict[str, Any]:
         """결정을 기다리는 호출만 — 마감이 지난 것은 먼저 만료된다 (#1072)."""
         return {"pending": [pending_view(ask) for ask in registry.pendings()]}
+
+    @api.get("/v1/access/pending-grants")
+    async def pending_grants() -> dict[str, Any]:
+        """승인을 기다리는 부여 — 살아 있는 대기만, 에이전트를 넘어 오래된 순 (#1207)."""
+        # UI 가 주기적으로 부른다 — 잠금 · 저장소 읽기는 루프 밖에서 (읽기뿐, 취소돼도 부작용 없음)
+        grants = await asyncio.to_thread(registry.pending_grants)
+        return {
+            "pending_grants": [
+                {**rule_view(rule), "approve_until": until} for rule, until in grants
+            ]
+        }
 
     @api.post(f"{PENDING_ROUTE}/{{pending_id}}/decisions")
     async def decide_pending(pending_id: str, body: Annotated[Any, Body()]) -> dict[str, Any]:

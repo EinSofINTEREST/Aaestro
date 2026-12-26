@@ -164,6 +164,32 @@ async def test_a_stored_agent_bakes_into_a_running_image(builder, workspace):
             "/app/manifest.yaml",
         )
         assert yaml.safe_load(manifest_in_image)["metadata"]["name"] == CUSTOM
+
+        # #435 — 선언한 모듈 버전만 구워진다. 저장소 modules/ 의 나머지는 이미지에 없다
+        spec = yaml.safe_load(manifest_in_image)["spec"]
+        declared = {spec["promptset"]["ref"]}
+        for key in ("skillsets", "skillpacks"):
+            declared |= {item["ref"] for item in spec.get(key, [])}
+        declared |= {item["ref"] for item in spec.get("memory", {}).get("spaces", [])}
+        declared |= {item["ref"] for item in (spec.get("decision") or {}).get("sets", [])}
+        listed = docker(
+            "run",
+            "--rm",
+            "--entrypoint",
+            "find",
+            record.image,
+            "/app/modules",
+            "-mindepth",
+            "3",
+            "-maxdepth",
+            "3",
+        )
+        baked = {
+            "{}/{}@{}".format(*line.removeprefix("/app/modules/").split("/"))
+            for line in listed.splitlines()
+        }
+        assert baked == declared
+        assert len(list((workspace / "modules").glob("*/*/*"))) > len(declared)
     finally:
         docker("rmi", "-f", record.image, check=False)
 

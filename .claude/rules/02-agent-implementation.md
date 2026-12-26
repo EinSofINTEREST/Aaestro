@@ -362,7 +362,7 @@ spec:
    - 한 manifest 안에서 `name` · `mount_path` 중복 선언은 스키마가 거절한다 (`VAL_002`)
    - 선언한 `name` 은 실제 볼륨 이름이 아니다 — runtime 이 `aaestro-<agent>.<name>` 으로 마운트해 에이전트마다 가른다 (레플리카는 공유하고, 같은 에이전트의 모든 배포도 공유한다 — 이름이 배포가 아니라 에이전트로 정해지므로 살아 있는 두 배포가 동시에 rw 한다. 합친 이름이 255자를 넘으면 배포 검증 `VAL_002`). 접두사 없던 옛 볼륨은 옮기지 않는다. 미리 채우는 볼륨은 이 이름으로 만든다 (`docs/en/api.md` Declared volumes)
    - 에이전트 간 볼륨 공유 금지 (사이드채널 차단). 예외는 runtime 이 거는 것 둘이다: **읽기 전용 선언
-     마운트**(자기 매니페스트 디렉토리, 모듈 루트) — 쓸 수 없으므로 사이드채널이 아니다 — 와
+     마운트**(자기 매니페스트 디렉토리, 선언한 모듈 ref 의 버전 디렉토리 — `/app/modules/<종류>/<이름>/<버전>`, 선언하지 않은 모듈은 걸지 않는다, #435) — 쓸 수 없으므로 사이드채널이 아니다 — 와
      **artifact 스코프 마운트** (`/artifacts/local|group|global` — 종류별 고정 지점이고 base 이미지가
      uid 1000 소유로 만들어 둔다, 01 Scoped Resources) — local (`aaestro-<agent>.artifacts`) 은 자기 것,
      group (`aaestro.group.<group>.artifacts`) 은 **소속 멤버만 rw**, global (`aaestro.global.artifacts`) 은
@@ -502,6 +502,10 @@ Runtime layer →  plan_secrets: env_allowlist 각 키를 local > group > global
   - 새 묶음을 끝까지 조립한 뒤 교체한다. 실패하면 typed 에러로 답하고 이전 상태를 유지한다
   - 메모리·peer·MCP 연결과 결정 provider 클라이언트는 모듈이 아니라 배선이라 유지한다
   - 리로드할 모듈이 없는 실행기(커스텀 entrypoint, echo)는 `unsupported` 로 답한다
+  - 모듈은 선언한 ref 의 **버전 디렉토리** 단위로 마운트된다 (#435). 리로드는 그 자리 파일 수정과 디렉토리
+    안의 원자적 파일 교체만 반영한다 — 버전 디렉토리를 통째로 갈아 끼우면 (rename) 바인드가 옛 디렉토리를
+    계속 보여 떠 있는 컨테이너는 **옛 내용을 조용히 읽는다**. 그때는 재배포한다. 다른 ref 를 쓰려면 manifest
+    변경이므로 재배포다
 - **Manifest 변경**: 리로드 불가 — 새 버전으로 재배포 (컨테이너 교체)
 - **MCP 서버 목록 변경**: manifest 변경에 해당 — 재배포
 

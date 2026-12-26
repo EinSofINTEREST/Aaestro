@@ -1,7 +1,7 @@
 """The channel gateway's control plane client — six routes only.
 
-채널 게이트웨이의 control plane 클라이언트. 채널 범위 토큰이 닿는 여섯 (배포 목록 · run 제출 ·
-run 조회 · 승인 게이트 조회 · 결정 · direct invoke) 만 부른다. CLI 클라이언트
+채널 게이트웨이의 control plane 클라이언트. 채널 범위 토큰이 닿는 여섯 (세션 만들기 · 세션 조회 ·
+세션 메시지 · run 조회 · 승인 게이트 조회 · 결정, #1166) 만 부른다. CLI 클라이언트
 (``aaestro.cli.control``) 와 같은 결로 실패를 옮기지만 cli 는 이 프로세스가 import 하지
 않는 패키지라 필요한 최소만 둔다.
 """
@@ -14,7 +14,6 @@ from urllib.parse import quote
 import httpx
 from pydantic import ValidationError
 
-from aaestro.core.agent import CONTROL_OVERHEAD_S, DEFAULT_TASK_TIMEOUT_S
 from aaestro.core.errors import (
     AaestroError,
     AaestroErrorPayload,
@@ -27,9 +26,6 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
 DEFAULT_TIMEOUT_S = 10.0
-INVOKE_TIMEOUT_S = DEFAULT_TASK_TIMEOUT_S + 2 * CONTROL_OVERHEAD_S
-"""direct invoke 대기 — control plane 이 태스크 timeout 위에 여유를 두고 typed 에러를 내므로 그보다
-늦게 포기한다 (CLI ``invoke_agent`` 와 같은 계산)."""
 GATEWAY_STATUSES = frozenset({502, 503, 504})
 REFUSED_STATUSES = frozenset({401, 403})
 """형식 없는 본문의 이 상태는 일시 장애로 본다 — 그 밖의 형식 없는 실패는 CLI 와 같은 비재시도."""
@@ -45,8 +41,7 @@ class ControlClient:
         base_url: Control plane URL.
         token: Channel-scoped bearer token.
         transport: httpx transport — tests pass ``httpx.MockTransport``.
-        timeout_s: Timeout for the list and submit calls.
-        invoke_timeout_s: Timeout for a direct invoke.
+        timeout_s: Timeout for every call.
     """
 
     def __init__(
@@ -56,10 +51,8 @@ class ControlClient:
         *,
         transport: httpx.AsyncBaseTransport | None = None,
         timeout_s: float = DEFAULT_TIMEOUT_S,
-        invoke_timeout_s: float = INVOKE_TIMEOUT_S,
     ) -> None:
         self._base = base_url.rstrip("/")
-        self._invoke_timeout_s = invoke_timeout_s
         self._client = httpx.AsyncClient(
             base_url=self._base,
             headers={"authorization": f"Bearer {token}"},
@@ -67,20 +60,37 @@ class ControlClient:
             timeout=timeout_s,
         )
 
-    async def list_deployments(self) -> list[dict[str, Any]]:
-        """``GET /v1/deployments`` — the ``items`` list."""
-        body = await self._request("GET", "/v1/deployments")
-        items = body.get("items") if isinstance(body, dict) else None
-        if not isinstance(items, list):
-            raise _malformed()
-        return [item for item in items if isinstance(item, dict)]
+    async def create_session(self, target: Mapping[str, Any]) -> dict[str, Any]:
+        """``POST /v1/sessions`` — the session view; the channel token reaches its own sessions."""
+        return _mapping(await self._request("POST", "/v1/sessions", body={"target": dict(target)}))
 
-    async def submit_run(
-        self, deployment_id: str, input: Mapping[str, Any], *, run_id: str
+    async def get_session(self, session_id: str) -> dict[str, Any]:
+        """``GET /v1/sessions/{id}`` — the session view with its ``turns``."""
+        return _mapping(await self._request("GET", f"/v1/sessions/{quote(session_id, safe='')}"))
+
+    async def post_message(
+        self, session_id: str, text: str, *, message_id: str, followup: str, by: str
     ) -> dict[str, Any]:
-        """``POST /v1/runs`` — an existing ``run_id`` comes back as ``GRAPH_006``."""
-        body = {"deployment_id": deployment_id, "input": dict(input), "run_id": run_id}
-        return _mapping(await self._request("POST", "/v1/runs", body=body))
+        """``POST /v1/sessions/{id}/messages`` — the same ``message_id`` answers with its turn.
+
+        같은 ``message_id`` 는 이미 있는 턴으로 답하므로 다시 보내도 안전하다.
+        응답의 ``session_id`` 는 넘겨받은 세션일 수 있다.
+        모양 (``session_id`` · ``seq`` · ``result``) 을 확인하고 — 없는 ``run_id`` 는 빈 문자열.
+        """
+        body = {"text": text, "message_id": message_id, "followup": followup, "by": by}
+        path = f"/v1/sessions/{quote(session_id, safe='')}/messages"
+        outcome = _mapping(await self._request("POST", path, body=body))
+        run_id = outcome.get("run_id") or ""
+        seq = outcome.get("seq")
+        if not (
+            isinstance(outcome.get("session_id"), str)
+            and isinstance(seq, int)
+            and not isinstance(seq, bool)
+            and isinstance(outcome.get("result"), str)
+            and isinstance(run_id, str)
+        ):
+            raise _malformed()
+        return {**outcome, "run_id": run_id}
 
     async def get_run(self, run_id: str) -> dict[str, Any]:
         """``GET /v1/runs/{run_id}`` — the channel token reaches only the runs it submitted."""
@@ -96,22 +106,6 @@ class ControlClient:
         path = f"/v1/runs/{quote(run_id, safe='')}/decisions"
         return _mapping(await self._request("POST", path, body=body))
 
-    async def invoke_agent(
-        self, name: str, input: Mapping[str, Any], *, deployment: str | None = None
-    ) -> dict[str, Any]:
-        """``POST /v1/agents/{name}/invoke`` — the control plane issues the task and run ids."""
-        return _mapping(
-            await self._request(
-                "POST",
-                # 스키마가 이름을 좁혔어도 경로 조각으로 인코딩한다 — '/' · '?' 로
-                # 다른 경로에 닿지 않게
-                f"/v1/agents/{quote(name, safe='')}/invoke",
-                body={"input": dict(input)},
-                params={"deployment": deployment} if deployment is not None else None,
-                timeout_s=self._invoke_timeout_s,
-            )
-        )
-
     async def aclose(self) -> None:
         await self._client.aclose()
 
@@ -121,18 +115,14 @@ class ControlClient:
         path: str,
         *,
         body: dict[str, Any] | None = None,
-        params: dict[str, str] | None = None,
-        timeout_s: float | None = None,
     ) -> Any:
         extra: dict[str, Any] = {}
         if body is not None:
             # 짝 없는 surrogate 등 — 전송 계층에서 터져 control plane 장애로 읽히지 않게 (VAL_002)
             require_encodable(body, message="control plane request body cannot be encoded")
             extra["json"] = body
-        if timeout_s is not None:
-            extra["timeout"] = timeout_s
         try:
-            response = await self._client.request(method, path, params=params, **extra)
+            response = await self._client.request(method, path, **extra)
         except httpx.TimeoutException as err:
             raise AaestroError(
                 category=ErrorCategory.TIMEOUT,

@@ -465,6 +465,7 @@ agentd 가 태스크 프롬프트를 구성할 때:
    - 요약 생성은 시스템 유지보수 그래프 (service mode) 가 수행 — 프레임워크가
      자체 메커니즘(에이전트+그래프)을 사용한다
    - 원본은 summary 의 `source` 로 추적 가능하게 archive 후 TTL 삭제
+   > **구현 상태**: 요약 유지보수 그래프는 제거됐다 — 정리는 #599.
 3. **Importance 반영**: compaction 시 `importance` 높은 항목은 원문 유지 우선.
    memoryset 이 `compaction.importance` 를 선언하면 유지보수 그래프의 에이전트가 항목마다
    결정 모델에 등급(`rating`)을 묻고, 판정이 `act`(질문의 `act_level` 이상)면 저장된 `importance`

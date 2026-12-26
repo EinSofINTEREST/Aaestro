@@ -24,7 +24,6 @@
 | 에이전트 | `writer` | `01mahhb0ec1fe7jhz6v2hb62sg` |
 | 그래프 | `draft-review` | `01mahhb0ef2m7fx1gfzbye4drh` |
 | 그래프 | `feed-monitor` | `01mahhb0ehs2zmpt23xmn5c2r1` |
-| 그래프 | `memory-maintenance` | `01mahhb0ek27dddz746t5h572t` |
 | 그래프 | `permissions` | `01mahhb0en79wdega0wggbks4p` |
 | 그래프 | `research-pipeline` | `01mahhb0eqs7775ke3eyh7cr37` |
 

@@ -21,6 +21,7 @@ import yaml
 
 from aaestro.catalog import Catalog
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.manifest import AgentManifest
 from aaestro.materials import InMemoryMaterialStore, Materials
 from aaestro.runtime import images
 from aaestro.runtime.docker.client import ImageBuildError
@@ -47,6 +48,22 @@ CUSTOM = "01mahr2hb4ygb2rykvd9aynvvc"
 def write(path: Path, document: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
+
+
+def declare(workspace: Path, kind: str, ref: str) -> None:
+    """에이전트 매니페스트에 ``kind`` 종류의 모듈 ref 를 하나 더 선언한다."""
+    path = workspace / "agents" / CUSTOM / "manifest.yaml"
+    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    spec = document["spec"]
+    if kind == "promptsets":
+        spec["promptset"] = {"ref": ref}
+    elif kind == "memorysets":
+        spec.setdefault("memory", {"spaces": []})["spaces"].append({"ref": ref, "as": "m"})
+    elif kind == "decisionsets":
+        spec["decision"] = {"provider": "jev", "model": "jev-1", "sets": [{"ref": ref, "as": "d"}]}
+    else:
+        spec.setdefault(kind, []).append({"ref": ref})
+    write(path, document)
 
 
 @pytest.fixture
@@ -306,24 +323,26 @@ async def test_a_build_assembles_the_declared_layout(builder, docker):
     assert "modules/promptsets/solo/0.1.0/promptset.yaml" in context
 
 
-async def test_a_build_carries_the_decisionsets_root(builder, workspace, docker):
+async def test_a_build_carries_the_declared_decisionset(builder, workspace, docker):
     """#992 — 빌드 컨텍스트에 decisionsets 가 실려야 구운 이미지의 agentd 가 모듈을 찾는다."""
     write(
         workspace / "modules" / "decisionsets" / "triage" / "0.1.0" / "decisionset.yaml",
         {"kind": "Decisionset"},
     )
+    declare(workspace, "decisionsets", "decisionsets/triage@0.1.0")
 
     await builder.build(CUSTOM)
 
     assert "modules/decisionsets/triage/0.1.0/decisionset.yaml" in docker.contexts[0]
 
 
-async def test_a_build_carries_the_skillpacks_root(builder, workspace, docker):
+async def test_a_build_carries_the_declared_skillpack(builder, workspace, docker):
     """#1025 — 빌드 컨텍스트에 skillpacks 가 실려야 구운 이미지의 agentd 가 팩을 읽는다."""
     write(
         workspace / "modules" / "skillpacks" / "docs" / "1.0.0" / "skillpack.yaml",
         {"kind": "Skillpack"},
     )
+    declare(workspace, "skillpacks", "skillpacks/docs@1.0.0")
 
     await builder.build(CUSTOM)
 
@@ -602,9 +621,9 @@ async def test_assembly_runs_off_the_event_loop(builder, monkeypatch):
     real = ImageBuilder._copy_modules
     threads: list[int] = []
 
-    def recording(self, context):
+    def recording(self, context, manifest):
         threads.append(threading.get_ident())
-        return real(self, context)
+        return real(self, context, manifest)
 
     monkeypatch.setattr(ImageBuilder, "_copy_modules", recording)
 
@@ -1973,10 +1992,27 @@ LINK_KINDS = ("skillsets", "promptsets", "memorysets", "skillpacks", "decisionse
 SECRET = "host-secret-content"
 
 
-def _escaping_link(kind: str, root: Path, shape: str, outside: Path) -> Path:
-    """``shape`` 모양의 루트 밖 링크를 종류 루트 안에 만든다 — 대상은 전부 tmp 안이다."""
-    link = root / kind / "pack" / "0.1.0" / "leak.txt"
-    link.parent.mkdir(parents=True, exist_ok=True)
+FILENAMES = {
+    "skillsets": "skillset.yaml",
+    "promptsets": "promptset.yaml",
+    "memorysets": "memoryset.yaml",
+    "skillpacks": "skillpack.yaml",
+    "decisionsets": "decisionset.yaml",
+}
+
+
+def _declared_pack(workspace: Path, kind: str, version: str = "0.1.0") -> Path:
+    """``kind`` 종류의 모듈 ``pack@version`` 을 만들고 매니페스트에 선언한다."""
+    root = workspace / "modules" / kind / "pack" / version
+    write(root / FILENAMES[kind], {"kind": kind})
+    declare(workspace, kind, f"{kind}/pack@{version}")
+    return root
+
+
+def _escaping_link(kind: str, workspace: Path, shape: str, outside: Path) -> Path:
+    """``shape`` 모양의 버전 디렉토리 밖 링크를 선언한 모듈 안에 만든다 — 대상은 전부 tmp 안이다."""
+    version = _declared_pack(workspace, kind)
+    link = version / "leak.txt"
     target = outside / "secret.txt"
     target.write_text(SECRET, encoding="utf-8")
     if shape == "absolute":
@@ -1987,20 +2023,21 @@ def _escaping_link(kind: str, root: Path, shape: str, outside: Path) -> Path:
         link.symlink_to("nowhere.txt")
     elif shape == "loop":
         link.symlink_to("leak.txt")
-    elif shape == "kind_root":  # 종류 루트 바로 아래의 링크도 잡혀야 한다
-        link = root / kind / "leak.txt"
-        link.parent.mkdir(parents=True, exist_ok=True)
-        link.symlink_to(target)
+    elif shape == "kind_root":  # 같은 종류 루트 안이라도 버전 디렉토리 밖이면 잡혀야 한다
+        sibling = version.parent / "0.2.0" / "sibling.txt"
+        sibling.parent.mkdir()
+        sibling.write_text(SECRET, encoding="utf-8")
+        link.symlink_to("../0.2.0/sibling.txt")
     return link
 
 
 @pytest.mark.parametrize("kind", LINK_KINDS)
 @pytest.mark.parametrize("shape", ["absolute", "relative_out", "dangling", "loop", "kind_root"])
-async def test_a_link_leaving_a_module_root_fails_the_build_before_docker(
+async def test_a_link_leaving_a_module_version_fails_the_build_before_docker(
     builder, workspace, docker, tmp_path_factory, kind, shape
 ):
     outside = tmp_path_factory.mktemp("outside")
-    link = _escaping_link(kind, workspace / "modules", shape, outside)
+    link = _escaping_link(kind, workspace, shape, outside)
 
     record = await builder.build(CUSTOM)
 
@@ -2016,14 +2053,18 @@ async def test_a_link_leaving_a_module_root_fails_the_build_before_docker(
     assert all(SECRET not in content for content in docker.contexts[0].values())
 
 
+def _manifest(builder: ImageBuilder) -> AgentManifest:
+    return builder.catalog.agent(CUSTOM)
+
+
 def test_the_copy_error_carries_no_link_target(builder, workspace, tmp_path_factory):
     outside = tmp_path_factory.mktemp("outside")
-    _escaping_link("skillsets", workspace / "modules", "absolute", outside)
+    _escaping_link("skillsets", workspace, "absolute", outside)
     context = workspace / "ctx"
     context.mkdir()
 
     with pytest.raises(AaestroError) as exc_info:
-        builder._copy_modules(context)
+        builder._copy_modules(context, _manifest(builder))
 
     err = exc_info.value
     assert (err.category, err.code, err.retryable) == (
@@ -2032,43 +2073,83 @@ def test_the_copy_error_carries_no_link_target(builder, workspace, tmp_path_fact
         False,
     )
     assert str(outside) not in f"{err.message} {err.details} {err.__cause__!r}"
+    # 어느 모듈인지 말한다 — 레지스트리 Containment 에러와 같은 결 (ref 만, 호스트 경로는 없다)
+    assert err.message.startswith("invalid module file in skillsets/pack@0.1.0: ")
+    assert err.details["module_ref"] == "skillsets/pack@0.1.0"
+    assert str(workspace) not in f"{err.message} {err.details}"
     assert not (context / "modules" / "promptsets").exists(), "복사가 시작되기 전에 거절한다"
+
+
+def test_a_version_directory_outside_its_root_is_refused_without_walking_it(
+    builder, workspace, tmp_path_factory
+):
+    """버전 디렉토리가 종류 루트 밖으로 해석되면 그 호스트 트리를 훑지 않고 MOD_001 이다.
+
+    밖의 트리에는 링크 검사가 잡을 절대 링크가 있다 — 훑었다면 MOD_003 이 먼저 났다.
+    """
+    outside = tmp_path_factory.mktemp("outside")
+    write(outside / "skillset.yaml", {"kind": "Skillset"})
+    (outside / "leak.txt").symlink_to("/etc/hostname")
+    pack = workspace / "modules" / "skillsets" / "pack"
+    pack.mkdir(parents=True)
+    (pack / "0.1.0").symlink_to(outside, target_is_directory=True)
+    declare(workspace, "skillsets", "skillsets/pack@0.1.0")
+    context = workspace / "ctx"
+    context.mkdir()
+
+    with pytest.raises(AaestroError) as exc_info:
+        builder._copy_modules(context, _manifest(builder))
+
+    assert exc_info.value.code == ErrorCode.MOD_001
+    assert not (context / "modules").exists()
 
 
 def test_the_copy_error_prints_no_line_separator_from_a_link_name(
     builder, workspace, tmp_path_factory
 ):
     outside = tmp_path_factory.mktemp("outside")
-    version = workspace / "modules" / "skillsets" / "pack" / "0.1.0"
-    version.mkdir(parents=True)
+    version = _declared_pack(workspace, "skillsets")
     (version / "le\u2028ak.txt").symlink_to(outside)
     context = workspace / "ctx"
     context.mkdir()
 
     with pytest.raises(AaestroError) as exc_info:
-        builder._copy_modules(context)
+        builder._copy_modules(context, _manifest(builder))
 
     err = exc_info.value
     assert "\u2028" not in f"{err.message} {err.details}"
 
 
-def test_a_relative_link_inside_the_root_is_still_copied(builder, workspace):
-    version = workspace / "modules" / "decisionsets" / "pack" / "0.1.0"
-    version.mkdir(parents=True)
+def test_a_relative_link_inside_the_version_is_still_copied(builder, workspace):
+    version = _declared_pack(workspace, "decisionsets")
     (version / "real.txt").write_text("inside", encoding="utf-8")
     (version / "alias.txt").symlink_to("real.txt")
-    (workspace / "modules" / "decisionsets" / "pack" / "0.2.0").mkdir()
-    (workspace / "modules" / "decisionsets" / "pack" / "0.2.0" / "other.txt").symlink_to(
-        "../0.1.0/real.txt"
-    )
     context = workspace / "ctx"
     context.mkdir()
 
-    builder._copy_modules(context)
+    builder._copy_modules(context, _manifest(builder))
 
-    copied = context / "modules" / "decisionsets" / "pack"
-    assert (copied / "0.1.0" / "alias.txt").read_text(encoding="utf-8") == "inside"
-    assert (copied / "0.2.0" / "other.txt").read_text(encoding="utf-8") == "inside"
+    copied = context / "modules" / "decisionsets" / "pack" / "0.1.0"
+    assert (copied / "alias.txt").read_text(encoding="utf-8") == "inside"
+
+
+async def test_only_declared_module_versions_reach_the_build_context(builder, workspace, docker):
+    """#435 — 선언하지 않은 모듈 (다른 이름 · 다른 버전 · 다른 종류) 은 컨텍스트에 없다."""
+    _declared_pack(workspace, "skillsets")
+    write(workspace / "modules" / "skillsets" / "pack" / "0.2.0" / "skillset.yaml", {})
+    write(workspace / "modules" / "skillsets" / "other" / "0.1.0" / "skillset.yaml", {})
+    write(workspace / "modules" / "promptsets" / "spare" / "0.1.0" / "promptset.yaml", {})
+    write(workspace / "modules" / "memorysets" / "mem" / "0.1.0" / "memoryset.yaml", {})
+    (workspace / "modules" / "skillsets" / "stray.txt").write_text("x", encoding="utf-8")
+
+    record = await builder.build(CUSTOM)
+
+    assert record.status == BuildStatus.BUILT
+    modules = sorted(p for p in docker.contexts[0] if p.startswith("modules/"))
+    assert modules == [
+        "modules/promptsets/solo/0.1.0/promptset.yaml",
+        "modules/skillsets/pack/0.1.0/skillset.yaml",
+    ]
 
 
 # --- 스킬셋 requirements (#436) -------------------------------------------------------
@@ -2182,13 +2263,6 @@ def test_a_dockerfile_ending_in_a_comment_takes_the_install_step():
     assert result.endswith(images._INSTALL_REQUIREMENTS)
 
 
-def test_module_types_match_the_deployment_mounts():
-    """두 상수가 갈리면 마운트하는 종류와 굽는 종류가 어긋난다 (#1025)."""
-    from aaestro.runtime import deployments, images
-
-    assert images.MODULE_TYPES == deployments.MODULE_TYPES
-
-
 async def test_a_hard_linked_skillpack_file_fails_the_build_before_docker(
     builder, workspace, docker, tmp_path_factory
 ):
@@ -2196,8 +2270,7 @@ async def test_a_hard_linked_skillpack_file_fails_the_build_before_docker(
     outside = tmp_path_factory.mktemp("outside")
     secret = outside / "secret.txt"
     secret.write_text(SECRET, encoding="utf-8")
-    pack = workspace / "modules" / "skillpacks" / "pack" / "0.1.0"
-    pack.mkdir(parents=True)
+    pack = _declared_pack(workspace, "skillpacks")
     os.link(secret, pack / "leak-name.txt")
 
     record = await builder.build(CUSTOM)
@@ -2209,8 +2282,7 @@ async def test_a_hard_linked_skillpack_file_fails_the_build_before_docker(
 
 
 async def test_a_special_skillpack_file_fails_the_build_before_docker(builder, workspace, docker):
-    pack = workspace / "modules" / "skillpacks" / "pack" / "0.1.0"
-    pack.mkdir(parents=True)
+    pack = _declared_pack(workspace, "skillpacks")
     os.mkfifo(pack / "pipe-name")
 
     record = await builder.build(CUSTOM)
@@ -2232,15 +2304,15 @@ async def test_a_build_without_a_skillpacks_root_skips_it(builder, workspace, do
 
 
 def test_an_unreadable_module_directory_keeps_no_path_in_the_chain(builder, workspace):
-    """종류 루트를 읽지 못한 OSError (경로) 가 문맥에 남지 않는다 (#1125)."""
-    hidden = workspace / "modules" / "skillsets" / "secret_marker_xyz"
-    hidden.mkdir(parents=True)
+    """모듈 디렉토리를 읽지 못한 OSError (경로) 가 문맥에 남지 않는다 (#1125)."""
+    hidden = _declared_pack(workspace, "skillsets") / "secret_marker_xyz"
+    hidden.mkdir()
     hidden.chmod(0)
     context = workspace / "ctx"
     context.mkdir()
     try:
         with pytest.raises(AaestroError) as exc_info:
-            builder._copy_modules(context)
+            builder._copy_modules(context, _manifest(builder))
     finally:
         hidden.chmod(0o700)
 

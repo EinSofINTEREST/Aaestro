@@ -27,11 +27,9 @@ import structlog
 from pydantic import (
     BaseModel,
     ConfigDict,
-    Field,
     StrictStr,
     ValidationError,
     field_validator,
-    model_validator,
 )
 
 from aaestro.core.agent import (
@@ -41,15 +39,17 @@ from aaestro.core.agent import (
     TaskStatus,
     steer_issuer_problem,
 )
-from aaestro.core.channel import Identifier
+from aaestro.core.channel import MAX_HISTORY_TURNS, Followup
+from aaestro.core.channel import BindingTarget as SessionTarget
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.identifiers import identifier_problem, new_ulid
-from aaestro.core.manifest import AgentName, agent_name
+from aaestro.core.manifest import agent_name
 from aaestro.core.topology import NodeSpec
 from aaestro.orchestrator.compaction import SUMMARY_PROMPT_MAX_CHARS, summary_items
 from aaestro.orchestrator.owners import OPERATOR
 from aaestro.orchestrator.runstore import UNFINISHED_STATUSES
 from aaestro.orchestrator.sessions import (
+    IgnoreCause,
     SessionCreator,
     SessionRecord,
     SessionStatus,
@@ -91,9 +91,6 @@ SUMMARY_PREFIX = "summary:"
 
 RESERVED_MESSAGE_PREFIXES = (REPLY_PREFIX, SUMMARY_PREFIX)
 
-MAX_HISTORY_TURNS = 1000
-"""``history_turns`` 의 상한 — 창이 이보다 크면 접기가 사실상 돌지 않는다."""
-
 CARRY_EXCERPT_TURNS = 6
 """옛 세션의 요약이 없을 때 새 세션 이력 맨 앞에 넘기는 마지막 턴 수."""
 
@@ -110,7 +107,6 @@ SUMMARY_GRACE_S = 180.0
 
 DEFAULT_SESSION_STEERED_BY = "operator"
 
-Followup = Literal["steer", "new_run", "ignore"]
 MessageResult = Literal["submitted", "queued", "steered", "steer_unavailable", "ignored"]
 
 _HISTORY_ROLES = frozenset({TurnRole.USER, TurnRole.ASSISTANT, TurnRole.STEER})
@@ -122,43 +118,6 @@ _RESULT_OF_STATE: Mapping[TurnState, MessageResult] = {
     TurnState.STEERED: "steered",
     TurnState.IGNORED: "ignored",
 }
-
-
-class SessionTarget(BaseModel):
-    """What a session talks to — 채널 바인딩 대상 (`core.channel.BindingTarget`) 과 같은 결."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    graph: AgentName | None = None
-    agent: AgentName | None = None
-    deployment: Identifier | None = None
-    input_key: Identifier
-    history_key: Identifier | None = None
-    reply_key: Identifier | None = None
-    result_key: Identifier | None = None
-    idle_close_s: float | None = Field(default=None, gt=0, strict=True, allow_inf_nan=False)
-    history_turns: int | None = Field(default=None, ge=1, le=MAX_HISTORY_TURNS, strict=True)
-    compactor: AgentName | None = None
-    compactor_template: Identifier | None = None
-
-    @model_validator(mode="after")
-    def _consistent(self) -> SessionTarget:
-        if (self.graph is None) == (self.agent is None):
-            raise ValueError("target needs exactly one of graph or agent")
-        if self.reply_key is not None and self.agent is None:
-            raise ValueError("reply_key is only valid with an agent target")
-        if self.result_key is not None and self.graph is None:
-            raise ValueError("result_key is only valid with a graph target")
-        if self.history_key is not None and self.history_key == self.input_key:
-            # 같은 키면 이력이 이번 메시지를 덮어 본문이 run 에 닿지 않는다
-            raise ValueError("history_key must differ from input_key")
-        if (self.compactor is None) != (self.compactor_template is None):
-            raise ValueError("compactor and compactor_template go together")
-        if self.history_key is None and (
-            self.history_turns is not None or self.compactor is not None
-        ):
-            raise ValueError("history_turns and compactor need a history_key")
-        return self
 
 
 class SessionCreation(BaseModel):
@@ -236,12 +195,22 @@ def _unknown_session() -> AaestroError:
     )
 
 
-def _not_open(session: SessionRecord) -> AaestroError:
+def _not_open(session: SessionRecord, *, contended: bool = False) -> AaestroError:
+    """세션이 열려 있지 않다 — ``reason`` 이 소비자 (채널) 가 볼 증명의 종류다.
+
+    ``closed`` 는 닫힘을 확인한 답이고 (영구), ``contended`` 는 넘기기 경합으로 재시도 상한을 다 써
+    사슬 끝을 보지 못한 답이다 — 그 메시지가 어디에도 없다는 증명이 아니라 retryable 이다.
+    """
     return AaestroError(
         category=ErrorCategory.GRAPH,
         code=ErrorCode.GRAPH_006,
         message="session is not open",
-        details={"session_id": session.session_id, "status": str(session.status)},
+        retryable=contended,
+        details={
+            "session_id": session.session_id,
+            "status": str(session.status),
+            "reason": "contended" if contended else "closed",
+        },
     )
 
 
@@ -309,7 +278,9 @@ class SessionService:
 
     # --- 세션 -------------------------------------------------------------------
 
-    async def create(self, target: SessionTarget) -> SessionRecord:
+    async def create(
+        self, target: SessionTarget, *, created_by: SessionCreator = SessionCreator.OPERATOR
+    ) -> SessionRecord:
         """Open a session — graph 대상은 배포를 여기서 정해 고정한다.
 
         Raises:
@@ -322,7 +293,7 @@ class SessionService:
         record = SessionRecord(
             session_id=new_ulid(),
             owner=OPERATOR,
-            created_by=SessionCreator.OPERATOR,
+            created_by=created_by,
             target=stored,
             created_at=now,
             last_activity=now,
@@ -526,13 +497,18 @@ class SessionService:
                     raise
                 retries += 1
                 session = reread
-        raise _not_open(session)
+        raise _not_open(session, contended=True)
 
     async def _deliver(self, session: SessionRecord, message: SessionMessage) -> SessionTurn:
         session_id, active = session.session_id, session.active_run
         if active and message.followup == "ignore":
             return await self._append(
-                session_id, TurnRole.USER, message, TurnState.IGNORED, require_open=True
+                session_id,
+                TurnRole.USER,
+                message,
+                TurnState.IGNORED,
+                require_open=True,
+                ignored_by=IgnoreCause.FOLLOWUP,
             )
         if active and message.followup == "steer":
             return await self._steer(session, message)
@@ -661,7 +637,12 @@ class SessionService:
             return turn
         # run_id 는 남는다 — 그 run 에 보내려다 못 한 지시 (ignored 라 이력에 실리지 않는다)
         await asyncio.to_thread(
-            self.store.set_turn_state, sid, turn.seq, TurnState.IGNORED, expect=TurnState.STEERED
+            self.store.set_turn_state,
+            sid,
+            turn.seq,
+            TurnState.IGNORED,
+            expect=TurnState.STEERED,
+            ignored_by=IgnoreCause.FOLLOWUP,
         )
         return await self._turn(sid, turn.seq)
 
@@ -683,6 +664,7 @@ class SessionService:
         *,
         run_id: str = "",
         require_open: bool = False,
+        ignored_by: IgnoreCause | None = None,
     ) -> SessionTurn:
         appended = await asyncio.to_thread(
             self.store.append_turn,
@@ -693,6 +675,7 @@ class SessionService:
             run_id=run_id,
             state=state,
             require_open=require_open,
+            ignored_by=ignored_by,
         )
         if appended is None:  # pragma: no cover - 세션은 지우지 않는다
             raise _unknown_session()
@@ -804,7 +787,10 @@ class SessionService:
                     task_input,
                     run_id=run_id,
                     session_id=sid,
-                    submitted_by="operator",
+                    # 채널 세션의 run 은 채널 run 이다 — #1080 범위 (결과 · 게이트 · 결정) 를 지난다
+                    submitted_by=(
+                        "channel" if session.created_by == SessionCreator.CHANNEL else "operator"
+                    ),
                 )
             launched = True
         except Exception as err:
@@ -850,11 +836,20 @@ class SessionService:
             self._requeue(session_id, run_id)
 
     def _requeue(self, session_id: str, run_id: str, state: TurnState = TurnState.QUEUED) -> None:
-        """잡은 run 의 턴을 큐로 되돌리고 놓는다 — 정리 경로라 동기다."""
+        """잡은 run 의 턴을 큐로 되돌리고 놓는다 — 정리 경로라 동기다.
+
+        ``state`` 가 ignored 면 run 이 되지 못한 제출이다 (닫힌 세션의 큐).
+        """
+        cause = IgnoreCause.SUBMISSION if state == TurnState.IGNORED else None
         for turn in self.store.turns(session_id):
             if turn.run_id == run_id and turn.state == TurnState.SUBMITTED:
                 self.store.set_turn_state(
-                    session_id, turn.seq, state, run_id="", expect=TurnState.SUBMITTED
+                    session_id,
+                    turn.seq,
+                    state,
+                    run_id="",
+                    expect=TurnState.SUBMITTED,
+                    ignored_by=cause,
                 )
         self.store.release_active(session_id, run_id)
 
@@ -877,7 +872,13 @@ class SessionService:
         )
         state = TurnState.QUEUED if retryable else TurnState.IGNORED
         await asyncio.to_thread(
-            self.store.set_turn_state, session_id, turn.seq, state, run_id="", expect=expect
+            self.store.set_turn_state,
+            session_id,
+            turn.seq,
+            state,
+            run_id="",
+            expect=expect,
+            ignored_by=None if retryable else IgnoreCause.SUBMISSION,
         )
         if run_id:
             await asyncio.to_thread(self.store.release_active, session_id, run_id)
@@ -1412,7 +1413,7 @@ def session_view(record: SessionRecord) -> dict[str, Any]:
 
 
 def turn_view(turn: SessionTurn) -> dict[str, Any]:
-    return {
+    view = {
         "seq": turn.seq,
         "role": str(turn.role),
         "text": turn.text,
@@ -1421,6 +1422,10 @@ def turn_view(turn: SessionTurn) -> dict[str, Any]:
         "run_id": turn.run_id or None,
         "message_id": turn.message_id,
     }
+    # 사유가 있는 ignored 턴에만 — 다른 턴의 응답 모양은 그대로다
+    if turn.ignored_by is not None:
+        view["ignored_by"] = str(turn.ignored_by)
+    return view
 
 
 def turns_view(turns: Sequence[SessionTurn]) -> _Entries:

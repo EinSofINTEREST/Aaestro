@@ -2162,22 +2162,82 @@ async def test_the_restart_args_carry_the_same_peer_display_names(workspace, doc
     await first.launcher.stop_all()
 
 
-async def test_skillpacks_root_is_mounted_read_only_when_it_exists(workspace, docker, healthy):
-    """#1025 — skillpack 선언 에이전트의 agentd 가 팩을 읽으려면 루트가 실려야 한다."""
+def test_every_declared_module_kind_is_mounted_by_its_version_directory(manager, workspace):
+    """#435 — 선언한 ref 마다 버전 디렉토리 하나. agentd 의 ``modules/<종류>/<이름>/<버전>`` 해석이
+    그대로 통하는 자리에 건다 (skillpacks #1025 · decisionsets #992 포함)."""
+    from aaestro.core.manifest import AgentManifest
+
+    modules = workspace / "modules"
+    write(modules / "skillsets" / "tools" / "0.2.0" / "skillset.yaml", {})
+    write(modules / "skillpacks" / "docs" / "1.0.0" / "skillpack.yaml", {})
+    write(modules / "memorysets" / "mem" / "0.1.0" / "memoryset.yaml", {})
+    write(modules / "decisionsets" / "triage" / "0.1.0" / "decisionset.yaml", {})
+    doc = agent_doc(ALPHA)
+    doc["spec"]["skillsets"] = [{"ref": "skillsets/tools@0.2.0"}]
+    doc["spec"]["skillpacks"] = [{"ref": "skillpacks/docs@1.0.0"}]
+    # 같은 memoryset 을 두 별칭으로 붙여도 마운트는 하나다
+    doc["spec"]["memory"] = {
+        "spaces": [
+            {"ref": "memorysets/mem@0.1.0", "as": "a"},
+            {"ref": "memorysets/mem@0.1.0", "as": "b"},
+        ]
+    }
+    doc["spec"]["decision"] = {
+        "provider": "jev",
+        "model": "jev-1",
+        "sets": [{"ref": "decisionsets/triage@0.1.0", "as": "triage"}],
+    }
+
+    mounts = manager._mounts(AgentManifest.model_validate(doc), "dep-probe")  # noqa: SLF001
+
+    found = {m["mount_path"]: m for m in mounts if m["mount_path"].startswith("/app/modules")}
+    assert sorted(found) == [
+        "/app/modules/decisionsets/triage/0.1.0",
+        "/app/modules/memorysets/mem/0.1.0",
+        "/app/modules/promptsets/solo/0.1.0",
+        "/app/modules/skillpacks/docs/1.0.0",
+        "/app/modules/skillsets/tools/0.2.0",
+    ]
+    for path, mount in found.items():
+        assert mount["name"] == str((modules / path.removeprefix("/app/modules/")).resolve())
+        assert mount["read_only"] is True
+
+
+async def test_undeclared_modules_are_not_mounted(workspace, docker, healthy):
+    """#435 — 다른 모듈 · 같은 모듈의 다른 버전 · 다른 종류는 컨테이너에 보이지 않는다."""
     wired_workspace(workspace)
-    (workspace / "modules" / "skillpacks").mkdir(parents=True, exist_ok=True)
+    solo = workspace / "modules" / "promptsets" / "solo"
+    declared = yaml.safe_load((solo / "0.1.0" / "promptset.yaml").read_text(encoding="utf-8"))
+    for name, version in (("solo", "0.2.0"), ("spare", "0.1.0")):
+        root = solo.parent / name / version
+        shutil.copytree(solo / "0.1.0", root)
+        declared["metadata"] = {"name": name, "version": version}
+        write(root / "promptset.yaml", declared)
     manager = wired_manager(workspace, docker)
 
     await manager.deploy(WIRED)
 
     volumes = next(c for c in docker.created if is_container(c, ALPHA))["volumes"]
-    root = str((workspace / "modules" / "skillpacks").resolve())
-    assert volumes[root] == {"bind": "/app/modules/skillpacks", "mode": "ro"}
+    binds = sorted(v["bind"] for v in volumes.values() if v["bind"].startswith("/app/modules"))
+    assert binds == ["/app/modules/promptsets/solo/0.1.0"]
     await manager.launcher.stop_all()
 
 
+def test_a_link_leaving_the_declared_version_refuses_the_mount(manager, workspace):
+    """#435 — 마운트 단위가 버전 디렉토리라 그 밖은 (같은 종류 루트 안이라도) 보이지 않는다 —
+    마운트 전에 레지스트리 Containment 와 같은 규칙으로 거절한다."""
+    version = workspace / "modules" / "promptsets" / "solo" / "0.1.0"
+    write(version.parent / "0.2.0" / "promptset.yaml", {})
+    (version / "sibling.j2").symlink_to("../0.2.0/promptset.yaml")
+
+    with pytest.raises(AaestroError) as excinfo:
+        manager._mounts(manager.catalog.agent(ALPHA), "dep-probe")  # noqa: SLF001
+
+    assert excinfo.value.code == ErrorCode.MOD_003
+
+
 async def test_an_unconfigured_skillpacks_root_is_skipped_not_refused(workspace, docker, healthy):
-    """skillpacks 루트는 선택이다 — 설정하지 않은 배포가 for_type 의 MOD_001 로 죽지 않는다."""
+    """skillpacks 루트는 선택이다 — 선언하지 않은 배포가 for_type 의 MOD_001 로 죽지 않는다."""
     wired_workspace(workspace)
     manager = wired_manager(workspace, docker)
     roots = dataclasses.replace(manager.catalog.roots, skillpacks=None)
@@ -2186,8 +2246,26 @@ async def test_an_unconfigured_skillpacks_root_is_skipped_not_refused(workspace,
     await manager.deploy(WIRED)
 
     volumes = next(c for c in docker.created if is_container(c, ALPHA))["volumes"]
-    assert not any(v["bind"] == "/app/modules/skillpacks" for v in volumes.values())
+    assert not any(v["bind"].startswith("/app/modules/skillpacks") for v in volumes.values())
     await manager.launcher.stop_all()
+
+
+async def test_the_restart_args_mount_the_same_module_versions(workspace, docker, healthy):
+    """#435 — 재부착 · 재시작은 같은 _provision 을 거쳐 같은 버전 디렉토리를 건다."""
+    wired_workspace(workspace)
+    store = InMemoryDeploymentStore()
+    first = wired_manager(workspace, docker, store)
+    await first.deploy(WIRED)
+    second = wired_manager(workspace, docker, store)
+    await second.reattach()
+
+    alpha = second.launcher.launched[launched_key(second.launcher, ALPHA, 0)]
+    binds = [m["mount_path"] for m in alpha.restart_args["mounts"]]
+    assert [b for b in binds if b.startswith("/app/modules")] == [
+        "/app/modules/promptsets/solo/0.1.0"
+    ]
+    await second.launcher.stop_all()
+    await first.launcher.stop_all()
 
 
 async def test_deploy_validates_off_the_event_loop_thread(workspace, docker, healthy, monkeypatch):
@@ -2247,20 +2325,6 @@ async def test_deploy_validation_runs_even_when_the_default_executor_is_saturate
         pool.shutdown(wait=True)
 
 
-async def test_decisionsets_root_is_mounted_read_only_when_it_exists(workspace, docker, healthy):
-    """#992 — decisionset 선언 에이전트의 agentd 가 모듈을 찾으려면 루트가 실려야 한다."""
-    wired_workspace(workspace)
-    (workspace / "modules" / "decisionsets").mkdir(parents=True, exist_ok=True)
-    manager = wired_manager(workspace, docker)
-
-    await manager.deploy(WIRED)
-
-    volumes = next(c for c in docker.created if is_container(c, ALPHA))["volumes"]
-    root = str((workspace / "modules" / "decisionsets").resolve())
-    assert volumes[root] == {"bind": "/app/modules/decisionsets", "mode": "ro"}
-    await manager.launcher.stop_all()
-
-
 async def test_declarations_are_mounted_read_only_into_the_base_image(workspace, docker, healthy):
     """02 Rule 2 — declarative agent 는 이미지를 굽지 않으므로 runtime 이 선언을 싣는다."""
     wired_workspace(workspace)
@@ -2270,11 +2334,9 @@ async def test_declarations_are_mounted_read_only_into_the_base_image(workspace,
 
     volumes = next(c for c in docker.created if is_container(c, ALPHA))["volumes"]
     declaration = str((workspace / "agents" / ALPHA).resolve())
-    promptsets = str((workspace / "modules" / "promptsets").resolve())
+    promptset = str((workspace / "modules" / "promptsets" / "solo" / "0.1.0").resolve())
     assert volumes[declaration] == {"bind": "/app/declaration", "mode": "ro"}
-    assert volumes[promptsets] == {"bind": "/app/modules/promptsets", "mode": "ro"}
-    # 없는 모듈 루트는 걸지 않는다 — Docker 가 root 소유 디렉토리를 만들어 버린다
-    assert not any(v["bind"].endswith("/memorysets") for v in volumes.values())
+    assert volumes[promptset] == {"bind": "/app/modules/promptsets/solo/0.1.0", "mode": "ro"}
     # artifact 스코프 볼륨은 선언 마운트가 아니다 — 아래는 선언 마운트만 본다
     declared = {s: v for s, v in volumes.items() if not v["bind"].startswith("/artifacts/")}
     assert all(v["mode"] == "ro" for v in declared.values())
@@ -2934,6 +2996,50 @@ async def test_reattach_revokes_a_deployment_whose_manifest_is_gone(workspace, h
     for agent in record.agents:
         with pytest.raises(AaestroError):
             registry.identify(agent.access_credential)
+
+
+async def test_reattach_loses_a_deployment_whose_module_version_is_gone(workspace, healthy):
+    """#435 — 배포 뒤 선언한 모듈 버전 디렉토리가 사라지면 다시 세울 마운트가 없다.
+
+    재부착은 typed 에러를 lost 로 바꾸고, 이유 문구에는 호스트 경로가 없다.
+    """
+    catalog = Catalog.under(workspace)
+    store = InMemoryDeploymentStore()
+    first_docker = TrackingDocker()
+
+    def manager(docker) -> DeploymentManager:
+        return DeploymentManager(
+            catalog=catalog,
+            author=Author(catalog=catalog),
+            store=store,
+            secrets=EnvSecretSource({"ANTHROPIC_API_KEY": "k"}),
+            launcher=AgentLauncher(
+                engine=DockerEngine(client=docker, network="agents", internal=True),
+                health_interval_s=10.0,
+                health_sleep=Tick(),
+            ),
+            ready_poll_s=0.0,
+            sleep=NoSleep(),
+        )
+
+    first = manager(first_docker)
+    record = await first.deploy(TWO)
+    await first.launcher.stop_all()
+    shutil.rmtree(workspace / "modules" / "promptsets" / "solo" / "0.1.0")
+    later = TrackingDocker(attached=("agents",))
+    later.created = list(first_docker.created)
+    second = manager(later)
+
+    touched = await second.reattach()
+
+    assert [(r.deployment_id, r.status) for r in touched] == [
+        (record.deployment_id, DeploymentStatus.LOST)
+    ]
+    assert touched[0].error == (
+        "cannot rebuild from declarations: module not found: promptsets/solo@0.1.0"
+    )
+    assert str(workspace) not in touched[0].error
+    assert second.launcher.launched == {}
 
 
 class VanishingDocker(TrackingDocker):
@@ -6045,6 +6151,10 @@ def test_a_decision_declaring_agent_reaches_its_provider_through_the_proxy(manag
         "sets": [{"ref": "decisionsets/triage@0.1.0", "as": "triage"}],
     }
     deciding = AgentManifest.model_validate(doc)
+    write(
+        manager.catalog.roots.for_type("decisionsets") / "triage" / "0.1.0" / "decisionset.yaml",
+        {},
+    )
     plain = manager.catalog.agent(BETA)
     manager.egress = EgressEndpoints(
         connect_url="http://aaestro-egress:8080",

@@ -26,7 +26,6 @@ only paths and key names.
 | agent | `writer` | `01mahhb0ec1fe7jhz6v2hb62sg` |
 | graph | `draft-review` | `01mahhb0ef2m7fx1gfzbye4drh` |
 | graph | `feed-monitor` | `01mahhb0ehs2zmpt23xmn5c2r1` |
-| graph | `memory-maintenance` | `01mahhb0ek27dddz746t5h572t` |
 | graph | `permissions` | `01mahhb0en79wdega0wggbks4p` |
 | graph | `research-pipeline` | `01mahhb0eqs7775ke3eyh7cr37` |
 

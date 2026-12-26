@@ -17,7 +17,6 @@ WRITER = "01mahhb0ec1fe7jhz6v2hb62sg"
 # 그래프
 DRAFT_REVIEW = "01mahhb0ef2m7fx1gfzbye4drh"
 FEED_MONITOR = "01mahhb0ehs2zmpt23xmn5c2r1"
-MEMORY_MAINTENANCE = "01mahhb0ek27dddz746t5h572t"
 PERMISSIONS = "01mahhb0en79wdega0wggbks4p"
 RESEARCH_PIPELINE = "01mahhb0eqs7775ke3eyh7cr37"
 
@@ -41,7 +40,6 @@ BY_NAME = {
     "writer": WRITER,
     "draft-review": DRAFT_REVIEW,
     "feed-monitor": FEED_MONITOR,
-    "memory-maintenance": MEMORY_MAINTENANCE,
     "permissions": PERMISSIONS,
     "research-pipeline": RESEARCH_PIPELINE,
 }

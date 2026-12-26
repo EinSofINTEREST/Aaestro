@@ -25,10 +25,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 # FileNotFoundError 로 실패한다
 REFERENCE_FILES = (
     *(f"agents/{BY_NAME[name]}/manifest.yaml" for name in ("planner", "researcher", "writer")),
-    *(
-        f"graphs/{BY_NAME[name]}.yaml"
-        for name in ("research-pipeline", "feed-monitor", "memory-maintenance")
-    ),
+    *(f"graphs/{BY_NAME[name]}.yaml" for name in ("research-pipeline", "feed-monitor")),
     "groups/research.yaml",
 )
 REFS = frozenset({"promptsets/test@0.1.0"})
@@ -543,7 +540,7 @@ def test_reference_deployment_passes_every_check():
     }
     topologies = [
         GraphTopology.model_validate(load(f"graphs/{BY_NAME[name]}.yaml"))
-        for name in ("research-pipeline", "feed-monitor", "memory-maintenance")
+        for name in ("research-pipeline", "feed-monitor")
     ]
     refs = {m.spec.promptset.ref for m in manifests.values()}
     refs |= {s.ref for m in manifests.values() for s in m.spec.skillsets}
@@ -660,7 +657,7 @@ def test_an_unreadable_source_is_a_finding_without_values():
 
 def test_reference_guard_lists_every_file_the_test_reads():
     """가드가 일부만 확인하면 나머지 부재 시 skip 대신 FileNotFoundError 로 실패한다."""
-    assert len(REFERENCE_FILES) == 7
+    assert len(REFERENCE_FILES) == 6
 
 
 # --- 9. 노드 ↔ promptset 계약 (#260) ------------------------------------------------

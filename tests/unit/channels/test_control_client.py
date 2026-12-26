@@ -7,8 +7,7 @@ import json
 import httpx
 import pytest
 
-from aaestro.channels.control_client import INVOKE_TIMEOUT_S, ControlClient
-from aaestro.core.agent import DEFAULT_TASK_TIMEOUT_S
+from aaestro.channels.control_client import ControlClient
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 
 TOKEN = "channel-token-secret"  # noqa: S105 — 테스트 값
@@ -18,7 +17,7 @@ def client(handler) -> ControlClient:
     return ControlClient("http://control/", TOKEN, transport=httpx.MockTransport(handler))
 
 
-async def failure(handler, call=lambda c: c.list_deployments()) -> AaestroError:
+async def failure(handler, call=lambda c: c.get_session("s-1")) -> AaestroError:
     control = client(handler)
     try:
         with pytest.raises(AaestroError) as caught:
@@ -29,25 +28,52 @@ async def failure(handler, call=lambda c: c.list_deployments()) -> AaestroError:
     return caught.value
 
 
-async def test_invoke_agent_encodes_name_and_passes_deployment():
+async def test_session_routes_encode_the_id_and_carry_the_message():
     seen: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(request)
-        return httpx.Response(200, json={"status": "completed", "output": {}})
+        if request.url.path.endswith("/messages"):
+            return httpx.Response(
+                202, json={"session_id": "s/1", "seq": 1, "result": "queued", "run_id": None}
+            )
+        return httpx.Response(201, json={"session_id": "s/1"})
 
     control = client(handler)
-    await control.invoke_agent("a/b?c", {"q": "x"}, deployment="dep-1")
+    created = await control.create_session({"graph": "g", "input_key": "q"})
+    outcome = await control.post_message(
+        "s/1", "hi", message_id="ch-1", followup="steer", by="channel:ops:u1"
+    )
     await control.aclose()
 
-    (request,) = seen
-    assert request.url.raw_path == b"/v1/agents/a%2Fb%3Fc/invoke?deployment=dep-1"
-    assert json.loads(request.content) == {"input": {"q": "x"}}
-    assert request.headers["authorization"] == f"Bearer {TOKEN}"
+    create, post = seen
+    assert created["session_id"] == "s/1"
+    assert json.loads(create.content) == {"target": {"graph": "g", "input_key": "q"}}
+    assert post.url.raw_path == b"/v1/sessions/s%2F1/messages"
+    assert json.loads(post.content) == {
+        "text": "hi", "message_id": "ch-1", "followup": "steer", "by": "channel:ops:u1"
+    }  # fmt: skip
+    assert outcome["run_id"] == ""  # 없는 run 은 빈 문자열로 맞춘다
+    assert all(r.headers["authorization"] == f"Bearer {TOKEN}" for r in seen)
 
 
-def test_invoke_timeout_outlasts_the_task_timeout():
-    assert INVOKE_TIMEOUT_S > DEFAULT_TASK_TIMEOUT_S
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"seq": 1, "result": "queued"},
+        {"session_id": "s", "seq": True, "result": "queued"},
+        {"session_id": "s", "seq": "1", "result": "queued"},
+        {"session_id": "s", "seq": 1, "result": 3},
+        {"session_id": "s", "seq": 1, "result": "queued", "run_id": 7},
+    ],
+)
+async def test_post_message_unexpected_shape_is_graph_001(body):
+    err = await failure(
+        lambda r: httpx.Response(202, json=body),
+        lambda c: c.post_message("s", "x", message_id="ch-1", followup="new_run", by="b"),
+    )
+
+    assert err.code == "GRAPH_001"
 
 
 async def test_typed_problem_is_restored_with_http_status():
@@ -56,7 +82,7 @@ async def test_typed_problem_is_restored_with_http_status():
 
     err = await failure(
         lambda r: httpx.Response(409, json={"error": error.payload().model_dump(mode="json")}),
-        lambda c: c.submit_run("dep-1", {"q": "x"}, run_id="ch-1"),
+        lambda c: c.post_message("s", "x", message_id="ch-1", followup="new_run", by="b"),
     )
 
     assert (err.code, err.category, err.retryable) == ("GRAPH_006", ErrorCategory.GRAPH, False)
@@ -110,7 +136,7 @@ async def test_unencodable_body_is_refused_before_sending():
 
     err = await failure(
         lambda r: seen.append(r) or httpx.Response(202, json={}),
-        lambda c: c.submit_run("dep-1", {"q": "\ud800"}, run_id="ch-1"),
+        lambda c: c.post_message("s", "\ud800", message_id="ch-1", followup="new_run", by="b"),
     )
 
     assert err.code == ErrorCode.VAL_002

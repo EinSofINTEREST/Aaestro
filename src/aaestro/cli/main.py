@@ -1421,6 +1421,19 @@ def cmd_invite_revoke(args: argparse.Namespace) -> int:
     return _account_admin(args, lambda c: c.revoke_invite(args.invite_id))
 
 
+def cmd_grant_pending(args: argparse.Namespace) -> int:
+    """List grants waiting for an operator decision (#1207)."""
+    return _account_admin(args, lambda c: c.list_pending_grants())
+
+
+def cmd_grant_approve(args: argparse.Namespace) -> int:
+    return _account_admin(args, lambda c: c.approve_grant(args.rule_id))
+
+
+def cmd_grant_reject(args: argparse.Namespace) -> int:
+    return _account_admin(args, lambda c: c.reject_grant(args.rule_id))
+
+
 def cmd_account_list(args: argparse.Namespace) -> int:
     return _account_admin(args, lambda c: c.list_accounts())
 
@@ -1988,7 +2001,17 @@ def build_parser() -> argparse.ArgumentParser:
     deactivate.add_argument("name")
     activate = subcommands.add_parser("account-activate", help="activate a signed-up account")
     activate.add_argument("name")
+    grant_pending = subcommands.add_parser(
+        "grant-pending", help="list grants waiting for an operator decision"
+    )
+    grant_approve = subcommands.add_parser("grant-approve", help="approve a pending grant")
+    grant_approve.add_argument("rule_id", help="rule id from grant-pending")
+    grant_reject = subcommands.add_parser("grant-reject", help="reject a pending grant")
+    grant_reject.add_argument("rule_id", help="rule id from grant-pending")
     for command, handler in (
+        (grant_pending, cmd_grant_pending),
+        (grant_approve, cmd_grant_approve),
+        (grant_reject, cmd_grant_reject),
         (invite_create, cmd_invite_create),
         (invite_list, cmd_invite_list),
         (invite_revoke, cmd_invite_revoke),

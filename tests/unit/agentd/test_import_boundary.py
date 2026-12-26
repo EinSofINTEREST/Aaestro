@@ -41,7 +41,6 @@ FORBIDDEN_INTERNAL = (
     "aaestro.memory.backend",
     "aaestro.memory.bootstrap",
     "aaestro.memory.index",
-    "aaestro.memory.compaction",
     # 서드파티는 아래 의존성 이름에서 유도한다
 )
 

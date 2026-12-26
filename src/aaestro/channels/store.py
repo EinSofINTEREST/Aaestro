@@ -1,7 +1,8 @@
-"""The channel process's own SQLite store — inbox, conversation → run map and run deliveries.
+"""The channel process's own SQLite store — inbox, session map, run and turn deliveries.
 
 채널 프로세스의 저장소. 받은 메시지 (inbox) 는 확인 (다음 ``receive``) 전에 여기 durable 하게
-기록되고, 재전달은 ``(channel, delivery_key)`` 로 걸러진다. 대화 (스레드) 는 run 하나에 묶인다.
+기록되고, 재전달은 ``(channel, delivery_key)`` 로 걸러진다. 대화 (``session_key``) 는 control plane
+세션 id 하나에 묶인다 (#1166) — 이력 · 큐 · run 은 control plane 의 것이고 여기에는 id 만 있다.
 키는 채널 이름 (``metadata.name``) 으로 가른다 — 한 프로세스가 여러 채널을 돈다.
 """
 
@@ -10,7 +11,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
-import json
 import sqlite3
 import threading
 from dataclasses import dataclass, field
@@ -28,7 +28,6 @@ if TYPE_CHECKING:
 T = TypeVar("T")
 
 PENDING = "pending"
-INVOKING = "invoking"
 DONE = "done"
 WATCHING = "watching"
 SENDING = "sending"
@@ -36,21 +35,23 @@ SENT = "sent"
 RETRY = "retry"
 SEND_FAILED = "failed"
 CLOSED = "closed"
-"""run 감시 · outbox 의 상태 — ``watching`` · ``retry`` 만 폴링한다. ``sending`` 은 보내기 **전에**
-쓰고, 재시작이 그 상태를 다시 보내지 않는다 (받았을 수 있다 — at-most-once)."""
+"""run · 턴 감시와 outbox 의 상태 — ``watching`` · ``retry`` 만 폴링한다. ``sending`` 은
+보내기 **전에** 쓰고, 재시작이 그 상태를 다시 보내지 않는다 (받았을 수 있다 — at-most-once)."""
 DEFAULT_BUSY_TIMEOUT_S = 5.0
 """sqlite3 의 기본 잠금 대기와 같다 — 다른 저장소와 같은 값."""
 
-RUN_ID_PREFIX = "ch-"
+MESSAGE_ID_PREFIX = "ch-"
 
 
-def channel_run_id(channel: str, delivery_key: str) -> str:
-    """The run id of a message — deterministic, so a replayed submit hits ``GRAPH_006``.
+def channel_message_id(channel: str, delivery_key: str) -> str:
+    """The session ``message_id`` of a message — deterministic, so a replay is the same turn.
 
-    재시작 뒤 같은 메시지를 다시 제출해도 같은 run id 라 control plane 이 이중 run 을 막는다.
+    재시작 · 재전달 뒤 같은 메시지를 다시 보내도 같은 id 라 control plane 이 이미 있는 턴으로 답한다
+    (run 이 두 번 뜨지 않는다). hex 라 식별자 규칙을 지키고 예약 머리 (``reply:`` · ``summary:``) 와
+    겹치지 않는다.
     """
     digest = hashlib.sha256(f"{channel}\0{delivery_key}".encode()).hexdigest()
-    return RUN_ID_PREFIX + digest[:32]
+    return MESSAGE_ID_PREFIX + digest[:32]
 
 
 _SCHEMA = """
@@ -59,7 +60,7 @@ CREATE TABLE IF NOT EXISTS inbox (
     channel          TEXT NOT NULL,
     delivery_key     TEXT NOT NULL,
     platform         TEXT NOT NULL,
-    conversation_key TEXT NOT NULL,
+    session_key      TEXT NOT NULL,
     chat             TEXT NOT NULL,
     user             TEXT NOT NULL,
     is_direct        INTEGER NOT NULL,
@@ -68,14 +69,27 @@ CREATE TABLE IF NOT EXISTS inbox (
     button           TEXT,
     status           TEXT NOT NULL,
     received_at      TEXT NOT NULL,
+    session_id       TEXT,
     UNIQUE (channel, delivery_key)
 );
-CREATE TABLE IF NOT EXISTS conversations (
+CREATE TABLE IF NOT EXISTS sessions (
     channel          TEXT NOT NULL,
-    conversation_key TEXT NOT NULL,
-    run_id           TEXT NOT NULL,
-    created_at       TEXT NOT NULL,
-    PRIMARY KEY (channel, conversation_key)
+    session_key      TEXT NOT NULL,
+    session_id       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL,
+    PRIMARY KEY (channel, session_key)
+);
+CREATE TABLE IF NOT EXISTS turn_watches (
+    channel          TEXT NOT NULL,
+    session_id       TEXT NOT NULL,
+    seq              INTEGER NOT NULL,
+    chat             TEXT NOT NULL,
+    is_direct        INTEGER NOT NULL,
+    reply_to         TEXT NOT NULL,
+    state            TEXT NOT NULL,
+    kind             TEXT,
+    updated_at       TEXT NOT NULL,
+    PRIMARY KEY (channel, session_id, seq)
 );
 CREATE TABLE IF NOT EXISTS run_deliveries (
     channel          TEXT NOT NULL,
@@ -101,8 +115,9 @@ CREATE TABLE IF NOT EXISTS gate_notices (
 );
 CREATE INDEX IF NOT EXISTS gate_notices_by_run ON gate_notices (channel, run_id, signature);
 """
-# 정리 규칙 (prune): done inbox · 끝난 (sent · failed · closed) run_deliveries · 끝난 gate_notices
-# 만 보존 기간 뒤 지운다. pending · invoking · watching · retry · sending 은 재시작이 이어받는다.
+# 정리 규칙 (prune): done inbox · 끝난 (sent · failed · closed) run_deliveries · turn_watches ·
+# 끝난 gate_notices · 쓰이지 않고 pending 메시지도 없는 sessions 만 보존 기간 뒤 지운다.
+# pending · watching · retry · sending 은 재시작이 이어받는다.
 
 
 def _add_missing_button_column(conn: sqlite3.Connection) -> None:
@@ -125,7 +140,7 @@ def _message_of(row: sqlite3.Row) -> InboundMessage:
     return InboundMessage(
         platform=row["platform"],
         delivery_key=row["delivery_key"],
-        conversation_key=row["conversation_key"],
+        session_key=row["session_key"],
         chat=row["chat"],
         user=row["user"],
         is_direct=bool(row["is_direct"]),
@@ -140,6 +155,20 @@ class RunWatch:
     """A submitted run whose end may be sent to the conversation it came from."""
 
     run_id: str
+    chat: str
+    is_direct: bool
+    reply_to: str
+
+
+@dataclass(frozen=True)
+class TurnWatch:
+    """A session turn whose run id or answer is not known yet (#1166).
+
+    큐에서 기다리는 graph 턴 (run 이 생기면 run 감시로 옮긴다) 과 답을 기다리는 agent 턴.
+    """
+
+    session_id: str
+    seq: int
     chat: str
     is_direct: bool
     reply_to: str
@@ -246,7 +275,7 @@ class ChannelStore:
             channel,
             message.delivery_key,
             message.platform,
-            message.conversation_key,
+            message.session_key,
             message.chat,
             message.user,
             int(message.is_direct),
@@ -261,7 +290,7 @@ class ChannelStore:
             channel,
             lambda conn: (
                 conn.execute(
-                    "INSERT INTO inbox (channel, delivery_key, platform, conversation_key, "
+                    "INSERT INTO inbox (channel, delivery_key, platform, session_key, "
                     "chat, user, is_direct, text, reply_to, button, status, received_at) "
                     "VALUES (?,?,?,?,?,?,?,?,?,?,?,?) "
                     "ON CONFLICT(channel, delivery_key) DO NOTHING",
@@ -286,80 +315,216 @@ class ChannelStore:
         )
         return [_message_of(row) for row in rows]
 
-    async def interrupted(self, channel: str) -> list[InboundMessage]:
-        """Messages whose agent call started but was never marked done.
+    async def pending_before(self, channel: str, before: datetime) -> list[InboundMessage]:
+        """Pending messages received before ``before`` (store clock), in the order recorded.
 
-        호출을 시작했지만 done 이 되지 못한 메시지 — 에이전트가 이미 받았을 수 있어 다시 부르지
-        않는다 (at-most-once).
+        받은 시각 (``received_at`` — 기록할 때의 저장소 시계) 이 ``before`` 보다 이른 pending
+        메시지. 재시작을 넘어 같은 기준이다.
         """
         rows = await self._run(
-            "interrupted messages could not be read",
+            "pending messages could not be read",
             channel,
             lambda conn: conn.execute(
-                "SELECT * FROM inbox WHERE channel = ? AND status = ? ORDER BY seq",
-                (channel, INVOKING),
+                "SELECT * FROM inbox WHERE channel = ? AND status = ? AND received_at < ? "
+                "ORDER BY seq",
+                (channel, PENDING, before.isoformat()),
             ).fetchall(),
         )
         return [_message_of(row) for row in rows]
 
-    async def mark_invoking(self, channel: str, delivery_key: str) -> None:
-        """Mark a message as about to call the agent — written before the call.
-
-        에이전트 호출 **전에** 쓴다. 이 표식이 있는 메시지는 재시작이 다시 호출하지 않는다.
-        """
-        await self._run(
-            "inbound message could not be marked invoking",
-            channel,
-            lambda conn: conn.execute(
-                "UPDATE inbox SET status = ? WHERE channel = ? AND delivery_key = ?",
-                (INVOKING, channel, delivery_key),
-            ),
-        )
-
-    async def mark_done(self, channel: str, delivery_key: str) -> None:
-        """Mark a recorded message as handled and drop its body.
+    async def mark_done(self, channel: str, delivery_key: str) -> bool:
+        """Mark a pending message as handled and drop its body; False if it was not pending.
 
         기록된 메시지를 처리 완료로 표시하고 본문을 지운다 — 복구는 pending 만 읽으므로
         done 의 본문은 쓸 데가 없고 (허용 목록 밖 사용자의 것 포함) 남기면 개인정보만 쌓인다.
-        키는 재전달 중복 제거에 남긴다.
+        키는 재전달 중복 제거에 남긴다. pending 일 때만 바꾼다 — 닫기가 그 사이 끝난 메시지를
+        실패로 다시 닫지 않게.
         """
-        await self._run(
+        changed: int = await self._run(
             "inbound message could not be marked done",
             channel,
-            lambda conn: conn.execute(
-                "UPDATE inbox SET status = ?, text = '' WHERE channel = ? AND delivery_key = ?",
-                (DONE, channel, delivery_key),
+            lambda conn: (
+                conn.execute(
+                    "UPDATE inbox SET status = ?, text = '' "
+                    "WHERE channel = ? AND delivery_key = ? AND status = ?",
+                    (DONE, channel, delivery_key, PENDING),
+                ).rowcount
             ),
         )
+        return changed > 0
 
-    async def bind(self, channel: str, conversation_key: str, run_id: str) -> None:
-        """Map a conversation to a run; an existing mapping is kept (thread = run).
+    async def set_delivery_session(self, channel: str, delivery_key: str, session_id: str) -> None:
+        """Record the session a pending message is sent to — written before the post.
 
-        대화를 run 에 묶는다. 이미 있으면 덮지 않는다 — 첫 매핑이 남는다.
+        재전송과 닫기 전 확인이 대화의 **지금** 매핑이 아니라 이 세션을 쓴다 — 다른 메시지가 매핑을
+        옮겨도 같은 메시지가 다른 세션에 두 번째 턴 (run) 을 만들지 않게. pending 행만 바꾼다.
         """
-        created_at = self.clock().isoformat()
         await self._run(
-            "conversation could not be bound",
+            "delivery session could not be recorded",
             channel,
             lambda conn: conn.execute(
-                "INSERT INTO conversations (channel, conversation_key, run_id, created_at) "
-                "VALUES (?,?,?,?) "
-                "ON CONFLICT(channel, conversation_key) DO NOTHING",
-                (channel, conversation_key, run_id, created_at),
+                "UPDATE inbox SET session_id = ? "
+                "WHERE channel = ? AND delivery_key = ? AND status = ?",
+                (session_id, channel, delivery_key, PENDING),
             ),
         )
 
-    async def run_for(self, channel: str, conversation_key: str) -> str | None:
-        """The run a conversation is bound to, or None. 대화가 묶인 run — 없으면 None."""
+    async def delivery_session(self, channel: str, delivery_key: str) -> str | None:
+        """The session a message was sent to (`set_delivery_session`), or None if never sent."""
         row = await self._run(
-            "conversation could not be read",
+            "delivery session could not be read",
             channel,
             lambda conn: conn.execute(
-                "SELECT run_id FROM conversations WHERE channel = ? AND conversation_key = ?",
-                (channel, conversation_key),
+                "SELECT session_id FROM inbox WHERE channel = ? AND delivery_key = ?",
+                (channel, delivery_key),
             ).fetchone(),
         )
-        return None if row is None else str(row["run_id"])
+        return None if row is None or row["session_id"] is None else str(row["session_id"])
+
+    async def pending_since_before(self, channel: str, delivery_key: str, before: datetime) -> bool:
+        """Whether a message is still pending and was received before ``before`` (store clock)."""
+        row = await self._run(
+            "pending messages could not be read",
+            channel,
+            lambda conn: conn.execute(
+                "SELECT 1 FROM inbox WHERE channel = ? AND delivery_key = ? AND status = ? "
+                "AND received_at < ?",
+                (channel, delivery_key, PENDING, before.isoformat()),
+            ).fetchone(),
+        )
+        return row is not None
+
+    async def session_for(self, channel: str, session_key: str) -> str | None:
+        """The session a conversation is mapped to, or None — a hit marks the mapping as used.
+
+        쓰인 시각을 남겨 정리 (``prune``) 가 살아 있는 대화의 매핑을 지우지 않게 한다.
+        """
+
+        def work(conn: sqlite3.Connection) -> str | None:
+            conn.execute(
+                "UPDATE sessions SET updated_at = ? WHERE channel = ? AND session_key = ?",
+                (self.clock().isoformat(), channel, session_key),
+            )
+            row = conn.execute(
+                "SELECT session_id FROM sessions WHERE channel = ? AND session_key = ?",
+                (channel, session_key),
+            ).fetchone()
+            return None if row is None else str(row["session_id"])
+
+        return await self._run("session map could not be read", channel, work)
+
+    async def claim_session(self, channel: str, session_key: str, session_id: str) -> str:
+        """Map a conversation to a session unless it already is; returns the mapped session.
+
+        없을 때만 쓴다 (한 INSERT) — 다른 작업자 · 프로세스가 먼저 썼으면 그 세션을 돌려준다.
+        """
+
+        def work(conn: sqlite3.Connection) -> str:
+            conn.execute(
+                "INSERT INTO sessions (channel, session_key, session_id, updated_at) "
+                "VALUES (?,?,?,?) ON CONFLICT(channel, session_key) DO NOTHING",
+                (channel, session_key, session_id, self.clock().isoformat()),
+            )
+            row = conn.execute(
+                "SELECT session_id FROM sessions WHERE channel = ? AND session_key = ?",
+                (channel, session_key),
+            ).fetchone()
+            return str(row["session_id"])
+
+        return await self._run("session map could not be recorded", channel, work)
+
+    async def move_session(self, channel: str, session_key: str, old: str, new: str) -> bool:
+        """Point a conversation at ``new`` only while it still points at ``old``.
+
+        조건부 갱신 — 다른 쪽이 먼저 옮겼으면 False.
+        """
+        rowcount = await self._run(
+            "session map could not be updated",
+            channel,
+            lambda conn: (
+                conn.execute(
+                    "UPDATE sessions SET session_id = ?, updated_at = ? "
+                    "WHERE channel = ? AND session_key = ? AND session_id = ?",
+                    (new, self.clock().isoformat(), channel, session_key, old),
+                ).rowcount
+            ),
+        )
+        return rowcount > 0
+
+    async def watch_turn(
+        self, channel: str, session_id: str, seq: int, chat: str, is_direct: bool, reply_to: str
+    ) -> None:
+        """Start watching a session turn; an existing row is kept (its delivery state too)."""
+        row = (channel, session_id, seq, chat, int(is_direct), reply_to, WATCHING,
+               self.clock().isoformat())  # fmt: skip
+        await self._run(
+            "turn watch could not be recorded",
+            channel,
+            lambda conn: conn.execute(
+                "INSERT INTO turn_watches (channel, session_id, seq, chat, is_direct, reply_to, "
+                "state, updated_at) VALUES (?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(channel, session_id, seq) DO NOTHING",
+                row,
+            ),
+        )
+
+    async def turn_watched(self, channel: str, session_id: str, seq: int) -> bool:
+        """Whether a turn has a watch row in any state — the watch owns that turn's notice."""
+        row = await self._run(
+            "turn watches could not be read",
+            channel,
+            lambda conn: conn.execute(
+                "SELECT 1 FROM turn_watches WHERE channel = ? AND session_id = ? AND seq = ?",
+                (channel, session_id, seq),
+            ).fetchone(),
+        )
+        return row is not None
+
+    async def watched_turns(self, channel: str) -> list[TurnWatch]:
+        """Turns still to check — watching, or a send the platform surely did not receive."""
+        rows = await self._run(
+            "turn watches could not be read",
+            channel,
+            lambda conn: conn.execute(
+                "SELECT session_id, seq, chat, is_direct, reply_to FROM turn_watches "
+                "WHERE channel = ? AND state IN (?, ?) ORDER BY rowid",
+                (channel, WATCHING, RETRY),
+            ).fetchall(),
+        )
+        return [
+            TurnWatch(row["session_id"], row["seq"], row["chat"], bool(row["is_direct"]),
+                      row["reply_to"])
+            for row in rows
+        ]  # fmt: skip
+
+    async def mark_turn_sending(self, channel: str, session_id: str, seq: int, kind: str) -> bool:
+        """`mark_sending` for a turn watch — written before the send; False if not ours to send."""
+        values = (SENDING, kind, self.clock().isoformat(), channel, session_id, seq, WATCHING,
+                  RETRY)  # fmt: skip
+        rowcount = await self._run(
+            "turn delivery could not be marked sending",
+            channel,
+            lambda conn: (
+                conn.execute(
+                    "UPDATE turn_watches SET state = ?, kind = ?, updated_at = ? "
+                    "WHERE channel = ? AND session_id = ? AND seq = ? AND state IN (?, ?)",
+                    values,
+                ).rowcount
+            ),
+        )
+        return rowcount > 0
+
+    async def settle_turn(self, channel: str, session_id: str, seq: int, state: str) -> None:
+        """Record where a watched turn ended up — ``sent`` · ``retry`` · ``failed`` · ``closed``."""
+        await self._run(
+            "turn delivery could not be recorded",
+            channel,
+            lambda conn: conn.execute(
+                "UPDATE turn_watches SET state = ?, updated_at = ? "
+                "WHERE channel = ? AND session_id = ? AND seq = ?",
+                (state, self.clock().isoformat(), channel, session_id, seq),
+            ),
+        )
 
     async def watch(
         self, channel: str, run_id: str, chat: str, is_direct: bool, reply_to: str
@@ -502,36 +667,45 @@ class ChannelStore:
             ),
         )
 
-    async def prune(self, channel: str, retention: timedelta) -> tuple[int, int, int]:
-        """Delete finished rows older than ``retention``; returns (inbox, deliveries, notices).
+    async def prune(self, channel: str, retention: timedelta) -> tuple[int, int, int, int, int]:
+        """Delete finished rows older than ``retention``.
 
         끝난 행만 지운다 — 처리 중 · 재시도 · ``sending`` (재시작이 다시 보내지 않게 하는 표식) 은
-        남긴다. 세 표는 한 트랜잭션이다. conversations 는 지우지 않는다.
+        남긴다. 다섯 표는 한 트랜잭션이다. 세션 매핑은 보존 기간 동안 쓰이지 않았고 그 대화에
+        pending 메시지가 없을 때만 지운다 — 그 대화의 다음 메시지는 새 세션을 연다.
+
+        Returns:
+            Deleted rows of (inbox, run deliveries, gate notices, turn watches, session map).
         """
         # 시각은 모두 같은 UTC isoformat 문자열이라 문자열 비교가 시간순과 같다
         cutoff = (self.clock() - retention).isoformat()
 
-        def work(conn: sqlite3.Connection) -> tuple[int, int, int]:
+        def work(conn: sqlite3.Connection) -> tuple[int, int, int, int, int]:
             conn.execute("BEGIN")
             try:
                 inbox = conn.execute(
                     "DELETE FROM inbox WHERE channel = ? AND status = ? AND received_at < ?",
                     (channel, DONE, cutoff),
                 ).rowcount
-                # 남은 pending 메시지는 재시작 복구가 같은 run id 로 다시 제출해 감시 행을
-                # 되살리므로 그 run 의 전달 기록은 메시지가 닫힐 때까지 남긴다
-                open_runs = [
-                    channel_run_id(channel, row["delivery_key"])
-                    for row in conn.execute(
-                        "SELECT delivery_key FROM inbox WHERE channel = ? AND status IN (?, ?)",
-                        (channel, PENDING, INVOKING),
-                    )
-                ]
-                deliveries = conn.execute(
-                    "DELETE FROM run_deliveries WHERE channel = ? AND state IN (?, ?, ?) "
-                    "AND updated_at < ? AND run_id NOT IN (SELECT value FROM json_each(?))",
-                    (channel, SENT, SEND_FAILED, CLOSED, cutoff, json.dumps(open_runs)),
-                ).rowcount
+                # 보존 기간보다 오래 남은 pending 메시지는 닫기 전 확인이 이미 접수된 턴의 감시
+                # 행을 다시 쓴다 — 그 전달 기록 (어느 행인지 모른다) 을 지우면 끝난 결과를 다시
+                # 보낸다. 그런 메시지가 남은 동안은 전달 기록을 지우지 않는다
+                stale_pending = conn.execute(
+                    "SELECT 1 FROM inbox WHERE channel = ? AND status = ? AND received_at < ?",
+                    (channel, PENDING, cutoff),
+                ).fetchone()
+                deliveries = turns = 0
+                if stale_pending is None:
+                    deliveries = conn.execute(
+                        "DELETE FROM run_deliveries WHERE channel = ? AND state IN (?, ?, ?) "
+                        "AND updated_at < ?",
+                        (channel, SENT, SEND_FAILED, CLOSED, cutoff),
+                    ).rowcount
+                    turns = conn.execute(
+                        "DELETE FROM turn_watches WHERE channel = ? AND state IN (?, ?, ?) "
+                        "AND updated_at < ?",
+                        (channel, SENT, SEND_FAILED, CLOSED, cutoff),
+                    ).rowcount
                 # 아직 감시 중인 run 의 알림을 지우면 다음 poll 이 같은 게이트를 다시 알린다
                 notices = conn.execute(
                     "DELETE FROM gate_notices WHERE channel = ? AND state IN (?, ?) "
@@ -540,11 +714,18 @@ class ChannelStore:
                     "AND d.run_id = gate_notices.run_id AND d.state IN (?, ?, ?))",
                     (channel, SENT, SEND_FAILED, cutoff, WATCHING, RETRY, SENDING),
                 ).rowcount
+                # pending 메시지가 남은 대화의 매핑은 남긴다 — 그 대화의 세션 연속을 끊지 않게
+                sessions = conn.execute(
+                    "DELETE FROM sessions WHERE channel = ? AND updated_at < ? AND NOT EXISTS ("
+                    "SELECT 1 FROM inbox i WHERE i.channel = sessions.channel "
+                    "AND i.session_key = sessions.session_key AND i.status = ?)",
+                    (channel, cutoff, PENDING),
+                ).rowcount
                 conn.execute("COMMIT")
             except BaseException:
                 conn.execute("ROLLBACK")
                 raise
-            return inbox, deliveries, notices
+            return inbox, deliveries, notices, turns, sessions
 
         return await self._run("channel store could not be pruned", channel, work)
 

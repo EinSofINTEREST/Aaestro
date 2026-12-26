@@ -16,7 +16,7 @@ def message(key: str) -> InboundMessage:
     return InboundMessage(
         platform="fake",
         delivery_key=key,
-        conversation_key=key,
+        session_key=key,
         chat="c1",
         user="u1",
         is_direct=True,

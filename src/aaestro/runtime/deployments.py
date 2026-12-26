@@ -57,7 +57,7 @@ from aaestro.protocols.mcp.transport import ACCESS_ASK_TIMEOUT_ENV, MCP_PROXY_UR
 from aaestro.resilience import retrying
 from aaestro.resilience import settle_thread as _settle
 from aaestro.runtime.docker.engine import AGENT_LABEL, ContainerHandle
-from aaestro.runtime.images import image_tag
+from aaestro.runtime.images import declared_modules, image_tag
 from aaestro.runtime.launcher import LaunchedAgent, MemoryEndpoint
 from aaestro.runtime.lifecycle import AgentState
 from aaestro.runtime.names import ContainerNames, InMemoryNames, NameKind, NameRow, name_taken
@@ -660,9 +660,9 @@ DECLARATION_MOUNT_PATH = "/app/declaration"
 경로 조회가 새 파일을 찾는다 (02 Volumes)."""
 MANIFEST_MOUNT_PATH = f"{DECLARATION_MOUNT_PATH}/manifest.yaml"
 MODULES_MOUNT_PATH = "/app/modules"
-"""agentd 의 기본 `AAESTRO_ROOT` 아래 모듈 자리 — base 이미지 계약."""
+"""agentd 의 기본 `AAESTRO_ROOT` 아래 모듈 자리 — base 이미지 계약.
 
-MODULE_TYPES = ("skillsets", "promptsets", "memorysets", "skillpacks", "decisionsets")
+선언한 ref 의 버전 디렉토리가 ``<종류>/<이름>/<버전>`` 으로 하나씩 걸린다 (#435)."""
 
 IMAGE_CODE_PATH = "/app"
 """base 이미지의 WORKDIR — agentd 매니페스트 · 커스텀 에이전트 코드가 이미지에 실리는 자리."""
@@ -675,7 +675,7 @@ SUBSCRIPTION_OVERRIDING_ENV = frozenset(
 RUNTIME_OWNED_PATHS: Final[tuple[tuple[str, str], ...]] = (
     # 구체적인 것부터 — /app 아래의 선언 마운트는 image 보다 먼저 맞아야 종류가 정확하다
     (DECLARATION_MOUNT_PATH, "declaration"),
-    *((f"{MODULES_MOUNT_PATH}/{t}", "modules") for t in MODULE_TYPES),
+    (MODULES_MOUNT_PATH, "modules"),
     (IMAGE_CODE_PATH, "image"),
     (ARTIFACT_ROOT_PATH, "artifacts"),
     *((path, "tmpfs") for path in WRITABLE_TMPFS),
@@ -2682,7 +2682,7 @@ class DeploymentManager:
                 env[A2A_PEER_NAMES_ENV] = json.dumps(peer_names, sort_keys=True)
             provisions[manifest.name] = Provision(
                 env=env,
-                mounts=self._mounts(manifest.name, deployment_id),
+                mounts=self._mounts(manifest, deployment_id),
                 # 레플리카 0 의 포트 — 되감기가 놓을 포트를 이것으로 안다
                 a2a_port=next(iter(assigned.get(manifest.name, ())), None),
                 image=self._baked_image(manifest),
@@ -2934,14 +2934,15 @@ class DeploymentManager:
             for m in manifests
         }
 
-    def _mounts(self, agent: str, deployment_id: str) -> tuple[Mapping[str, Any], ...]:
-        """base 이미지에 선언을 들여보낸다 — 선언 디렉토리와 모듈 루트들, 전부 읽기 전용.
+    def _mounts(self, manifest: AgentManifest, deployment_id: str) -> tuple[Mapping[str, Any], ...]:
+        """base 이미지에 선언을 들여보낸다 — 선언 디렉토리와 선언한 모듈, 전부 읽기 전용.
 
-        전부 **디렉토리** 마운트다 (#275). 없는 모듈 루트는 걸지 않는다: Docker 는 없는
-        호스트 경로를 root 소유 디렉토리로 만들어 버린다. 같은 이유로 전달 원문 디렉토리는
-        걸기 전에 만든다 (#372).
+        전부 **디렉토리** 마운트다 (#275). 모듈은 선언한 ref 의 버전 디렉토리만 건다 (#435) —
+        선언하지 않은 모듈은 컨테이너에 보이지 않는다. 버전 디렉토리를 통째로 갈아 끼우면
+        바인드가 옛 디렉토리를 계속 보이므로 재배포해야 한다 (02 Hot Reload). 전달 원문
+        디렉토리는 걸기 전에 만든다 — Docker 는 없는 호스트 경로를 root 소유로 만든다 (#372).
         """
-        roots = self.catalog.roots
+        agent = manifest.name
         mounts: list[Mapping[str, Any]] = [
             {
                 # 경로 검증을 거친 매니페스트의 디렉토리 — 루트 밖을 걸지 않는다 (#273)
@@ -2950,19 +2951,15 @@ class DeploymentManager:
                 "read_only": True,
             }
         ]
-        for module_type in MODULE_TYPES:
-            # 루트를 설정하지 않은 종류는 건너뛴다 — for_type 은 MOD_001 을 던진다
-            if getattr(roots, module_type) is None:
-                continue
-            root = roots.for_type(module_type).resolve()
-            if root.is_dir():
-                mounts.append(
-                    {
-                        "name": str(root),
-                        "mount_path": f"{MODULES_MOUNT_PATH}/{module_type}",
-                        "read_only": True,
-                    }
-                )
+        for found in declared_modules(manifest, self.catalog.roots):
+            ref = found.ref
+            mounts.append(
+                {
+                    "name": str(found.root.resolve()),
+                    "mount_path": f"{MODULES_MOUNT_PATH}/{ref.type}/{ref.name}/{ref.version}",
+                    "read_only": True,
+                }
+            )
         if self.state_artifact_root is not None:
             delivered = _open_delivered(self.state_artifact_root, deployment_id, agent=agent)
             # 레플리카는 같은 디렉토리를 본다 — 쓰는 쪽은 오케스트레이터뿐이다
