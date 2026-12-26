@@ -52,6 +52,8 @@ MIN_CONTENT_SHARE: Final = 200
 """후보마다 남길 본문 몫 (글자) — 이 몫으로도 state 상한을 넘으면 최신 후보를 다음 회차로 미룬다."""
 MAX_REJECT_RATIO: Final = 0.5
 """한 회차의 새 판정 중 reject 비율이 이것을 넘으면 회차를 멈춘다 — 질문 · 구간이 틀린 것이다."""
+MIN_RATIO_SAMPLE: Final = 10
+"""비율 검사를 하는 최소 새 판정 수 — 새 기억이 한두 건씩 드는 space 가 매번 멈추지 않게."""
 DEACTIVATION_REASON: Final = "rejected by memory curation question"
 """비활성화 기록의 사유 — 고정 문구 (본문을 싣지 않는다)."""
 STATUS_COMPLETED: Final = "completed"
@@ -97,9 +99,10 @@ async def run_curation_pass(
     """Run one curation pass over ``space``.
 
     한 회차: 판정되지 않은 후보를 오래된 순으로 묶음 한 요청에 묻고 (결정 모델이 있을 때만), 새
-    판정의 reject 비율이 ``MAX_REJECT_RATIO`` 를 넘으면 아무것도 기록 · 적용하지 않고 ``halted``
-    로 끝난다. 아니면 판정을 한 트랜잭션으로 기록하고, ``enforce`` 면 저장된 reject (이번 것 포함,
-    record 때 기록된 것 포함) 를 ``max_deactivations`` 개까지 비활성화한다 — 넘는 것은 다음 회차.
+    판정이 ``MIN_RATIO_SAMPLE`` 건 이상이고 reject 비율이 ``MAX_REJECT_RATIO`` 를 넘으면 아무것도
+    기록 · 적용하지 않고 ``halted`` 로 끝난다 (그보다 적으면 비율을 보지 않는다). 아니면 판정을
+    한 트랜잭션으로 기록하고, ``enforce`` 면 저장된 reject (이번 것 포함, record 때 기록된 것
+    포함) 를 ``max_deactivations`` 개까지 비활성화한다 — 넘는 것은 다음 회차.
 
     결정 모델이 없거나 답하지 못하면 (unavailable) 판정을 기록하지 않는다 — 다음 회차에 다시
     후보다. 저장된 reject 의 적용은 결정 모델 없이 한다 (이미 내린 판정이다).
@@ -147,7 +150,10 @@ async def run_curation_pass(
             pass_id=pass_id,
         )
         bands = Counter(str(d.band) for d in decisions)
-        if decisions and bands[Band.REJECT] / len(decisions) > MAX_REJECT_RATIO:
+        if (
+            len(decisions) >= MIN_RATIO_SAMPLE
+            and bands[Band.REJECT] / len(decisions) > MAX_REJECT_RATIO
+        ):
             log.error(
                 "memory curation pass halted, reject ratio above limit",
                 **context,

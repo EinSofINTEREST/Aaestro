@@ -164,7 +164,7 @@ groups:
           runbook: "docs/en/runbooks/incident-response.md#accessgrantrefusalsspike"
 
       - alert: MemoryCurationHalted
-        # 새 판정의 reject 비율이 0.5 를 넘어 정리 회차가 아무것도 기록 · 적용하지 않고 멈췄다 — 질문 · 구간이 틀린 것이다 (#1220)
+        # 새 판정 10건 이상에서 reject 비율이 0.5 를 넘어 정리 회차가 아무것도 기록 · 적용하지 않고 멈췄다 — 질문 · 구간이 틀린 것이다 (#1220)
         # halted 의 0 노출은 같은 회차의 inc 바로 앞이라 첫 샘플이 1 일 수 있다 — increase() 가 놓치는 새 시계열도 본다 (ServiceRunHalted 와 같은 결)
         expr: |
           sum without (status) (

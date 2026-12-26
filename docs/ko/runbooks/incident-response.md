@@ -217,7 +217,8 @@ A2A 서버가 호출자를 확인하는 중에 권한 레지스트리가 서버 
 
 ### MemoryCurationHalted
 
-메모리 정리 회차가 새 후보의 절반 넘게 `reject` 로 판정해 아무것도 기록 · 비활성화하지 않고 멈췄다.
+메모리 정리 회차가 새 후보를 10건 이상 판정했고 그 절반 넘게 `reject` 로 판정해 아무것도 기록 · 비활성화하지 않고
+멈췄다 (새 판정이 10건 미만인 회차는 멈추지 않는다).
 건강한 질문은 소수만 reject 한다 — 그 space 에 대해 정리 질문이나 구간이 틀린 것이다.
 
 1. 로그에서 회차를 찾는다: ERROR `memory curation pass halted, reject ratio above limit`

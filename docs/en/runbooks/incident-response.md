@@ -227,9 +227,10 @@ permission agent granting to itself, or a worker agent calling the grant API dir
 
 ### MemoryCurationHalted
 
-A memory curation pass judged more than half of its new candidates `reject` and stopped
-without recording or deactivating anything. A healthy question rejects a minority; this
-means the curation question or its bands are wrong for that space.
+A memory curation pass judged ten or more new candidates, more than half of them `reject`,
+and stopped without recording or deactivating anything (passes with fewer than ten new
+judgments never halt). A healthy question rejects a minority; this means the curation
+question or its bands are wrong for that space.
 
 1. Find the pass in the logs: ERROR `memory curation pass halted, reject ratio above limit`
    (`memory_space`, `question`, `act`, `uncertain`, `reject`). No memory text is logged.

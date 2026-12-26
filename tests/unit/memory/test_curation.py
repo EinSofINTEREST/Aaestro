@@ -187,12 +187,13 @@ async def test_limit_carries_over_to_next_pass(store):
 
 
 async def test_reject_ratio_above_half_halts_without_recording(store):
-    ids = seed(store, 3)
+    # 표본 하한 (10) 에서 6건 reject — 0.6 > 0.5
+    ids = seed(store, 10)
     metrics = Metrics()
     with capture_logs() as logs:
         result = await run(
             store,
-            client_of(FakeDecisionModel({QUESTION.name: (REJECT, REJECT, ACT)})),
+            client_of(FakeDecisionModel({QUESTION.name: (REJECT,) * 6 + (ACT,) * 4})),
             metrics=metrics,
         )
 
@@ -360,7 +361,7 @@ async def test_no_candidate_fits_asks_nothing(store):
 async def test_halted_pass_does_not_apply_pending_rejects(store):
     ids = seed(store, 2)
     await run(store, client_of(FakeDecisionModel({QUESTION.name: (REJECT, ACT)})), mode="record")
-    seed(store, 3)
+    seed(store, 10)
 
     result = await run(store, client_of(FakeDecisionModel({QUESTION.name: REJECT})))
 
@@ -408,3 +409,27 @@ async def test_pending_then_unavailable_matches_no_model(store):
     for s in stores:
         assert judgment_rows(s) == 2
         assert tombstone_rows(s) == 1
+
+
+async def test_small_sample_skips_ratio_check_and_applies_up_to_limit(store):
+    # 새 판정 9건 (하한 미만) 은 전부 reject 여도 멈추지 않는다 — 회차 상한은 그대로
+    ids = seed(store, 9)
+
+    result = await run(store, client_of(FakeDecisionModel({QUESTION.name: REJECT})), limit=5)
+
+    assert result.status == "completed"
+    assert judgment_rows(store) == 9
+    assert result.deactivated == 5
+    assert len(deactivated(store, ids)) == 5
+
+
+async def test_half_rejects_at_sample_floor_pass(store):
+    ids = seed(store, 10)
+
+    result = await run(
+        store, client_of(FakeDecisionModel({QUESTION.name: (REJECT,) * 5 + (ACT,) * 5}))
+    )
+
+    assert result.status == "completed"
+    assert judgment_rows(store) == 10
+    assert len(deactivated(store, ids)) == 5
