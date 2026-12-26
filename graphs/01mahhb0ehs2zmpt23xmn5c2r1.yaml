@@ -3,7 +3,7 @@ kind: Graph
 metadata:
   name: 01mahhb0ehs2zmpt23xmn5c2r1
   display_name: feed-monitor
-  version: 1.1.1
+  version: 1.1.2
   description: 피드 상시 감시 → 신규 항목 분류/알림
 
 spec:
@@ -22,23 +22,23 @@ spec:
 
   memory:
     spaces:
-      # service run 의 run scope 는 compaction 선언 필수 — 없으면 무한 성장한다
-      - ref: memorysets/run-scratch@0.1.0
+      # service run 의 run scope 는 curation 선언 필수 — 없으면 무한 성장한다
+      - ref: memorysets/run-scratch@0.2.0
         as: scratch
 
   nodes:
     - id: watcher
-      agent: agents/01mahhb0eaer0t736vv14ktctf@0.4.0
+      agent: agents/01mahhb0eaer0t736vv14ktctf@0.4.1
       input_map: {feeds: state.feeds}
       output_map: {new_items: output.new_items}
 
     - id: classifier
-      agent: agents/01mahhb0e8wr7ksc8j61hcqqw0@0.4.0
+      agent: agents/01mahhb0e8wr7ksc8j61hcqqw0@0.4.1
       input_map: {new_items: state.new_items}
       output_map: {seen_ids: output.seen_ids}
 
     - id: notifier
-      agent: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.4.1
+      agent: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.4.2
       input_map: {new_items: state.new_items}
       output_map: {notified: output.notified}
 

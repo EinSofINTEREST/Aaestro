@@ -1,8 +1,8 @@
 """Deploy-time validation of memory attachments (#467).
 
-09 Attachment 4 (부착 위치 == memoryset `spec.scope`) 와 Compaction 4 (service 그래프의 run scope
-는 compaction 필수) 를 배포 검증이 강제한다. 선언만 맞고 이 검사가 꺼져 있으면 런타임에야
-드러나거나 아예 드러나지 않는다.
+09 Attachment 4 (부착 위치 == memoryset `spec.scope`), service 그래프의 run scope 는 curation
+필수, curation 질문이 해석되는 predicate 인지 (#1223) 를 배포 검증이 강제한다. 선언만 맞고
+이 검사가 꺼져 있으면 런타임에야 드러나거나 아예 드러나지 않는다.
 """
 
 from __future__ import annotations
@@ -22,24 +22,34 @@ from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, field_pr
 from aaestro.core.manifest import GroupManifest, MemorySpaceRef
 from aaestro.core.topology import GraphTopology
 from aaestro.deploy import ValidationReport, validate_deployment
+from aaestro.modules.decisionset import DecisionsetLoader, LoadedDecisionset
 from aaestro.modules.memoryset import LoadedMemoryset, MemorysetLoader, MemorysetManifest
+from aaestro.modules.registry import ModuleRegistry
 from tests.fixtures.builders import make_manifest
 from tests.fixtures.keys import FEED_MONITOR, PLANNER, RESEARCH_PIPELINE
 from tests.fixtures.topologies import mission_dict, service_dict
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PROMPTSET_REF = "promptsets/test@0.1.0"
-COMPACTION = {"trigger_entries": 100, "strategy": "summarize", "keep_kinds": ["fact"]}
+CURATION_SET = "decisionsets/memory-curation@0.1.0"
+QUESTION = f"{CURATION_SET}#worth_keeping"
+FIXTURE_DECISIONSET = (
+    REPO_ROOT / "tests/fixtures/modules/modules/decisionsets/memory-curation/0.1.0"
+)
 
 
 def ref_of(name: str) -> str:
     return f"memorysets/{name}@0.1.0"
 
 
-def memoryset(name: str, scope: str, *, compaction: bool = False) -> LoadedMemoryset:
-    retention: dict[str, Any] = {"ttl_days": 30}
-    if compaction:
-        retention["compaction"] = COMPACTION
+def memoryset(
+    name: str, scope: str, *, curation: bool | None = None, question: str = QUESTION
+) -> LoadedMemoryset:
+    """``curation`` 기본값 — 영구 스코프는 선언, run 은 생략 (스키마가 영구 스코프에 요구한다)."""
+    declared = scope != "run" if curation is None else curation
+    body: dict[str, Any] = {}
+    if declared:
+        body["curation"] = {"trigger_entries": 100, "keep_kinds": ["fact"], "question": question}
     manifest = MemorysetManifest.model_validate(
         {
             "apiVersion": "aaestro/v1",
@@ -54,7 +64,7 @@ def memoryset(name: str, scope: str, *, compaction: bool = False) -> LoadedMemor
                         "dimensions": 1536,
                     }
                 },
-                "retention": retention,
+                **body,
             },
         }
     )
@@ -95,6 +105,11 @@ def graph(*names: str, mode: str = "mission") -> GraphTopology:
     return GraphTopology.model_validate(raw)
 
 
+def curation_set() -> LoadedDecisionset:
+    loader = DecisionsetLoader(ModuleRegistry.under(REPO_ROOT / "tests/fixtures/modules"))
+    return loader.load(CURATION_SET)
+
+
 def validate(
     *,
     sets: list[LoadedMemoryset],
@@ -102,14 +117,17 @@ def validate(
     manifest=None,
     groups: dict[str, GroupManifest] | None = None,
     published: bool = True,
+    decisionsets: list[LoadedDecisionset] | None = None,
 ) -> ValidationReport:
-    refs = {PROMPTSET_REF, *(m.ref for m in sets if published)}
+    questions = [curation_set()] if decisionsets is None else decisionsets
+    refs = {PROMPTSET_REF, *(m.ref for m in sets if published), *(d.ref for d in questions)}
     return validate_deployment(
         topologies or [],
         manifests={PLANNER: manifest or agent()},
         groups=groups,
         resolvable_refs=refs,
         memorysets={m.ref: m for m in sets},
+        decisionsets={d.ref: d for d in questions},
     )
 
 
@@ -136,16 +154,16 @@ def test_every_scope_attached_at_its_own_location_passes():
     assert report.ok, [f.message for f in report.findings]
 
 
-def test_a_service_graph_with_a_compacting_run_memoryset_passes():
+def test_a_service_graph_with_a_curated_run_memoryset_passes():
     report = validate(
-        sets=[memoryset("scratch", "run", compaction=True)],
+        sets=[memoryset("scratch", "run", curation=True)],
         topologies=[graph("scratch", mode="service")],
     )
 
     assert report.ok, [f.message for f in report.findings]
 
 
-def test_a_mission_graph_needs_no_compaction():
+def test_a_mission_graph_needs_no_curation():
     report = validate(sets=[memoryset("scratch", "run")], topologies=[graph("scratch")])
 
     assert report.ok, [f.message for f in report.findings]
@@ -230,27 +248,104 @@ def test_the_global_group_is_checked_as_global_not_group():
     assert [f.code for f in memory_findings(wrong)] == [ErrorCode.MOD_003]
 
 
-# --- 3. service 그래프의 compaction -----------------------------------------------------
+# --- 3. service 그래프의 curation -------------------------------------------------------
 
 
-def test_a_service_graph_with_a_run_memoryset_without_compaction_is_reported():
+def test_a_service_graph_with_a_run_memoryset_without_curation_is_reported():
     topology = graph("scratch", mode="service")
 
     report = validate(sets=[memoryset("scratch", "run")], topologies=[topology])
 
     found = memory_findings(report)
     assert [f.code for f in found] == [ErrorCode.MOD_003]
-    assert "without compaction" in found[0].message
+    assert "without curation" in found[0].message
     assert found[0].details == {"graph": topology.metadata.name, "module_ref": ref_of("scratch")}
 
 
-def test_a_scope_mismatch_in_a_service_graph_is_not_also_a_compaction_finding():
+def test_a_scope_mismatch_in_a_service_graph_is_not_also_a_curation_finding():
     """local memoryset 을 run 에 붙인 결함은 부착 검사가 보고한다 — 한 결함에 finding 하나."""
     report = validate(sets=[memoryset("mine", "local")], topologies=[graph("mine", mode="service")])
 
     found = memory_findings(report)
     assert len(found) == 1
     assert "scope mismatch" in found[0].message
+
+
+# --- 4. curation 질문 ------------------------------------------------------------------
+
+
+def attached_at(location: str, name: str) -> dict[str, Any]:
+    """`name` space 를 location 에 붙이는 validate 인자."""
+    if location == "local":
+        return {"manifest": agent(name)}
+    if location == "group":
+        return {"groups": {"research": group("research", name)}}
+    if location == "global":
+        return {"groups": {"global": group("global", name)}}
+    return {"topologies": [graph(name)]}
+
+
+SCOPE_AT = {"local": "local", "group": "group", "global": "global", "run": "run"}
+
+
+@pytest.mark.parametrize("location", ["local", "group", "global", "run"])
+@pytest.mark.parametrize(
+    ("question", "message"),
+    [
+        ("decisionsets/absent@0.1.0#worth_keeping", "decisionset cannot be resolved"),
+        (f"{CURATION_SET}#absent", "not declared in the decisionset"),
+    ],
+)
+def test_a_curation_question_that_does_not_resolve_is_mod_001(location, question, message):
+    sets = [memoryset("space", SCOPE_AT[location], curation=True, question=question)]
+
+    found = memory_findings(validate(sets=sets, **attached_at(location, "space")))
+
+    assert [f.code for f in found] == [ErrorCode.MOD_001]
+    assert message in found[0].message
+    owner = {"local": "agent", "run": "graph"}.get(location, "group")
+    assert set(found[0].details) == {owner, "module_ref"}
+    assert found[0].details["module_ref"] == ref_of("space")
+
+
+def rating_set(tmp_path: Path) -> LoadedDecisionset:
+    """worth_keeping 이 rating 인 같은 ref 의 decisionset."""
+    target = tmp_path / "modules" / "decisionsets" / "memory-curation" / "0.1.0"
+    shutil.copytree(FIXTURE_DECISIONSET, target)
+    edit(
+        target / "decisionset.yaml",
+        lambda doc: doc["spec"]["questions"]["worth_keeping"].update(
+            kind="rating", levels=["low", "high"], act_level="high"
+        ),
+    )
+    return DecisionsetLoader(ModuleRegistry.under(tmp_path)).load(CURATION_SET)
+
+
+@pytest.mark.parametrize("location", ["local", "group", "global", "run"])
+def test_a_curation_question_that_is_not_a_predicate_is_mod_003(tmp_path, location):
+    sets = [memoryset("space", SCOPE_AT[location], curation=True)]
+
+    report = validate(
+        sets=sets, decisionsets=[rating_set(tmp_path)], **attached_at(location, "space")
+    )
+
+    found = memory_findings(report)
+    assert [f.code for f in found] == [ErrorCode.MOD_003]
+    assert "predicate" in found[0].message
+
+
+def test_an_unloadable_published_curation_decisionset_is_left_to_the_caller():
+    """게시됐는데 읽지 못한 decisionset 은 조립이 보고한다 — MOD_001 로 다시 내지 않는다."""
+    sets = [memoryset("mine", "local")]
+
+    report = validate_deployment(
+        [],
+        manifests={PLANNER: agent("mine")},
+        resolvable_refs={PROMPTSET_REF, ref_of("mine"), CURATION_SET},
+        memorysets={m.ref: m for m in sets},
+    )
+
+    assert memory_findings(report) == []
 
 
 # --- 저장소의 실제 선언 -----------------------------------------------------------------
@@ -271,9 +366,7 @@ def test_authoring_rejects_a_graph_that_attaches_a_memoryset_of_another_scope(tm
     root = repo_copy(tmp_path)
     edit(
         root / "graphs" / f"{FEED_MONITOR}.yaml",
-        lambda doc: doc["spec"]["memory"]["spaces"][0].update(
-            ref="memorysets/agent-longterm@0.1.0"
-        ),
+        lambda doc: doc["spec"]["memory"]["spaces"][0].update(ref=repo_ref(root, "agent-longterm")),
     )
 
     report = Author(Catalog.under(root)).validate()
@@ -283,24 +376,70 @@ def test_authoring_rejects_a_graph_that_attaches_a_memoryset_of_another_scope(tm
     assert found[0].details["graph"] == FEED_MONITOR
 
 
-def test_authoring_rejects_a_service_run_memoryset_that_lost_its_compaction(tmp_path):
+def test_authoring_rejects_a_service_run_memoryset_that_lost_its_curation(tmp_path):
     root = repo_copy(tmp_path)
-    path = root / "modules" / "memorysets" / "run-scratch" / "0.1.0" / "memoryset.yaml"
-    edit(path, lambda doc: doc["spec"]["retention"].pop("compaction"))
+    edit(memoryset_path(root, "run-scratch"), lambda doc: doc["spec"].pop("curation"))
 
     report = Author(Catalog.under(root)).validate()
 
-    found = [f for f in memory_findings(report) if "without compaction" in f.message]
+    found = [f for f in memory_findings(report) if "without curation" in f.message]
     assert [f.details["graph"] for f in found] == [FEED_MONITOR]
+
+
+def test_authoring_supplies_the_curation_decisionset_to_the_validator(tmp_path):
+    """조립이 curation 질문의 decisionset 을 넘기지 않으면 종류 검사가 조용히 꺼진다."""
+    root = repo_copy(tmp_path)
+    assert memory_findings(Author(Catalog.under(root)).validate()) == []
+    edit(
+        root / "modules/decisionsets/memory-curation/0.1.0/decisionset.yaml",
+        lambda doc: doc["spec"]["questions"]["worth_keeping"].update(
+            kind="rating", levels=["low", "high"], act_level="high"
+        ),
+    )
+
+    found = authored(root)
+
+    assert found
+    assert {(f.code, f.message) for f in found} == {
+        (ErrorCode.MOD_003, "curation needs a predicate question")
+    }
+
+
+def test_authoring_rejects_a_curation_question_whose_decisionset_is_missing(tmp_path):
+    root = repo_copy(tmp_path)
+    edit(
+        memoryset_path(root, "agent-longterm"),
+        lambda doc: doc["spec"]["curation"].update(
+            question="decisionsets/absent@0.1.0#worth_keeping"
+        ),
+    )
+
+    found = authored(root)
+
+    assert found
+    assert {f.code for f in found} == {ErrorCode.MOD_001}
+    assert {f.details["module_ref"] for f in found} == {repo_ref(root, "agent-longterm")}
+    assert all("curation question" in f.message for f in found)
 
 
 # --- 조립: 그 경로에만 부착된 ref 로 공급 줄을 하나씩 고정한다 ---------------------------------
 
 
 def repo_copy(tmp_path: Path) -> Path:
+    """저장소 선언의 사본."""
     for name in ("agents", "graphs", "groups", "modules"):
         shutil.copytree(REPO_ROOT / name, tmp_path / name)
     return tmp_path
+
+
+def memoryset_path(root: Path, name: str) -> Path:
+    """사본에 게시된 그 memoryset 의 (유일한) 버전 선언."""
+    (path,) = (root / "modules" / "memorysets" / name).glob("*/memoryset.yaml")
+    return path
+
+
+def repo_ref(root: Path, name: str) -> str:
+    return f"memorysets/{name}@{memoryset_path(root, name).parent.name}"
 
 
 def edit(path: Path, mutate: Callable[[dict[str, Any]], object]) -> None:
@@ -311,11 +450,12 @@ def edit(path: Path, mutate: Callable[[dict[str, Any]], object]) -> None:
 
 def publish_memoryset(root: Path, name: str, scope: str) -> str:
     """agent-longterm 을 `name` · `scope` 로 바꿔 게시한다 — 다른 곳에 부착되지 않은 새 ref."""
-    source = REPO_ROOT / "modules" / "memorysets" / "agent-longterm" / "0.1.0" / "memoryset.yaml"
+    source = memoryset_path(root, "agent-longterm")
     target = root / "modules" / "memorysets" / name / "0.1.0" / "memoryset.yaml"
     target.parent.mkdir(parents=True)
     doc = yaml.safe_load(source.read_text(encoding="utf-8"))
     doc["metadata"]["name"] = name
+    doc["metadata"]["version"] = "0.1.0"
     doc["spec"]["scope"] = scope
     target.write_text(yaml.safe_dump(doc), encoding="utf-8")
     return ref_of(name)
@@ -396,8 +536,7 @@ def test_authoring_reports_a_published_memoryset_it_cannot_load(tmp_path, monkey
 def test_a_broken_memoryset_document_is_reported_once_by_the_catalog(tmp_path):
     """깨진 문서는 catalog 가 보고한다 — 부착 검사가 같은 결함을 다시 내지 않는다."""
     root = repo_copy(tmp_path)
-    path = root / "modules" / "memorysets" / "run-scratch" / "0.1.0" / "memoryset.yaml"
-    edit(path, lambda doc: doc["spec"].pop("index"))
+    edit(memoryset_path(root, "run-scratch"), lambda doc: doc["spec"].pop("index"))
 
     report = Author(Catalog.under(root)).validate()
 

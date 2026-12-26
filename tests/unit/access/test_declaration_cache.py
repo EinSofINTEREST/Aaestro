@@ -30,7 +30,7 @@ def registry(tmp_path: Path) -> AccessRegistry:
                 "memory": {
                     "spaces": [
                         {
-                            "ref": "memorysets/domain-knowledge@0.1.0",
+                            "ref": "memorysets/domain-knowledge@0.2.0",
                             "as": "knowledge",
                             "mode": "rw",
                         }

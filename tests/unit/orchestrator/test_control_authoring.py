@@ -345,7 +345,7 @@ async def test_get_agent_is_a_round_trippable_declaration(workspace):
     )
     doc = agent_doc("rich")
     doc["spec"]["memory"] = {
-        "spaces": [{"ref": "memorysets/agent-longterm@0.1.0", "as": "notes", "mode": "ro"}]
+        "spaces": [{"ref": "memorysets/agent-longterm@0.2.0", "as": "notes", "mode": "ro"}]
     }
     shutil.copytree(
         REPO_ROOT / "modules" / "decisionsets" / "research-triage",

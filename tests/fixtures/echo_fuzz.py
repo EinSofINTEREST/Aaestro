@@ -22,6 +22,7 @@ from aaestro.config import AaestroConfig
 from aaestro.core.channel import ChannelManifest
 from aaestro.core.manifest import AgentManifest, GroupManifest
 from aaestro.core.topology import GraphTopology
+from aaestro.modules.memoryset import MemorysetManifest
 from tests.fixtures.declarations import KIND_MODELS, MARKER, REPO_ROOT, _declaration_documents
 
 MIN_FRAGMENT = 8
@@ -56,7 +57,7 @@ RICH_AGENT: dict[str, Any] = {
         "skillsets": [{"ref": "skillsets/web-search@0.2.0"}],
         "skillpacks": [{"ref": "skillpacks/docs@1.0.0"}],
         "memory": {
-            "spaces": [{"ref": "memorysets/agent-longterm@0.1.0", "as": "longterm", "mode": "rw"}]
+            "spaces": [{"ref": "memorysets/agent-longterm@0.2.0", "as": "longterm", "mode": "rw"}]
         },
         "decision": {
             "provider": "jev",
@@ -126,7 +127,7 @@ RICH_GROUP: dict[str, Any] = {
         "memory": {
             "spaces": [
                 {
-                    "ref": "memorysets/domain-knowledge@0.1.0",
+                    "ref": "memorysets/domain-knowledge@0.2.0",
                     "as": "knowledge",
                     "mode": "rw",
                     "writers": ["librarian"],
@@ -268,7 +269,7 @@ RICH_GRAPH: dict[str, Any] = {
             "idle": {"min_delay_s": 30, "max_delay_s": 600, "multiplier": 2.0},
             "max_failure_streak": 5,
         },
-        "memory": {"spaces": [{"ref": "memorysets/run-scratch@0.1.0", "as": "scratch"}]},
+        "memory": {"spaces": [{"ref": "memorysets/run-scratch@0.2.0", "as": "scratch"}]},
     },
 }
 
@@ -383,6 +384,28 @@ RICH_CONFIG: dict[str, Any] = {
     "observability": {"log_level": "INFO", "log_format": "json", "metrics_port": 9090},
 }
 
+RICH_MEMORYSET: dict[str, Any] = {
+    "apiVersion": "aaestro/v1",
+    "kind": "Memoryset",
+    "metadata": {"name": "rich-memory", "version": "0.2.0", "description": "rich"},
+    "spec": {
+        "scope": "local",
+        "index": {
+            "embedding": {"provider": "openai-compatible", "model": "m", "dimensions": 8},
+            "chunk": {"max_tokens": 400, "overlap_tokens": 40},
+            "hybrid": {"vector_weight": 0.6, "lexical_weight": 0.4},
+        },
+        "curation": {
+            "trigger_entries": 5000,
+            "keep_kinds": ["fact", "summary"],
+            "question": "decisionsets/memory-curation@0.1.0#worth_keeping",
+            "grace_days": 7,
+            "max_tombstones_per_pass": 50,
+        },
+        "recall": {"auto": True, "k": 6, "min_score": 0.35, "budget_tokens": 2000},
+    },
+}
+
 RICH_DOCUMENTS: tuple[tuple[str, type[BaseModel], dict[str, Any]], ...] = (
     ("rich:agent", AgentManifest, RICH_AGENT),
     ("rich:group", GroupManifest, RICH_GROUP),
@@ -390,6 +413,7 @@ RICH_DOCUMENTS: tuple[tuple[str, type[BaseModel], dict[str, Any]], ...] = (
     ("rich:mission-graph", GraphTopology, RICH_MISSION_GRAPH),
     ("rich:channel", ChannelManifest, RICH_CHANNEL),
     ("rich:config", AaestroConfig, RICH_CONFIG),
+    ("rich:memoryset", MemorysetManifest, RICH_MEMORYSET),
 )
 
 

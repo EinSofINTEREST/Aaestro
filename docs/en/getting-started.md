@@ -53,7 +53,7 @@ spec:
     - ref: skillsets/web-search@0.2.0
   memory:
     spaces:
-      - {ref: memorysets/agent-longterm@0.1.0, as: longterm}
+      - {ref: memorysets/agent-longterm@0.2.0, as: longterm}
   a2a: {enabled: true}
   runtime:
     resources: {cpu: "1.0", memory: 1Gi}
@@ -97,7 +97,7 @@ spec:
   secrets: [SEARCH_API_KEY]
   memory:
     spaces:
-      - {ref: memorysets/domain-knowledge@0.1.0, as: knowledge, mode: rw}
+      - {ref: memorysets/domain-knowledge@0.2.0, as: knowledge, mode: rw}
 ```
 
 Where the secret values live is set by `runtime.secrets` (`source: files` is the supported source; the

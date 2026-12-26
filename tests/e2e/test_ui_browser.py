@@ -236,7 +236,7 @@ def _compose_graph(page) -> None:
     page.click("[data-add=node]")
     row = page.locator("#graph-nodes tbody tr").first
     row.locator("[name=node_id]").fill("planner")
-    row.locator("[name=node_agent]").select_option(label="planner@0.4.0")
+    row.locator("[name=node_agent]").select_option(label="planner@0.4.1")
     expand(page, "#graph-nodes [name=node_agent]")
     shot(page, "b-node-agent-dropdown")
     page.evaluate("() => { document.querySelector('#graph-nodes [name=node_agent]').size = 0; }")

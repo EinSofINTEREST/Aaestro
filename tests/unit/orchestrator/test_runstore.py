@@ -476,7 +476,7 @@ def test_another_process_sees_the_inherited_rows(tmp_path):
 # --- run 참여 스냅샷 (#608) -------------------------------------------------------
 
 
-SNAPSHOT = {"memory_spaces": {"scratch": "memorysets/run-scratch@0.1.0"}, "agents": ("planner",)}
+SNAPSHOT = {"memory_spaces": {"scratch": "memorysets/run-scratch@0.2.0"}, "agents": ("planner",)}
 
 
 def test_the_participation_snapshot_is_read_back(store):
@@ -553,7 +553,7 @@ def test_liveness_moves_across_an_end_resume_end_round_trip(store):
 
 def test_the_snapshot_cannot_be_widened_from_outside(store):
     """넘긴 dict 를 바꾸거나 읽어 간 값을 바꿔 run space 를 늘리지 못한다."""
-    spaces = {"scratch": "memorysets/run-scratch@0.1.0"}
+    spaces = {"scratch": "memorysets/run-scratch@0.2.0"}
     store.upsert(record(memory_spaces=spaces, agents=("planner",)))
     spaces["smuggled"] = "memorysets/x@1.0.0"
 
@@ -561,7 +561,7 @@ def test_the_snapshot_cannot_be_widened_from_outside(store):
     with pytest.raises(TypeError):
         found.memory_spaces["smuggled"] = "memorysets/x@1.0.0"  # type: ignore[index]
 
-    assert dict(store.get("run-1").memory_spaces) == {"scratch": "memorysets/run-scratch@0.1.0"}
+    assert dict(store.get("run-1").memory_spaces) == {"scratch": "memorysets/run-scratch@0.2.0"}
 
 
 def test_two_processes_migrating_the_same_old_database_both_open(tmp_path):
@@ -625,10 +625,10 @@ def test_live_statuses_are_the_slot_holding_run_statuses():
 
 
 def test_participation_takes_run_spaces_and_node_agents():
-    topology = make_mission(memory={"spaces": [{"ref": "memorysets/run-scratch@0.1.0", "as": "s"}]})
+    topology = make_mission(memory={"spaces": [{"ref": "memorysets/run-scratch@0.2.0", "as": "s"}]})
 
     assert participation(topology) == {
-        "memory_spaces": {"s": "memorysets/run-scratch@0.1.0"},
+        "memory_spaces": {"s": "memorysets/run-scratch@0.2.0"},
         "agents": (PLANNER, RESEARCHER),
         "graph_version": topology.metadata.version,
     }
