@@ -25,7 +25,7 @@ def registry() -> ModuleRegistry:
     [
         ("skillsets/web-search@0.2.0", "skillsets", "web-search", "0.2.0"),
         ("promptsets/researcher@0.1.0", "promptsets", "researcher", "0.1.0"),
-        ("memorysets/agent-longterm@0.1.0", "memorysets", "agent-longterm", "0.1.0"),
+        ("memorysets/agent-longterm@0.2.0", "memorysets", "agent-longterm", "0.2.0"),
     ],
 )
 def test_parse_ref_valid(registry, ref, expected_type, expected_name, expected_version):
@@ -225,8 +225,8 @@ def _module(repo, ref_path: str):
         ),
         # 루트 밖의 이름에 기대는 형제 버전 디렉토리 참조
         (
-            "memorysets/agent-longterm@0.1.0",
-            "memorysets/agent-longterm/0.1.0",
+            "memorysets/agent-longterm@0.2.0",
+            "memorysets/agent-longterm/0.2.0",
             "sibling",
             "../../../promptsets/researcher/0.1.0",
         ),

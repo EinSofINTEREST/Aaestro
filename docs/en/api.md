@@ -98,13 +98,16 @@ trailing slash all answer alike, so the route table cannot be enumerated. The re
 the same for every audience. Each route then narrows further to its own caller.
 
 The channel token ([channels.md](channels.md#the-channel-token)) reaches session creation
-(`POST /v1/sessions`) and — only for a session the channel created (`created_by`) — session lookup and
+(`POST /v1/sessions`), the auth check (`GET /v1/auth` — `204` with no body, it only proves the token; the
+operator token and an operator login session get the same) and — only for a session the channel created (`created_by`) — session lookup and
 posting a message (`GET /v1/sessions/{id}`, `POST /v1/sessions/{id}/messages`), and — only for a run the channel
 submitted (the run record's `submitted_by`, which the runs of a channel session carry) — run lookup, gate
 lookup, gate decisions and steer. For any other session or run (an operator's, an unknown one, a malformed
 id, a `direct-` run with no record) those routes answer the same `401` as any other route the token does not
 reach, so the existence is not revealed. Run submission, direct invoke, the deployment list and session
-listing and closing are operator-only.
+listing and closing are operator-only. Session lookup carries `carried_to`: the id of the session that took this
+one over when it went quiet, or `null` — that session inherits `created_by`, so the channel token sees only an id
+it can already read. Upgrade the control plane before the channel gateway (an older one has neither).
 
 ### Login sessions (web UI)
 
@@ -2205,7 +2208,7 @@ control plane (the registry) first**, then the proxy, and do not create or redep
 ```
 
 ```json
-{"agent": "planner", "node": true, "spaces": {"scratch": "memorysets/run-scratch@0.1.0"},
+{"agent": "planner", "node": true, "spaces": {"scratch": "memorysets/run-scratch@0.2.0"},
  "inherited": {"origin.scratch": {"run_id": "run-0", "alias": "scratch"}}, "version": 42}
 ```
 

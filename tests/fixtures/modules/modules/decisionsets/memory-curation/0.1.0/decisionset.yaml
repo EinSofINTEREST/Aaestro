@@ -1,0 +1,13 @@
+apiVersion: aaestro/v1
+kind: Decisionset
+metadata:
+  name: memory-curation
+  version: 0.1.0
+  description: 기억 정리 판정 질문
+spec:
+  locale: en
+  questions:
+    worth_keeping:
+      kind: predicate
+      ask: This memory is still worth keeping for future tasks in this space
+      state: [space, memory]

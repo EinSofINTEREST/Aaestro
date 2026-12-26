@@ -64,7 +64,7 @@ def planner_graph() -> dict:
             "nodes": [
                 {
                     "id": "planner",
-                    "agent": f"agents/{PLANNER}@0.4.0",
+                    "agent": f"agents/{PLANNER}@0.4.1",
                     "input_map": {"query": "state.query"},
                     "output_map": {"plan": "output.plan"},
                 }

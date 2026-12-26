@@ -97,7 +97,7 @@ def test_deploy_reattach_and_teardown(plane):
             "nodes": [
                 {
                     "id": "planner",
-                    "agent": f"agents/{PLANNER}@0.4.0",
+                    "agent": f"agents/{PLANNER}@0.4.1",
                     # 템플릿의 필수 변수는 노드가 공급한다 — 없으면 검증이 거절한다 (#260)
                     "input_map": {"query": "state.query"},
                 }
@@ -206,7 +206,7 @@ def test_a_graph_made_in_the_ui_can_be_deployed_run_and_destroyed(plane):
             "nodes": [
                 {
                     "id": "planner",
-                    "agent": f"agents/{PLANNER}@0.4.0",
+                    "agent": f"agents/{PLANNER}@0.4.1",
                     # 편집기의 노드 행이 만드는 매핑 — 없으면 템플릿의 필수 변수가 빈다
                     "input_map": {"query": "state.query"},
                     "output_map": {"plan": "output.plan"},

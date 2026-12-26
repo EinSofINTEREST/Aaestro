@@ -35,7 +35,7 @@ Aaestro 에서 배포 가능한 모든 것은 모듈입니다: 솔루션은 버�
 plane · Memory Service)은 파일과 문제의 키를 한 줄로 출력하고 비정상 종료합니다. 그래서 좁히는 선언의
 오타(`allowed_tool`, `egres`, `mod`)가 더 넓은 기본값으로 바뀌지 않습니다. 규약에는 있으나
 v0.1 스키마가 아직 받지 않는 선언(memoryset
-`compaction.importance` 등)도 같은 방식으로 거절됩니다.
+`retention` 등 옛 memoryset 보존 키)도 같은 방식으로 거절됩니다.
 
 컨테이너 안의 에이전트 데몬도 control plane 과 같은 엄격도로 manifest 를 검증하므로 "검증을
 통과한 선언"의 뜻이 프로세스마다 같습니다. 감수하는 점: 스키마에 나중에 추가된 필드를 쓰는
@@ -47,7 +47,7 @@ v0.1 스키마가 아직 받지 않는 선언(memoryset
 |---|---|---|
 | **Skillset** | Python tool (능력) | `modules/skillsets/{name}/{version}/` |
 | **Promptset** | Jinja2 템플릿 + 변수 스키마 | `modules/promptsets/{name}/{version}/` |
-| **Memoryset** | 메모리 정책 — scope, 인덱스, 보존, recall | `modules/memorysets/{name}/{version}/` |
+| **Memoryset** | 메모리 정책 — scope, 인덱스, 정리 (curation), recall | `modules/memorysets/{name}/{version}/` |
 | **Decisionset** | 타입이 정해진 판정 질문 — 문구, 보기, 확률 구간 | `modules/decisionsets/{name}/{version}/` |
 | **Skillpack** | Agent Skills 디렉토리 (`SKILL.md` + 파일), 수정 없이 | `modules/skillpacks/{name}/{version}/` |
 | **Agent** | 계약 — 모델, 모듈, 프로토콜, 리소스 | `agents/{name}/manifest.yaml` |
@@ -397,11 +397,16 @@ Answer it.
 ## 메모리셋
 
 Memoryset 은 memory space 의 정책을 고정합니다: scope (`run | local | group | global`),
-임베딩 모델(버전 고정), 청킹, 하이브리드 검색 가중치, 보존/compaction, recall 기본값
+임베딩 모델(버전 고정), 청킹, 하이브리드 검색 가중치, 정리 (`curation` — 결정 모델 판정으로만 정리하며 TTL 은 없다), recall 기본값
 (k, 최소 점수, 토큰 예산). `recall.k` 는 Memory Service 검색 상한인 200 까지다 (넘으면 `MOD_003`). 부착 위치는 scope 와 일치해야 합니다: manifest(local),
 그래프(run), `groups/<name>.yaml`(group), `groups/global.yaml`(global).
 배포 검증이 이를 강제합니다 (불일치는 `MOD_003`, 해석되지 않는 그룹 · 그래프 space 는 `MOD_001`).
-또한 `service` 그래프가 `retention.compaction` 없는 run scope memoryset 을 부착하면 거절합니다 (`MOD_003`).
+또한 `service` 그래프가 `curation` 없는 run scope memoryset 을 부착하면 거절하고, 영구 스코프 (local · group · global) 도 `curation` 이 필수입니다.
+`curation.question` (전체 ref `decisionsets/{name}@{version}#question`) 은 모든 부착 위치에서 해석합니다: decisionset · 질문이 없으면 `MOD_001`,
+`predicate` 가 아니면 `MOD_003`. 옛 `retention` 키 (`ttl_days` · `compaction`) 는 로드에서 `MOD_003` 으로 거절합니다.
+`reject` 만 항목을 비활성화하고 `act` · `uncertain` · provider 불가는 남깁니다. 현황: 선언은 받지만 (스키마 · 배포 검증)
+정리 루프는 아직 Memory Service 에 연결되지 않았습니다 (회차 엔진은 #1220, 루프 등록 · provider · 모드 (record | enforce) 설정은 다음 단계).
+게시된 모듈은 `memorysets/{agent-longterm,domain-knowledge,org-facts,run-scratch}@0.2.0` 입니다.
 
 ## 스킬팩
 
@@ -631,7 +636,7 @@ spec:
         strategy: summarize
         over_tokens: 4000
         keep_last: 3
-        compactor: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.4.0
+        compactor: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.4.2
         template: summarize_state
 ```
 
@@ -792,7 +797,7 @@ connections:
 ```yaml
 nodes:
   - id: publisher
-    agent: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.4.0
+    agent: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.4.2
     approval: before
     approval_timeout_s: 3600    # 선택 — 게이트에 닿고 이만큼 지나면 만료된다
 ```

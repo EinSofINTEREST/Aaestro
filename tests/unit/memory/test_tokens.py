@@ -35,8 +35,8 @@ def group(name: str, spaces: list[dict[str, object]]) -> GroupManifest:
     )
 
 
-LOCAL = {"spaces": [{"ref": "memorysets/agent-longterm@0.1.0", "as": "longterm"}]}
-GROUP_SPACES = [{"ref": "memorysets/domain-knowledge@0.1.0", "as": "knowledge", "mode": "rw"}]
+LOCAL = {"spaces": [{"ref": "memorysets/agent-longterm@0.2.0", "as": "longterm"}]}
+GROUP_SPACES = [{"ref": "memorysets/domain-knowledge@0.2.0", "as": "knowledge", "mode": "rw"}]
 
 
 # --- 토큰 조립 ----------------------------------------------------------------
@@ -66,7 +66,7 @@ def test_group_spaces_reach_members():
 def test_direct_tasks_get_no_run_scope():
     """그래프 run 과 무관한 태스크가 run 의 기억을 건드리면 격리가 무너진다."""
     run_spaces = MemorySpec.model_validate(
-        {"spaces": [{"ref": "memorysets/run-scratch@0.1.0", "as": "scratch"}]}
+        {"spaces": [{"ref": "memorysets/run-scratch@0.2.0", "as": "scratch"}]}
     )
 
     token = issue_token(manifest(**LOCAL), run_id=None, run_spaces=run_spaces)
@@ -76,7 +76,7 @@ def test_direct_tasks_get_no_run_scope():
 
 def test_graph_tasks_get_the_run_scope():
     run_spaces = MemorySpec.model_validate(
-        {"spaces": [{"ref": "memorysets/run-scratch@0.1.0", "as": "scratch"}]}
+        {"spaces": [{"ref": "memorysets/run-scratch@0.2.0", "as": "scratch"}]}
     )
 
     token = issue_token(manifest(**LOCAL), run_id="run-1", run_spaces=run_spaces)
@@ -88,7 +88,7 @@ def test_graph_tasks_get_the_run_scope():
 
 def test_local_alias_wins_over_group():
     """별칭이 겹치면 가까운 스코프가 이긴다 (local > group > global)."""
-    collide = {"spaces": [{"ref": "memorysets/agent-longterm@0.1.0", "as": "knowledge"}]}
+    collide = {"spaces": [{"ref": "memorysets/agent-longterm@0.2.0", "as": "knowledge"}]}
 
     token = issue_token(
         manifest(group_name="research", **collide), group=group("research", GROUP_SPACES)
@@ -122,7 +122,7 @@ def test_group_declaration_for_an_unaffiliated_agent_is_rejected():
 def test_a_local_space_declared_read_only_is_not_writable():
     """매니페스트의 local `mode: ro` 를 토큰이 버리면 선언보다 넓은 권한이 나간다 (#289 리뷰)."""
     token = issue_token(
-        manifest(spaces=[{"ref": "memorysets/agent-longterm@0.1.0", "as": "notes", "mode": "ro"}])
+        manifest(spaces=[{"ref": "memorysets/agent-longterm@0.2.0", "as": "notes", "mode": "ro"}])
     )
 
     notes = token.resolve("notes")

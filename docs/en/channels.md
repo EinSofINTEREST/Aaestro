@@ -314,7 +314,12 @@ connection permission. A binding may target a graph or agent of any group.
   as `inbound`/`denied` with no notice; a message that may have missed them because closing failed or the gateway
   was down sends nothing to such a chat);
   otherwise it reads the session it was first sent to (`GET /v1/sessions/{id}`, one call per such message per
-  cycle) and looks for the turn with the message's `message_id`. If the turn exists the message is **not** a
+  cycle) and looks for the turn with the message's `message_id`. If that session has no such turn but was carried
+  over (`carried_to` in the session view), the gateway follows the chain — the session that took over, then the one
+  that took over from it — through at most 8 sessions that took over and finds the turn there; if none of them holds
+  it the message is closed as failed even when the chain is longer (a known limit); a `401` on a later session means it is gone (an
+  earlier lookup of the same call proved the token) and ends the chain, any other failure is a failed check. If the
+  turn exists the message is **not** a
   failure: the gateway puts the same watch as the normal path on it (the result goes back to the original
   conversation), marks it done and counts it `inbound`/`completed` like a handled message (INFO `channel message
   pending too long was accepted, closed`). A turn that ended `ignored` with `ignored_by: submission` (step 8) is a
@@ -327,15 +332,10 @@ connection permission. A binding may target a graph or agent of any group.
   `channel pending message not checked` and the next cycle checks again, with no cap of its own. A recorded session
   that answers `401` is decided at the end of the cycle, like a watch's `401` (Limitations): if another lookup of the
   same cycle proved the token — another message's stale check, or a watch check of the `poll_runs` round that follows
-  — the session is taken as gone and the message is closed as failed like a message without a turn (`TO_001`, one
-  notice). Otherwise nothing is closed and the next cycle checks again: a lone stale message with no other lookup and
-  no watch stays `pending` and is checked every cycle (no extra lookup is made to prove the token). The `401` itself
-  is not counted as proof, so a wrong token closes nothing. Limit: the check reads the
-  session the message was first sent to and does not follow a carry chain forward (the id of the session that
-  took over is the control plane's internal carry id, which the gateway does not use). It misses a message whose
-  own post carried a quiet session over, so its turn is in the session that took over, and whose answers were all
-  lost — such a message is closed as failed although the later session holds its turn. A resend before the hour
-  does find that turn (the control plane follows the chain). If closing cannot be recorded,
+  — or, with no such lookup, one auth check (`GET /v1/auth`) at the end of the cycle answers `204`, the session is
+  taken as gone and the message is closed as failed like a message without a turn (`TO_001`, one notice). If the
+  auth check fails too (`401`, a timeout, any other answer) nothing is closed and the next cycle checks again. The
+  `401` itself is not counted as proof, so a wrong token closes nothing. If closing cannot be recorded,
   nothing is sent and the next cycle checks again; a message that another handling finished in the meantime
   is left as it is (the close only changes a row that is still `pending`). A failed requeue cycle (the store cannot be read) is a WARN
   (`channel pending messages not retried`) and the watch loop goes on. The
@@ -446,6 +446,8 @@ Set `orchestrator.channel_token` on the control plane (environment override
 `401`):
 
 - `POST /v1/sessions` — the session is recorded as created by the channel (`created_by`)
+- `GET /v1/auth` — answers `204` with no body; it only proves the token (the gateway uses it to tell a vanished
+  session or run from a refused token)
 
 and, **only for a session the channel itself created**:
 
@@ -454,7 +456,10 @@ and, **only for a session the channel itself created**:
 
 For an operator's session, an unknown id and a malformed id these answer the same `401` as any
 other route the token does not reach — whether the session exists is not revealed (the control plane logs WARN
-`channel session access refused`). Session listing and closing are operator-only.
+`channel session access refused`). Session listing and closing are operator-only. The session view carries
+`carried_to`, the id of the session that took this one over (or `null`); that session inherits `created_by`, so it
+is always one the channel can already read. Upgrade the control plane before the gateway — an older control plane
+has neither `GET /v1/auth` nor `carried_to`.
 
 and, **only for a run the channel itself submitted** (`submitted_by=channel` in the run record — the
 runs of a channel session carry it):
@@ -568,13 +573,14 @@ is disabled for the app, startup fails with `CFG_002`.
   next turn boundary, not guaranteed). An agent target accepts the `new_run` follow-up only.
 - A watched session, turn or run that answers `401` (or `NF_001`) is treated as gone and its watch is closed — at the end of
   the poll cycle. The control plane answers the same `401` when the channel token itself is refused (a wrong or rotated token), so the
-  gateway cannot tell a vanished session from a refused token. If **every** answer of a cycle is `401`, it takes it for a token problem and closes
-  nothing (ERROR `channel token refused for every watch, nothing closed`); only a cycle with at least one answer that
-  proves the token closes its `401` watches — a check that succeeded, or a typed control plane `4xx` other than
+  gateway cannot tell a vanished session from a refused token. If **every** answer of a cycle is `401` and the auth check below fails too, it takes it for a token problem and
+  closes nothing (ERROR `channel token refused for every watch, nothing closed`); only a cycle with at least one answer
+  that proves the token closes its `401` watches — a check that succeeded, or a typed control plane `4xx` other than
   `401` / `403` (`NF_001`, `GRAPH_006`, … come only after the token passed; a formless `4xx`, such as a proxy page,
   does not count). A timeout, a connection failure, a `5xx`, a
-  response of an unexpected shape or a defect in the check proves nothing.
-  Limit: with a single watch, a vanished run or session is not closed either and keeps being asked at the backoff interval.
+  response of an unexpected shape or a defect in the check proves nothing. A cycle with no such answer (a single
+  watch, say) calls the auth check (`GET /v1/auth`) once at its end and closes its `401` watches only when it answers
+  `204`.
 - An agent's answer is read from the session by polling, so it can arrive up to the poll interval (5 seconds at
   first, up to 60) after the task ends.
 - A watched service run never ends, so it stays watched, at a 60-second poll interval. The interval is

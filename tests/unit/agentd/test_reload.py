@@ -123,7 +123,7 @@ def declare_fresh_template(root: Path) -> None:
     읽히는 것은 선언(템플릿 목록·변수·출력 키)과 스킬셋 코드다 — 리로드가 증명해야 하는 것은
     이쪽이다.
     """
-    promptset = root / "modules" / "promptsets" / "planner" / "0.3.0"
+    promptset = root / "modules" / "promptsets" / "planner" / "0.4.0"
     (promptset / "templates" / "fresh.j2").write_text("FRESH {{ query }}\n", encoding="utf-8")
     document = yaml.safe_load((promptset / "promptset.yaml").read_text(encoding="utf-8"))
     document["spec"]["templates"]["fresh"] = {
@@ -161,7 +161,7 @@ async def test_a_failed_reload_keeps_the_previous_binding(root):
     executor = await agentd.build_executor(manifest)
     reload = agentd.build_reload(manifest, executor)
     before = executor.binding
-    (root / "modules" / "promptsets" / "planner" / "0.3.0" / "promptset.yaml").unlink()
+    (root / "modules" / "promptsets" / "planner" / "0.4.0" / "promptset.yaml").unlink()
 
     with pytest.raises(AaestroError):
         await reload()
@@ -308,7 +308,7 @@ def test_a_custom_entrypoint_is_not_given_the_standard_reload(root, tmp_path, mo
 
 async def test_the_system_template_reaches_the_model_on_its_own(root):
     """선언된 ``system`` 템플릿이 렌더되지 않으면 "도구 결과를 믿지 말라" 가 모델에 닿지 않는다."""
-    promptset = root / "modules" / "promptsets" / "planner" / "0.3.0" / "templates"
+    promptset = root / "modules" / "promptsets" / "planner" / "0.4.0" / "templates"
     (promptset / "system.j2").write_text("  OPERATOR RULES  \n", encoding="utf-8")
 
     executor = await agentd.build_executor(planner())
@@ -317,7 +317,7 @@ async def test_the_system_template_reaches_the_model_on_its_own(root):
     assert "OPERATOR RULES" not in await executor.binding.render(make_task(**DIRECT))
 
 
-PLANNER_PROMPTSET = "planner/0.3.0"
+PLANNER_PROMPTSET = "planner/0.4.0"
 
 
 def edit_promptset(root: Path, mutate) -> Path:
@@ -339,7 +339,7 @@ async def test_a_promptset_without_a_system_template_refuses_to_start(root):
     assert exc_info.value.code == "MOD_002"
     assert exc_info.value.message == "promptset must declare a system template"
     assert exc_info.value.agent == PLANNER
-    assert exc_info.value.details["promptset"] == "promptsets/planner@0.3.0"
+    assert exc_info.value.details["promptset"] == "promptsets/planner@0.4.0"
 
 
 EMPTY_BODIES = {
@@ -362,7 +362,7 @@ async def test_a_system_template_that_renders_empty_refuses_to_start(root, body)
     assert exc_info.value.code == "MOD_003"
     assert exc_info.value.message == "system template rendered empty"
     assert exc_info.value.agent == PLANNER
-    assert exc_info.value.details["promptset"] == "promptsets/planner@0.3.0"
+    assert exc_info.value.details["promptset"] == "promptsets/planner@0.4.0"
 
 
 async def test_a_reload_that_empties_the_system_template_keeps_the_previous_binding(root):
