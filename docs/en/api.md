@@ -1857,7 +1857,12 @@ contract, `details.cause` names only the exception kind — never the agent's te
 stopped without a terminal event, `details` is empty. `TaskResult` (and the `done` / `error` stream events) may carry an optional `signals` summary
 (`tool_failures`: error code → count, `model_switches`: provider and name only; #1093) — absent or null is accepted, one
 over its shape or caps is `RT_002` without the received value. An `invoke` answer outside the `TaskResult`
-contract is the same `RT_002` with `details.cause`, as an HTTP error. A failure while closing the
+contract is the same `RT_002` with `details.cause`, as an HTTP error. The runtime reads an agent's `invoke`
+`2xx` body only up to `CONTROL_RESPONSE_BODY_MAX_BYTES` (4 MiB, the same value as the agentd request body cap): a
+declared `Content-Length` over it is not read, otherwise reading stops at the chunk that crosses it (`kind: body`).
+A `stream` ignores the declared length and checks each frame (one SSE line) against the same cap, stopping at the
+chunk that crosses it (`kind: frame`); the stream's total length is bounded by the task timeout. Either way the answer
+is a non-retryable `RT_002` (`details`: `kind`, `size_bytes`, `limit` — no received value; #1221). A failure while closing the
 connection to the agent does not change a result already received — it is logged as a `WARN`
 (`direct task upstream close failed`). A client that disconnects ends the relay and closes the
 connection to the agent.

@@ -1664,7 +1664,11 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 `details` 가 비어 있다. `TaskResult` (와 스트림의 `done` / `error` 이벤트) 는 선택 필드 `signals` 요약
 (`tool_failures`: 에러 코드 → 횟수, `model_switches`: provider · name 만, #1093) 을 실을 수 있다 — 없거나 null 이면 그대로
 받고, 모양 · 상한을 어기면 받은 값 없이 `RT_002` 다. `TaskResult` 계약 밖의 `invoke` 응답도 같은 `RT_002` (`details.cause`) 이고, HTTP
-에러로 나간다. 에이전트로의 연결을 닫다가 난 실패는 이미 받은 결과를 바꾸지 않는다 — `WARN`
+에러로 나간다. runtime 은 에이전트의 `invoke` `2xx` 본문을 `CONTROL_RESPONSE_BODY_MAX_BYTES` (4 MiB, agentd 요청 본문
+상한과 같은 값) 까지만 읽는다 — 선언한 `Content-Length` 가 넘으면 읽지 않고, 아니면 넘는 청크에서 멈춘다 (`kind: body`).
+`stream` 은 길이 선언을 보지 않고 프레임 (SSE 한 줄) 하나를 같은 상한으로 보며 넘는 청크에서 멈춘다 (`kind: frame`) — 스트림
+전체 길이는 태스크 timeout 이 묶는다. 어느 쪽이든 비재시도 `RT_002` 다 (`details`: `kind`, `size_bytes`, `limit` — 받은 값은
+싣지 않는다, #1221). 에이전트로의 연결을 닫다가 난 실패는 이미 받은 결과를 바꾸지 않는다 — `WARN`
 (`direct task upstream close failed`) 으로 남는다.
 클라이언트가 연결을 끊으면 중계가 끝나고 에이전트로의 연결도 닫는다.
 
