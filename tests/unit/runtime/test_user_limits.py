@@ -27,9 +27,10 @@ from aaestro.runtime.deployments import (
     SqliteDeploymentStore,
     _refuse_operator_keys,
 )
-from aaestro.runtime.docker.engine import DockerEngine
-from aaestro.runtime.launcher import AgentLauncher
+from aaestro.runtime.docker.engine import ContainerHandle, DockerEngine
+from aaestro.runtime.launcher import AgentLauncher, _Orphan
 from aaestro.runtime.lifecycle import AgentState
+from aaestro.runtime.quota import ResourceTotals
 from aaestro.runtime.secret_source import EnvSecretSource
 from tests.unit.runtime.test_deployments import (
     ALPHA,
@@ -263,6 +264,76 @@ async def test_a_torn_down_deployment_is_forgotten(
     await manager.launcher.stop_all()
 
 
+async def test_a_sidecar_left_by_an_outdated_reattach_still_counts_against_the_user(
+    workspace,  # noqa: F811
+    docker,  # noqa: F811
+    healthy,  # noqa: F811
+    monkeypatch,
+):
+    """사이드카 제거에 실패해 남은 몫은 주체 기억을 놓지 않아 그 사용자 합계에 계속 든다."""
+    two_graphs(workspace)  # 1.0 코어씩
+    manager = limited(workspace, docker, UserLimits(cpu="1.5", memory="8Gi"))
+    record = await manager.deploy(FIRST, deployer=ALICE)
+    dep = record.deployment_id
+    await manager.launcher.stop(ALPHA, deployment=dep)
+    # 재부착이 되살린 사이드카 몫 — 기다리는 사이 남의 해체가 배포를 끝냈다
+    manager.launcher.sidecars_reserved[dep, ALPHA] = (
+        ResourceTotals(cpu_cores=1.0, memory_bytes=1),
+        None,
+    )
+    manager.store.upsert(
+        DeploymentRecord(**{**record.__dict__, "status": DeploymentStatus.STOPPED})
+    )
+
+    async def not_removed(_agent: str, _deployment: str) -> bool:
+        return True  # 사이드카가 남았다
+
+    monkeypatch.setattr(manager, "_stop_sidecars", not_removed)
+    await manager._undo_reattach(record, adopted=[], sidecars=True)  # noqa: SLF001
+
+    assert manager._deployers[dep] == ALICE  # noqa: SLF001
+    err = await refused(manager, SECOND, deployer=ALICE)  # 남은 1.0 + 1.0 > 1.5
+    assert err.message == "user cpu quota exceeded"
+    # 남은 것이 다 지워진 뒤의 해체 호출이 기억을 놓는다
+    manager.launcher.release_sidecars(ALPHA, deployment=dep)
+    await manager.teardown(dep)
+    assert dep not in manager._deployers  # noqa: SLF001
+    await manager.launcher.stop_all()
+
+
+@pytest.mark.parametrize("left_behind", [False, True])
+async def test_a_reattach_that_finds_its_deployment_ended_forgets_the_deployer_unless_some_is_left(
+    workspace,  # noqa: F811
+    docker,  # noqa: F811
+    healthy,  # noqa: F811
+    left_behind,
+):
+    """재부착이 기다리는 사이 남이 배포를 끝냈다 — 선예약을 놓은 뒤 기억을 놓는다.
+
+    `_undo_reattach` 의 `_forget` 시점엔 선예약이 남아 늘 건너뛴다 — 루프가 놓은 뒤 다시 본다.
+    지우지 못한 사이드카 몫이 남았으면 놓지 않는다.
+    """
+    two_graphs(workspace)
+    store = InMemoryDeploymentStore()
+    limits = UserLimits(cpu="8.0", memory="8Gi")
+    record = await limited(workspace, docker, limits, store).deploy(FIRST, deployer=ALICE)
+    dep = record.deployment_id
+    second = limited(workspace, docker, limits, store)
+
+    def ended_meanwhile(seen: DeploymentRecord) -> bool:
+        store.upsert(DeploymentRecord(**{**seen.__dict__, "status": DeploymentStatus.STOPPED}))
+        if left_behind:
+            second.launcher.sidecars_reserved[dep, ALPHA] = (ResourceTotals(cpu_cores=1.0), None)
+        return False
+
+    second._unchanged = ended_meanwhile  # type: ignore[method-assign]  # noqa: SLF001
+    await second.reattach()
+
+    assert (dep in second._deployers) is left_behind  # noqa: SLF001
+    assert (ALICE in second._limits) is left_behind  # noqa: SLF001
+    await second.launcher.stop_all()
+
+
 async def test_a_deployment_override_still_needs_the_operator_key_grant(
     workspace,  # noqa: F811
     docker,  # noqa: F811
@@ -283,6 +354,43 @@ async def test_a_deployment_override_still_needs_the_operator_key_grant(
     }
     assert docker.created == []
     await manager.launcher.stop_all()
+
+
+async def test_launcher_holds_a_deployment_while_any_of_its_shares_is_counted(
+    workspace,  # noqa: F811
+    docker,  # noqa: F811
+    healthy,  # noqa: F811
+):
+    """`holds` 의 절마다 — 레플리카 · 기동 예약 · 통과한 기동 · 정리 중 · 남은 컨테이너."""
+    two_graphs(workspace)
+    manager = limited(workspace, docker, UserLimits(cpu="8.0", memory="8Gi"))
+    launcher = manager.launcher
+    record = await manager.deploy(FIRST, deployer=ALICE)
+    assert launcher.holds(record.deployment_id)  # 떠 있는 레플리카
+    await launcher.stop(ALPHA, deployment=record.deployment_id)
+    assert not launcher.holds(record.deployment_id)
+    await launcher.stop_all()
+
+    manifest = AgentManifest.model_validate(agent_doc(ALPHA))
+    launcher.reserve_launch(manifest, deployment="d1")
+    assert launcher.holds("d1")
+    launcher.release_launch(ALPHA, deployment="d1")
+    assert not launcher.holds("d1")
+
+    launcher._admitted["d2", ALPHA, 0] = manifest  # noqa: SLF001
+    assert launcher.holds("d2")
+
+    settling = asyncio.get_running_loop().create_future()
+    launcher._settling[settling] = ("d3", [manifest])  # noqa: SLF001
+    assert launcher.holds("d3")
+    settling.cancel()
+
+    handle = ContainerHandle(agent=ALPHA, container_id="c4", image="i", control_port=0)
+    launcher._orphans["c4"] = _Orphan(  # noqa: SLF001
+        handle=handle, deployment="d4", replica=0, manifests=(manifest,)
+    )
+    assert launcher.holds("d4")
+    assert not launcher.holds("d5")
 
 
 def test_launcher_sums_only_the_deployers_own_replicas():

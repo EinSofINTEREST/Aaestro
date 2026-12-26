@@ -411,7 +411,13 @@ class SqliteAccountStore:
 
     def user_limits(self, name: str) -> UserLimits:
         """The effective limits of one account — its overrides over ``default_limits`` (#1109)."""
-        overrides, _operator_key = self.limit_overrides(name)
+        return self.effective_limits(self.limit_overrides(name)[0])
+
+    def effective_limits(self, overrides: dict[str, Any]) -> UserLimits:
+        """Apply limit overrides over ``default_limits`` — no store read.
+
+        한 번 읽은 조정 값에서 실제 상한을 낸다 — 두 번 읽으면 그 사이의 PUT 이 섞인다.
+        """
         try:
             return UserLimits.model_validate({**self.default_limits.model_dump(), **overrides})
         except ValueError as err:

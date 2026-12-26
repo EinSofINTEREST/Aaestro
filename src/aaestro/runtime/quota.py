@@ -95,6 +95,15 @@ def total_demand(manifests: Iterable[AgentManifest]) -> ResourceTotals:
     return totals
 
 
+def _cpu_exceeds(requested: float, limit: float) -> bool:
+    """CPU 합계를 Docker 의 단위 (나노코어 정수, ``NanoCpus``) 로 비교한다.
+
+    부동소수 합은 상한과 같은 합을 넘는 값으로 만든다 (0.1 × 3 = 0.30000000000000004).
+    합한 뒤 반올림한다 — Docker 는 컨테이너마다 반올림하므로 나노코어 미만 자릿수의 선언에서만 갈린다.
+    """
+    return round(requested * 1_000_000_000) > round(limit * 1_000_000_000)
+
+
 def _quota_error(message: str, **details: object) -> AaestroError:
     """Quota 초과를 ``RT_006`` 으로 만든다 — 기동 거부."""
     return AaestroError(
@@ -150,7 +159,7 @@ def check_group_totals(
         context["agent"] = agent
 
     cpu_limit = quotas.cpu_cores
-    if cpu_limit is not None and totals.cpu_cores > cpu_limit:
+    if cpu_limit is not None and _cpu_exceeds(totals.cpu_cores, cpu_limit):
         raise _quota_error(
             "group cpu quota exceeded",
             **context,
@@ -186,7 +195,7 @@ def check_user_totals(limits: ResourceSpec, totals: ResourceTotals) -> ResourceT
     Raises:
         AaestroError: RUNTIME/``RT_006`` if the user ceiling is exceeded.
     """
-    if totals.cpu_cores > limits.cpu_cores:
+    if _cpu_exceeds(totals.cpu_cores, limits.cpu_cores):
         raise _quota_error(
             "user cpu quota exceeded",
             requested_cpu=totals.cpu_cores,
@@ -240,7 +249,7 @@ def check_host_totals(
     Raises:
         AaestroError: RUNTIME/``RT_006`` if the host ceiling is exceeded.
     """
-    if cpu_cores is not None and totals.cpu_cores > cpu_cores:
+    if cpu_cores is not None and _cpu_exceeds(totals.cpu_cores, cpu_cores):
         raise _quota_error(
             "host cpu capacity exceeded",
             requested_cpu=totals.cpu_cores,

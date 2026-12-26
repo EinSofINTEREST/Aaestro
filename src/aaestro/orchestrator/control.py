@@ -1038,14 +1038,13 @@ def _mount_account_admin(api: APIRouter, logins: Logins, accounts: SqliteAccount
         log.info("account status changed", username=name, status=state)
         return {"name": name, "status": state}
 
-    async def limits_view(name: str) -> dict[str, Any]:
-        overrides, operator_key = await asyncio.to_thread(accounts.limit_overrides, name)
-        effective = await asyncio.to_thread(accounts.user_limits, name)
+    def limits_view(name: str, overrides: dict[str, Any], operator_key: bool) -> dict[str, Any]:
+        # 실제 상한은 응답에 싣는 그 조정 값에서 낸다 — 저장소를 다시 읽으면 사이의 PUT 이 섞인다
         return {
             "name": name,
             "overrides": overrides,
             "operator_key": operator_key,
-            "limits": effective.model_dump(),
+            "limits": accounts.effective_limits(overrides).model_dump(),
         }
 
     @api.get("/v1/accounts/{name}/limits")
@@ -1054,7 +1053,7 @@ def _mount_account_admin(api: APIRouter, logins: Logins, accounts: SqliteAccount
         listed = await asyncio.to_thread(accounts.list_accounts)
         if not any(account["name"] == name for account in listed):
             raise _unknown_account()
-        return await limits_view(name)
+        return limits_view(name, *await asyncio.to_thread(accounts.limit_overrides, name))
 
     @api.put("/v1/accounts/{name}/limits")
     async def put_account_limits(name: str, body: Annotated[Any, Body()]) -> dict[str, Any]:
@@ -1073,7 +1072,7 @@ def _mount_account_admin(api: APIRouter, logins: Logins, accounts: SqliteAccount
             overridden=sorted(overrides),
             operator_key=form.operator_key,
         )
-        return await limits_view(name)
+        return limits_view(name, overrides, form.operator_key)  # 방금 쓴 값 그대로
 
     @api.post("/v1/accounts/{name}/deactivate")
     async def deactivate_account(name: str) -> dict[str, Any]:
@@ -1587,34 +1586,38 @@ async def _record_owner(
         await asyncio.to_thread(owners.record_owner, kind, key, request.state.principal)
 
 
-async def _within_declaration_limit(
-    owners: SqliteAccountStore | None, catalog: Catalog, kind: str, request: Request
-) -> None:
-    """사용자가 새 선언을 하나 더 가져도 상한 안인지 (#1109) — 넘으면 ``VAL_002``.
+def _declaration_admission(
+    owners: SqliteAccountStore | None, catalog: Catalog, kind: str, key: str, request: Request
+) -> Callable[[], None] | None:
+    """사용자가 새 선언을 하나 더 가져도 상한 안인지 보는 검사 (#1109) — 넘으면 ``VAL_002``.
 
-    지금 저장돼 있는 자기 선언만 센다 (지운 키의 소유 행은 남지만 세지 않는다). 운영자 · 계정 저장소
-    없는 구성은 보지 않는다. 종류 · 수 · 상한만 싣고 이름은 싣지 않는다.
-    shortcut: 확인과 쓰기 사이에 잠금이 없어 같은 사용자의 동시 생성은 상한을 하나씩 넘길 수 있다,
-    문제가 되면 선언 잠금 안에서 센다.
+    선언 저장 (`Author.create_*` · 되살리는 `save_*`) 이 선언 잠금 안에서 쓰기 전에 부른다 — 세고
+    쓰는 사이에 같은 사용자의 다른 저장이 끼지 않는다. 지금 저장돼 있는 자기 선언만 센다 (지운
+    키의 소유 행은 남지만 세지 않는다). 운영자 · 계정 저장소 없는 구성은 보지 않는다 (None).
+    종류 · 수 · 상한만 싣고 이름은 싣지 않는다. 블로킹 — 저장 스레드에서 돈다.
+    통과하면 그 자리에서 ``key`` 의 주인을 남긴다 — 거절된 생성이 소유자 행을 쌓지 않게 (되살리기는
+    행이 이미 있어 그대로다).
     """
     principal = request.state.principal
     if owners is None or principal == OPERATOR:
-        return
+        return None
+    store = owners
     path_of = catalog.agent_path if kind == "agent" else catalog.graph_path
 
-    def counted() -> tuple[int, int]:
-        limits = owners.user_limits(principal)
-        held = sum(1 for key in owners.owned_keys(kind, principal) if path_of(key).is_file())
-        return held, limits.agents if kind == "agent" else limits.graphs
+    def admit() -> None:
+        limits = store.user_limits(principal)
+        held = sum(1 for key in store.owned_keys(kind, principal) if path_of(key).is_file())
+        limit = limits.agents if kind == "agent" else limits.graphs
+        if held + 1 > limit:
+            raise AaestroError(
+                category=ErrorCategory.VALIDATION,
+                code=ErrorCode.VAL_002,
+                message=f"{kind} declaration limit reached",
+                details={"kind": kind, "count": held, "limit": limit},
+            )
+        store.record_owner(kind, key, principal)
 
-    held, limit = await asyncio.to_thread(counted)
-    if held + 1 > limit:
-        raise AaestroError(
-            category=ErrorCategory.VALIDATION,
-            code=ErrorCode.VAL_002,
-            message=f"{kind} declaration limit reached",
-            details={"kind": kind, "count": held, "limit": limit},
-        )
+    return admit
 
 
 async def _saved_or_revived(
@@ -1622,7 +1625,7 @@ async def _saved_or_revived(
     kind: str,
     key: str,
     request: Request,
-    save: Callable[[bool], Path],
+    save: Callable[[bool, Callable[[], None] | None], Path],
     *,
     catalog: Catalog,
 ) -> Path:
@@ -1631,19 +1634,20 @@ async def _saved_or_revived(
     먼저 갱신으로 써 보고 ``NF_001`` (파일 없음) 일 때만 소유자 행을 본다 — 있는 키의 갱신은
     계정 저장소를 읽지 않는다. 행이 없거나 (옛 선언 · 계정 저장소 없이 만든 선언 · 발급된 적
     없는 키) 다른 주인이거나 계정 저장소가 없으면 같은 ``NF_001`` 이다. 되살리기는 Author 잠금
-    안에서 다시 쓰므로 그 사이 파일이 생겼으면 일반 갱신이 된다. 일괄 PUT 은 되살리지 않는다.
+    안에서 다시 쓰므로 그 사이 파일이 생겼으면 일반 갱신이 된다 (선언 수 상한도 세지 않는다).
+    일괄 PUT 은 되살리지 않는다.
     """
     try:
-        return await asyncio.to_thread(save, False)
+        return await asyncio.to_thread(save, False, None)
     except AaestroError as err:
         if err.code != ErrorCode.NF_001 or owners is None:
             raise
         recorded = await asyncio.to_thread(owners.recorded_owner, kind, key)
         if recorded is None or recorded != request.state.principal:
             raise
-    # 되살리기도 선언을 하나 늘린다 (#1109)
-    await _within_declaration_limit(owners, catalog, kind, request)
-    return await asyncio.to_thread(save, True)
+    # 되살리기도 선언을 하나 늘린다 (#1109) — 상한은 Author 잠금 안에서 센다
+    admit = _declaration_admission(owners, catalog, kind, key, request)
+    return await asyncio.to_thread(save, True, admit)
 
 
 def _mount_authoring(
@@ -1721,9 +1725,12 @@ def _mount_authoring(
         topology = _parsed(_with_issued_key(body), GraphTopology)
         writer, scope = await scoped(request)
         checked(scope, [topology], [])
-        await _within_declaration_limit(owners, author.catalog, "graph", request)
-        await _record_owner(owners, "graph", topology.metadata.name, request)
-        path = await asyncio.to_thread(writer.create_graph, topology)
+        admit = _declaration_admission(
+            owners, author.catalog, "graph", topology.metadata.name, request
+        )
+        if admit is None:  # 사용자는 상한을 통과한 뒤 admit 이 주인을 남긴다
+            await _record_owner(owners, "graph", topology.metadata.name, request)
+        path = await asyncio.to_thread(writer.create_graph, topology, admit=admit)
         return {"name": topology.metadata.name, "path": str(path)}
 
     @user_api.post("/v1/agents", status_code=status.HTTP_201_CREATED)
@@ -1731,9 +1738,10 @@ def _mount_authoring(
         manifest = _parsed(_with_issued_key(body), AgentManifest)
         writer, scope = await scoped(request)
         checked(scope, [], [manifest])
-        await _within_declaration_limit(owners, author.catalog, "agent", request)
-        await _record_owner(owners, "agent", manifest.name, request)
-        path = await asyncio.to_thread(writer.create_agent, manifest)
+        admit = _declaration_admission(owners, author.catalog, "agent", manifest.name, request)
+        if admit is None:  # 사용자는 상한을 통과한 뒤 admit 이 주인을 남긴다
+            await _record_owner(owners, "agent", manifest.name, request)
+        path = await asyncio.to_thread(writer.create_agent, manifest, admit=admit)
         return {"name": manifest.name, "path": str(path)}
 
     @user_api.put("/v1/graphs/{name}")
@@ -1749,7 +1757,7 @@ def _mount_authoring(
             "graph",
             name,
             request,
-            lambda revive: writer.save_graph(name, topology, revive=revive),
+            lambda revive, admit: writer.save_graph(name, topology, revive=revive, admit=admit),
             catalog=author.catalog,
         )
         return {"name": name, "path": str(path)}
@@ -1773,7 +1781,7 @@ def _mount_authoring(
             "agent",
             name,
             request,
-            lambda revive: writer.save_agent(name, manifest, revive=revive),
+            lambda revive, admit: writer.save_agent(name, manifest, revive=revive, admit=admit),
             catalog=author.catalog,
         )
         return {"name": name, "path": str(path)}

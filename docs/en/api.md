@@ -315,7 +315,9 @@ direct requests, tasks, steer and `?deployment=` selectors stay operator-only.
   | `agents` · `graphs` | 20 · 20 | creating a key (`POST /v1/agents` · `/v1/graphs`) or reviving a deleted one; edits of an existing key are not counted | `VAL_002` `{kind, count, limit}` |
 
   Declarations are counted by the user's owner rows whose file still exists, so a deleted key frees its place. The count is
-  not taken under a lock: two creates by the same user at the same instant can each pass at the limit.
+  taken under the declaration lock right before the write, so two creates by the same user at the same instant cannot both
+  pass at the limit. CPU totals are compared in nanocores (Docker's `NanoCpus`), so parts that add up exactly to a ceiling
+  pass. A sidecar or replica left behind by a failed removal keeps counting against its deployer until it is removed.
 - **Operator keys.** A user deployer without the grant cannot deploy an agent whose final model (after node and deployment
   overrides) is not `credential: subscription` — `ACC_001` `{field, reason: operator_key_not_allowed, agent}` — nor an agent
   with `spec.decision` — `reason: decision_operator_key_not_allowed`. The grant is per account and off by default.

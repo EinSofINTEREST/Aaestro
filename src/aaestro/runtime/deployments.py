@@ -886,10 +886,38 @@ class DeploymentManager:
         return self._limits.get(deployer)
 
     def _forget(self, deployment_id: str) -> None:
-        """끝난 (STOPPED · FAILED) 배포의 주체 · 상한 기억을 놓는다 (#1109)."""
+        """끝난 (STOPPED · FAILED) 배포의 주체 · 상한 기억을 놓는다 (#1109).
+
+        launcher 가 아직 그 배포의 몫 (지우지 못한 레플리카 · 사이드카 · 정리 중인 기동) 을 세면
+        놓지 않는다 — 놓으면 남은 몫이 운영자 몫으로 읽혀 그 사용자 합계에서 빠진다. 그런 배포는
+        다음 해체 (끝난 기록에 대한 해체 호출 포함) 가 다시 판정한다.
+        """
+        if self.launcher.holds(deployment_id):
+            return
         deployer = self._deployers.pop(deployment_id, None)
         if deployer is not None and deployer not in self._deployers.values():
             self._limits.pop(deployer, None)
+
+    async def _forget_if_ended(self, deployment_id: str) -> None:
+        """재부착이 선예약을 놓은 뒤 — 그 사이 끝난 배포의 주체 기억을 놓는다 (#1109 리뷰).
+
+        `_undo_reattach` 의 `_forget` 은 선예약이 아직 남아 늘 건너뛴다. 몫이 남은 배포는 저장소를
+        읽지 않고 넘긴다 (붙인 레플리카가 있는 살아 있는 배포 — 대부분).
+        """
+        if deployment_id not in self._deployers or self.launcher.holds(deployment_id):
+            return
+        try:
+            ended = await self._ended(deployment_id)
+        except Exception as err:  # noqa: BLE001 — 다른 배포의 재부착은 계속한다; 다음 해체가 다시 놓는다
+            log.warning(
+                "deployer of an ended deployment not forgotten",
+                deployment_id=deployment_id,
+                error_code=_code(err),
+                error=type(err).__name__,
+            )
+            return
+        if ended:
+            self._forget(deployment_id)
 
     def _current_group(self, name: str) -> GroupManifest | None:
         """카탈로그의 지금 그룹 선언 — 없으면 None (그 그룹의 quota 는 보지 않는다)."""
@@ -1645,6 +1673,7 @@ class DeploymentManager:
                 finally:
                     prereserved = held.pop(record.deployment_id, None)
                     self._release_prereserved(record.deployment_id, prereserved)
+                await self._forget_if_ended(record.deployment_id)
                 # 선예약을 놓은 뒤에 — 어느 경로로 LOST 가 됐든 남은 사이드카를 센다 (#910)
                 await self._restore_if_lost(record)
         finally:

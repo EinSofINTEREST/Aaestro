@@ -1565,6 +1565,20 @@ class AgentLauncher:
             if name == agent and deployment in (None, dep)
         ]
 
+    def holds(self, deployment: str) -> bool:
+        """이 배포의 몫을 아직 quota 에 세는가 — `admit` 이 세는 것과 같은 표들 (#1109 리뷰).
+
+        배포 매니저는 이것이 거짓일 때만 그 배포의 주체 기억을 놓는다 — 남은 몫이 운영자 몫으로
+        읽혀 사용자 합계에서 빠지지 않게.
+        """
+        return (
+            any(dep == deployment and not la.stopped for (dep, _, _), la in self.launched.items())
+            or any(dep == deployment for dep, _, _ in (*self._reserved, *self._admitted))
+            or any(dep == deployment for dep, _ in self._settling.values())
+            or any(o.deployment == deployment for o in self._orphans.values())
+            or any(dep == deployment for dep, _ in (*self.sidecars_held, *self.sidecars_reserved))
+        )
+
     def deployments_of(self, agent: str) -> list[str]:
         """이 에이전트의 레플리카를 가진 배포들 — 이름만 아는 호출자가 배포를 가를 때 쓴다."""
         return sorted({dep for (dep, name, _) in self.launched if name == agent})

@@ -276,8 +276,9 @@ authoring 라우트 (#1108), "사용자 배포와 상한" 의 배포 라우트 (
   | `cpu` · `memory` | `"2.0"` · `"4Gi"` | 컨테이너를 띄울 때마다, 그룹 · 호스트 quota 와 함께 그 deployer 의 레플리카 · 사이드카 합계로 (control plane 재시작 뒤 다시 센다) | `RT_006` `user cpu quota exceeded` / `user memory quota exceeded`, 수만 싣는다 |
   | `agents` · `graphs` | 20 · 20 | 키를 만들 때 (`POST /v1/agents` · `/v1/graphs`) 와 지운 키를 되살릴 때 — 있는 키의 수정은 세지 않는다 | `VAL_002` `{kind, count, limit}` |
 
-  선언은 파일이 아직 있는 자기 소유자 행으로 센다 — 지운 키는 자리를 비운다. 잠금 없이 세므로 같은 사용자가 같은 순간에
-  둘을 만들면 상한에서 둘 다 통과할 수 있다.
+  선언은 파일이 아직 있는 자기 소유자 행으로 센다 — 지운 키는 자리를 비운다. 쓰기 직전에 선언 잠금 안에서 세므로 같은
+  사용자가 같은 순간에 둘을 만들어도 상한에서 둘 다 통과하지 못한다. CPU 합계는 나노코어 (Docker `NanoCpus`) 로 비교해
+  상한에 딱 맞는 합은 통과한다. 제거에 실패해 남은 사이드카 · 레플리카는 지워질 때까지 그 deployer 에게 계속 센다.
 - **운영자 키.** 자격이 없는 사용자 deployer 는 최종 모델 (노드 · 배포 override 반영 뒤) 이 `credential: subscription` 이
   아닌 에이전트를 배포하지 못하고 (`ACC_001` `{field, reason: operator_key_not_allowed, agent}`), `spec.decision` 이 있는
   에이전트도 못 한다 (`reason: decision_operator_key_not_allowed`). 자격은 계정마다이고 기본은 꺼져 있다.

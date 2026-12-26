@@ -6,6 +6,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import threading
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -256,6 +259,47 @@ async def test_a_new_declaration_past_the_limit_is_val_002_and_edits_pass(
         assert revived.json()["error"]["details"]["kind"] == kind[:-1]
 
 
+async def test_two_concurrent_new_declarations_at_the_limit_let_only_one_through(
+    wired, accounts, monkeypatch
+):
+    """상한은 선언 잠금 안에서 센다 — 두 저장이 함께 세면 둘 다 0 을 보고 상한을 넘긴다.
+
+    세는 자리에서 두 저장이 서로를 기다린다 (최대 1초). 잠금 안이면 둘째는 첫째가 쓰고
+    놓을 때까지 그 자리에 오지 못해 기다림이 끝난 뒤 하나를 본다.
+    """
+    _manager, app = wired
+    await signed_up(app, accounts, "alice", agents=1)
+    meet = threading.Barrier(2, timeout=1.0)
+    owned_keys = accounts.owned_keys
+
+    def counting_together(kind: str, principal: str) -> list[str]:
+        with contextlib.suppress(threading.BrokenBarrierError):
+            meet.wait()
+        return owned_keys(kind, principal)
+
+    monkeypatch.setattr(accounts, "owned_keys", counting_together)
+    async with session(app, accounts, "alice") as alice:
+        results = await asyncio.gather(
+            alice.post("/v1/agents", json=unnamed(agent_doc(ALPHA))),
+            alice.post("/v1/agents", json=unnamed(agent_doc(ALPHA))),
+        )
+    assert sorted(r.status_code for r in results) == [201, 400], [r.text for r in results]
+
+
+@pytest.mark.parametrize("kind", ["agents", "graphs"])
+async def test_a_create_refused_by_the_limit_leaves_no_owner_row(wired, accounts, kind):
+    """주인은 상한을 통과한 뒤에 남는다 — 반복 거절이 소유자 행을 쌓지 않는다."""
+    _manager, app = wired
+    await signed_up(app, accounts, "alice", **{kind: 0})
+    async with session(app, accounts, "alice") as alice:
+        agent = await created(alice, "agents", agent_doc(ALPHA)) if kind == "graphs" else None
+        doc = graph_doc(ALPHA, agent=agent) if kind == "graphs" else agent_doc(ALPHA)
+        for _ in range(3):
+            refused = await alice.post(f"/v1/{kind}", json=unnamed(doc))
+            assert refused.status_code == 400, refused.text
+    assert not accounts.owned_keys(kind[:-1], "alice")
+
+
 async def test_the_operator_is_not_counted_against_declaration_limits(wired, accounts):
     _manager, app = wired
     accounts_default = accounts.default_limits.model_copy(update={"agents": 0})
@@ -311,6 +355,32 @@ async def test_account_limits_api_reads_replaces_and_refuses_unknown(wired, acco
             unknown = await ops.request(method, "/v1/accounts/ghost/limits", json={})
             assert unknown.status_code == 404
             assert unknown.json()["error"]["code"] == "NF_001"
+
+
+async def test_account_limits_responses_derive_limits_from_the_overrides_they_return(
+    wired, accounts, monkeypatch
+):
+    """응답의 실제 상한은 같은 응답의 조정 값에서 낸다 — 사이에 끼는 PUT 이 섞이지 않는다."""
+    _manager, app = wired
+    async with session(app, accounts, "alice"):
+        pass
+    accounts.set_limits("alice", {"deployments": 3}, operator_key=False)
+    read = accounts.limit_overrides
+
+    def read_then_changed(name: str) -> tuple[dict[str, Any], bool]:
+        seen = read(name)
+        accounts.set_limits(name, {"deployments": 7}, operator_key=True)  # 다른 PUT 이 끼었다
+        return seen
+
+    monkeypatch.setattr(accounts, "limit_overrides", read_then_changed)
+    async with session(app, accounts, None) as ops:
+        got = (await ops.get("/v1/accounts/alice/limits")).json()
+        assert got["overrides"] == {"deployments": 3}
+        assert got["limits"]["deployments"] == 3
+        put = (await ops.put("/v1/accounts/alice/limits", json={"deployments": 4})).json()
+        assert put["overrides"] == {"deployments": 4}
+        assert put["limits"]["deployments"] == 4
+        assert put["operator_key"] is False
 
 
 # --- 사용자 배포의 검증 범위 (#1108 과 같다) ------------------------------------------
