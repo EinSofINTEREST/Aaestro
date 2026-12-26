@@ -2052,8 +2052,9 @@ $("#session-message").addEventListener("submit", (event) => {
   event.preventDefault();
   const text = $("#session-text").value;
   const followup = $("#session-followup");
+  const chosen = followup.value;
   const body = { text };
-  if (!followup.disabled) body.followup = followup.value;
+  if (!followup.disabled) body.followup = chosen;
   sessionAction(async (client, id, generation) => {
     const outcome = await client.sendSessionMessage(id, body);
     if (sessionStale(client, generation)) return;
@@ -2061,11 +2062,19 @@ $("#session-message").addEventListener("submit", (event) => {
     if (outcome.session_id !== id) {
       // 조용히 닫힌 세션의 메시지는 서버가 이어받은 새 세션에 넣는다 — 그 세션으로 옮겨 간다
       status(`새 세션 ${outcome.session_id} 로 이어졌습니다 — ${sent}`);
-      if (selectedSessionId === id) await showSessionDetail(outcome.session_id);
+      if (selectedSessionId !== id) return;
+      // 보내는 사이 새로 쓴 글은 옮겨 간 세션에 남긴다 — 상세를 바꾸면 (clearSessionDetail) 비워지므로
+      const typed = $("#session-text").value;
+      const opening = showSessionDetail(outcome.session_id);
+      if (typed !== text) $("#session-text").value = typed;
+      await opening;
       return;
     }
     status(sent);
-    if (selectedSessionId === id) { $("#session-text").value = ""; followup.value = DEFAULT_FOLLOWUP; }
+    if (selectedSessionId !== id) return;
+    // 보내는 사이 고친 입력은 덮지 않는다 — 보낸 그대로일 때만 비운다
+    if ($("#session-text").value === text) $("#session-text").value = "";
+    if (followup.value === chosen) followup.value = DEFAULT_FOLLOWUP;
   });
 });
 $("#session-close").addEventListener("click", () => sessionAction(async (client, id, generation) => {

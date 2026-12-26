@@ -70,6 +70,7 @@ class Fake:
         self.hold_lists = (
             0  # 다음 목록 조회 몇 번을 release() 까지 붙잡는다 (그때의 목록으로 답한다)
         )
+        self.hold_posts = False  # 메시지 보내기 응답을 release() 까지 붙잡는다
         self.carry_to: dict[str, str] = {}  # 조용히 닫혀 메시지가 이어받은 세션으로 가는 세션
 
     def add(self, sid: str, turns: list[dict] | None = None, **kwargs) -> None:
@@ -80,8 +81,9 @@ class Fake:
         return {**self.sessions[sid], "turns": self.turns[sid]}
 
     def release(self) -> None:
-        for route, payload in self.held:
-            route.fulfill(status=200, body=json.dumps(payload), content_type="application/json")
+        for route, payload, *code in self.held:
+            status = code[0] if code else 200
+            route.fulfill(status=status, body=json.dumps(payload), content_type="application/json")
         self.held = []
 
     def handle(self, route):
@@ -140,6 +142,9 @@ class Fake:
                 self.turns[sid].append(turn(seq, body["text"], state="submitted", run_id=run_id))
                 self.sessions[sid]["active_run"] = run_id
                 result = {"session_id": sid, "seq": seq, "result": "submitted", "run_id": run_id}
+                if self.hold_posts:
+                    self.held.append((route, result, 202))
+                    return None
                 return answer(result, 202)
             if parts[4] == "close":
                 self.sessions[sid]["status"] = "closed"
@@ -397,3 +402,46 @@ def test_a_message_to_a_quietly_closed_session_follows_the_carry(ui):
     expect(page.locator("#session-detail-title")).to_have_text("세션 s-b")
     expect(page.locator("#session-turns")).to_contain_text("이어서")
     expect(page.locator("#sessions tbody tr", has_text="s-a")).to_contain_text("closed")
+
+
+def test_input_edited_while_sending_is_kept(ui):
+    page, fake, _ = ui
+    fake.add("s-a", active_run="run-7")
+    open_tab(page)
+    view(page, "s-a")
+    fake.hold_posts = True
+    page.fill("#session-text", "첫 글")
+    page.select_option("#session-followup", "steer")
+    page.click("#session-send")
+    page.wait_for_function("() => document.querySelector('#session-send').disabled")
+    page.fill("#session-text", "고친 글")
+    page.select_option("#session-followup", "ignore")
+    fake.release()
+    expect(page.locator("#status")).to_contain_text("메시지 #1")
+    expect(page.locator("#session-send")).to_be_enabled()
+    expect(page.locator("#session-text")).to_have_value("고친 글")
+    expect(page.locator("#session-followup")).to_have_value("ignore")
+    # 바꾸지 않았으면 보낸 뒤 비우고 기본값으로 되돌린다
+    fake.hold_posts = False
+    page.click("#session-send")
+    expect(page.locator("#status")).to_contain_text("메시지 #2")
+    expect(page.locator("#session-text")).to_have_value("")
+    expect(page.locator("#session-followup")).to_have_value("new_run")
+
+
+def test_text_written_while_a_carried_message_is_sent_is_kept(ui):
+    page, fake, _ = ui
+    fake.add("s-a")
+    fake.add("s-b")
+    fake.carry_to["s-a"] = "s-b"
+    open_tab(page)
+    view(page, "s-a")
+    fake.hold_posts = True
+    page.fill("#session-text", "이어서")
+    page.click("#session-send")
+    page.wait_for_function("() => document.querySelector('#session-send').disabled")
+    page.fill("#session-text", "다음 글")
+    fake.release()
+    expect(page.locator("#session-detail-title")).to_have_text("세션 s-b")
+    expect(page.locator("#session-turns")).to_contain_text("이어서")
+    expect(page.locator("#session-text")).to_have_value("다음 글")
