@@ -2831,6 +2831,11 @@ control plane 만 안다). control plane 이 호출자 신원의 그래프에서
 | `GET /v1/tasks` · `GET /v1/agents/{name}/tasks` | `aaestro agent-tasks [<name>] [--deployment <id>]` |
 | `POST /v1/agents/{name}/steer` | `aaestro agent-steer <name> "<text>" [--task <ref>] [--by <who>] [--deployment <id>]` |
 | `GET /v1/agents/{name}/steers/{id}` | `aaestro agent-steer-status <name> <steer id> [--deployment <id>]` |
+| `POST /v1/sessions` | `aaestro session-create (--graph <key> \| --agent <key>) --input-key <key> [--deployment <id>] [--history-key <key>] [--reply-key <key>] [--result-key <key>] [--history-turns N] [--idle-close-s S] [--compactor <agent> --compactor-template <template>]` |
+| `GET /v1/sessions` | `aaestro session-list [--status <status>]` |
+| `GET /v1/sessions/{id}` | `aaestro session-show <id>` |
+| `POST /v1/sessions/{id}/messages` | `aaestro session-send <id> "<text>" [--followup steer\|new_run\|ignore] [--message-id <id>] [--by <who>]` |
+| `POST /v1/sessions/{id}/close` | `aaestro session-close <id>` |
 
 `run-decide` 는 `--gate` 를 생략하면 run 이 기다리는 게이트를 먼저 조회해 그 게이트를 결정하고, `--by` 의 기본값은
 `operator` 다. `aaestro run --deployment …` 로 run 을 기다리다 run 이 `waiting_human` 이 되면 멈추고 종료 코드 `3` 으로
@@ -2852,6 +2857,12 @@ control plane 만 안다). control plane 이 호출자 신원의 그래프에서
 `agent-steer-status` 명령을 출력한다. steer 를 모르는 실행기 (501) 와 모호한 대상 (`ambiguous` ·
 `replicas_unanswered`, 후보 `tasks` 포함) 은 0 이 아닌 코드로 끝나며 후자는 hint 를 함께 낸다 — 후보가 있으면
 `--task <ref>` 로 다시 보내라는 것, `replicas_unanswered` 인데 후보가 비었으면 레플리카가 회복된 뒤 `agent-tasks` 를 다시 돌리라는 것이다. `agent-steer-status` 는 답한 레플리카 어디에도 기록이 없고 동시에 답하지 않은 레플리카가 있을 때만 `record: null` 과 안내를 출력한다 — 답한 레플리카 하나에 기록이 있으면 다른 레플리카가 답하지 않아도 그 레코드를 돌려준다.
+
+`session-create` 는 준 플래그만 세션 대상에 싣는다. `--compactor` 와 `--compactor-template` 은 함께 준다 (하나만
+주면 사용법 오류, 종료 코드 `2` 이고 아무것도 보내지 않는다). 그 밖의 검사는 서버가 한다 — 거절된 대상은 서버의
+`VAL_002` 로 돌아온다. `session-send` 는 다른 값을 주지 않으면 `--followup new_run` 을 보낸다. 세션 명령은 서버의
+답을 그대로 출력하고, 서버의 typed 에러는 `error_code` 를 출력하며 0 이 아닌 코드로 끝난다. 경로 한 segment 가
+아닌 세션 id (`a/b` · `.` · `..`) 는 보내기 전에 `VAL_002` 로 거절한다. 메시지 본문은 에러에 다시 싣지 않는다.
 
 `aaestro validate` 를 표에서 뺀 것은 의도적이다 — 저장소를 직접 읽는 **로컬** 명령이고
 control plane 플래그를 받지 않는다. 저장하지 않은 초안을 검증하는 원격 대응이

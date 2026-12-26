@@ -1434,6 +1434,60 @@ def cmd_grant_reject(args: argparse.Namespace) -> int:
     return _account_admin(args, lambda c: c.reject_grant(args.rule_id))
 
 
+SESSION_TARGET_FLAGS = (
+    "graph",
+    "agent",
+    "input_key",
+    "deployment",
+    "history_key",
+    "reply_key",
+    "result_key",
+    "history_turns",
+    "idle_close_s",
+    "compactor",
+    "compactor_template",
+)
+
+
+def cmd_session_create(args: argparse.Namespace) -> int:
+    """Open a conversation session on a graph or an agent (#1168).
+
+    대화 세션을 엽니다. 넣은 플래그만 대상에 싣고, 나머지 검증은 control plane 이 합니다.
+    """
+    if (args.compactor is None) != (args.compactor_template is None):
+        build_parser().error("--compactor and --compactor-template go together")
+    target = {
+        key: getattr(args, key) for key in SESSION_TARGET_FLAGS if getattr(args, key) is not None
+    }
+    return _account_admin(args, lambda c: c.create_session(target))
+
+
+def cmd_session_list(args: argparse.Namespace) -> int:
+    return _account_admin(args, lambda c: c.list_sessions(status=args.status))
+
+
+def cmd_session_show(args: argparse.Namespace) -> int:
+    return _account_admin(args, lambda c: c.get_session(args.session_id))
+
+
+def cmd_session_send(args: argparse.Namespace) -> int:
+    """Send one message to a session — accepted, not answered; the run decides the result."""
+    return _account_admin(
+        args,
+        lambda c: c.send_session_message(
+            args.session_id,
+            args.text,
+            followup=args.followup,
+            message_id=args.message_id,
+            by=args.by,
+        ),
+    )
+
+
+def cmd_session_close(args: argparse.Namespace) -> int:
+    return _account_admin(args, lambda c: c.close_session(args.session_id))
+
+
 def cmd_account_list(args: argparse.Namespace) -> int:
     return _account_admin(args, lambda c: c.list_accounts())
 
@@ -2008,8 +2062,50 @@ def build_parser() -> argparse.ArgumentParser:
     grant_approve.add_argument("rule_id", help="rule id from grant-pending")
     grant_reject = subcommands.add_parser("grant-reject", help="reject a pending grant")
     grant_reject.add_argument("rule_id", help="rule id from grant-pending")
+    session_create = subcommands.add_parser(
+        "session-create", help="open a conversation session on a graph or an agent"
+    )
+    session_target = session_create.add_mutually_exclusive_group(required=True)
+    session_target.add_argument("--graph", default=None, help="graph to run for each message")
+    session_target.add_argument("--agent", default=None, help="agent to send each message to")
+    session_create.add_argument(
+        "--input-key", required=True, dest="input_key", help="input key that carries the message"
+    )
+    session_create.add_argument("--deployment", default=None)
+    session_create.add_argument("--history-key", default=None, dest="history_key")
+    session_create.add_argument(
+        "--reply-key", default=None, dest="reply_key", help="agent targets only"
+    )
+    session_create.add_argument(
+        "--result-key", default=None, dest="result_key", help="graph targets only"
+    )
+    session_create.add_argument("--history-turns", type=int, default=None, dest="history_turns")
+    session_create.add_argument("--idle-close-s", type=float, default=None, dest="idle_close_s")
+    session_create.add_argument("--compactor", default=None, help="needs --compactor-template")
+    session_create.add_argument("--compactor-template", default=None, dest="compactor_template")
+    session_list = subcommands.add_parser("session-list", help="list conversation sessions")
+    session_list.add_argument("--status", default=None, help="limit to sessions in this status")
+    session_show = subcommands.add_parser("session-show", help="show a session")
+    session_send = subcommands.add_parser("session-send", help="send one message to a session")
+    session_close = subcommands.add_parser("session-close", help="close a session")
+    for command in (session_show, session_send, session_close):
+        command.add_argument("session_id")
+    session_send.add_argument("text", help="the message")
+    session_send.add_argument(
+        "--followup",
+        choices=("steer", "new_run", "ignore"),
+        default="new_run",
+        help="what to do when the session already has a running run (default: new_run)",
+    )
+    session_send.add_argument("--message-id", default=None, dest="message_id")
+    session_send.add_argument("--by", default=None, help="who is sending (an audit hint)")
     for command, handler in (
         (grant_pending, cmd_grant_pending),
+        (session_create, cmd_session_create),
+        (session_list, cmd_session_list),
+        (session_show, cmd_session_show),
+        (session_send, cmd_session_send),
+        (session_close, cmd_session_close),
         (grant_approve, cmd_grant_approve),
         (grant_reject, cmd_grant_reject),
         (invite_create, cmd_invite_create),

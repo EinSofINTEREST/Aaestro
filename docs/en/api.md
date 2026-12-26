@@ -3155,6 +3155,11 @@ applies the budget of the `caller → callee` connection in the caller's graph a
 | `GET /v1/tasks` · `GET /v1/agents/{name}/tasks` | `aaestro agent-tasks [<name>] [--deployment <id>]` |
 | `POST /v1/agents/{name}/steer` | `aaestro agent-steer <name> "<text>" [--task <ref>] [--by <who>] [--deployment <id>]` |
 | `GET /v1/agents/{name}/steers/{id}` | `aaestro agent-steer-status <name> <steer id> [--deployment <id>]` |
+| `POST /v1/sessions` | `aaestro session-create (--graph <key> \| --agent <key>) --input-key <key> [--deployment <id>] [--history-key <key>] [--reply-key <key>] [--result-key <key>] [--history-turns N] [--idle-close-s S] [--compactor <agent> --compactor-template <template>]` |
+| `GET /v1/sessions` | `aaestro session-list [--status <status>]` |
+| `GET /v1/sessions/{id}` | `aaestro session-show <id>` |
+| `POST /v1/sessions/{id}/messages` | `aaestro session-send <id> "<text>" [--followup steer\|new_run\|ignore] [--message-id <id>] [--by <who>]` |
+| `POST /v1/sessions/{id}/close` | `aaestro session-close <id>` |
 
 `run-decide` without `--gate` first reads the gate the run waits on and decides that one; `--by` defaults to
 `operator`. `aaestro run --deployment …` that is waiting for the run stops when the run becomes
@@ -3177,6 +3182,14 @@ the `agent-steer-status` command to check the outcome; an unsupported executor (
 (`ambiguous` · `replicas_unanswered`, with the candidate `tasks`) exit non-zero, the latter with a hint: resend
 with `--task <ref>` when candidates are listed, or rerun `agent-tasks` once the replicas recover when
 `replicas_unanswered` comes with an empty candidate list. `agent-steer-status` prints `record: null` with a note only when no answering replica has the record and some replicas did not answer; a record found on one answering replica is returned even if others did not answer.
+
+`session-create` puts only the flags you give into the session target; `--compactor` and
+`--compactor-template` go together (one without the other is a usage error, exit `2`, and nothing is
+sent). Every other check is the server's — a refused target comes back as the server's `VAL_002`.
+`session-send` sends `--followup new_run` unless you give another value. The session commands print
+the server's answer as is; a typed server error prints its `error_code` and exits non-zero. A session
+id that is not one path segment (`a/b`, `.`, `..`) is refused with `VAL_002` before anything is sent.
+The message text is never printed back in an error.
 
 `aaestro validate` is deliberately absent from that table: it is a **local** command that
 reads the repository directly and takes no control-plane flags. `POST /v1/validate` is the
