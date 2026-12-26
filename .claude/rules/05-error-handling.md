@@ -612,6 +612,8 @@ aaestro_memory_operations_total{space, op, status}       # op: append|read|lates
 aaestro_memory_search_duration_seconds{space}
 aaestro_memory_entries{space}                            # Gauge
 aaestro_memory_index_lag_seconds{space}
+aaestro_memory_curation_passes_total{space, status}     # 메모리 정리 회차 (#1220) — status: completed|halted|failed. 회차 시작에 세 상태 모두 0 으로 노출하지만 같은 회차의 inc 가 첫 스크레이프보다 먼저면 첫 샘플이 1 일 수 있다 (MemoryCurationHalted 가 새 시계열도 본다)
+aaestro_memory_curation_deactivations_total{space}      # 정리 회차가 비활성화한 항목 (enforce 만, 회차 시작에 0 으로 노출) — 운영자 관리 라우트의 비활성화는 세지 않는다
 
 # Circuit breaker
 aaestro_circuit_state{target}                            # Gauge: 0 closed / 1 open / 2 half
@@ -804,6 +806,22 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: "Many refused grants — a worker agent may be trying to talk the permission agent past its ceiling"
+
+      - alert: MemoryCurationHalted
+        # 새 판정 10건 이상에서 reject 비율이 0.5 를 넘어 그 회차가 아무것도 기록 · 적용하지 않고 멈췄다 — 질문 · 구간이 틀린 것이다 (#1220)
+        # 정지는 그 회차만이다 — 다음 회차는 다시 적용할 수 있다 (저장된 reject 는 비율 검사 없이). 조사 중에는 정리를 record 모드로 돌린다 — 모드는 루프 등록 단계의 설정이고 아직 호출처가 없다
+        # 회차 시작의 0 노출보다 같은 회차의 inc 가 먼저 스크레이프되면 첫 샘플이 1 이다 — increase() 가 놓치는 새 시계열도 본다 (ServiceRunHalted 와 같은 결)
+        expr: |
+          sum without (status) (
+            increase(aaestro_memory_curation_passes_total{status="halted"}[1h]) > 0
+            or (
+              aaestro_memory_curation_passes_total{status="halted"} > 0
+              unless present_over_time(aaestro_memory_curation_passes_total{status="halted"}[1h] offset 1h)
+            )
+          )
+        labels: {severity: warning}
+        annotations:
+          summary: "Memory curation on {{ $labels.space }} halted — too many rejects in one pass, check the curation question and bands"
 ```
 
 ### Dashboards

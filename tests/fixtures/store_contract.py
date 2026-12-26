@@ -42,6 +42,14 @@ QUERY_CALLS = {
     "purge": lambda store: store.purge(["a"]),
     "deactivated": lambda store: store.deactivated("local:researcher:longterm", ["a"]),
     "tombstone": lambda store: mark(store, "a", TombstoneOp.DEACTIVATE),
+    "record_judgments": lambda store: judge(store, [("a", "reject")]),
+    "judged": lambda store: store.judged("local:researcher:longterm", QUESTION, ["a"]),
+    "curation_candidates": lambda store: store.curation_candidates(
+        "local:researcher:longterm", QUESTION, exclude_kinds=[], limit=10
+    ),
+    "pending_rejects": lambda store: store.pending_rejects(
+        "local:researcher:longterm", QUESTION, exclude_kinds=[], limit=10
+    ),
 }
 """계약의 쿼리 메서드마다 드라이버에 닿는 호출 하나 — 빈 입력은 쿼리 없이 돌아오므로 쓰지 않는다."""
 
@@ -50,6 +58,27 @@ def mark(store, entry_id: str, op: TombstoneOp, *, space: str = "local:researche
     """운영자 기록 한 줄 — 계약 테스트가 쓰는 고정 사유 · 주체."""
     store.tombstone(
         space, entry_id, op=op, reason="test", decided_by="operator", at=datetime.now(UTC)
+    )
+
+
+SPACE_LOCAL = "local:researcher:longterm"
+QUESTION = "decisionsets/memory-curation@0.2.0#keep"
+"""계약 테스트의 정리 질문 ref — 버전이 다른 ref 는 다른 질문이다."""
+
+
+def judge(
+    store,
+    judgments,
+    *,
+    space: str = "local:researcher:longterm",
+    question_ref: str = QUESTION,
+):
+    """판정 묶음 하나 — ``(entry_id, band)`` 에 고정 확률을 붙인다."""
+    store.record_judgments(
+        space,
+        question_ref,
+        [(entry_id, band, 0.5) for entry_id, band in judgments],
+        at=datetime.now(UTC),
     )
 
 
@@ -423,3 +452,244 @@ def test_purge_drops_the_tombstones_with_the_entry(store):
     assert store.get(entry.entry_id) is None
     store.append(entry)
     assert store.deactivated(entry.space, [entry.entry_id]) == set()
+
+
+# --- 정리 판정 기록 (#1220) ---------------------------------------------------
+
+
+def test_judged_reports_the_ids_judged_with_that_question(store):
+    seen = store.append(make_entry(content="판정된 항목"))
+    unseen = store.append(make_entry(content="판정되지 않은 항목"))
+
+    judge(store, [(seen.entry_id, "uncertain")])
+
+    assert store.judged(seen.space, QUESTION, [seen.entry_id, unseen.entry_id]) == {seen.entry_id}
+
+
+def test_judgments_are_kept_apart_by_question_ref(store):
+    """질문 문구가 바뀐 버전은 다른 질문이다 — 옛 판정이 새 질문을 막지 않는다."""
+    entry = store.append(make_entry())
+
+    judge(store, [(entry.entry_id, "act")], question_ref="decisionsets/memory-curation@0.1.0#keep")
+
+    assert store.judged(entry.space, QUESTION, [entry.entry_id]) == set()
+
+
+def test_judged_stays_inside_the_space(store):
+    entry = store.append(make_entry())
+
+    judge(store, [(entry.entry_id, "reject")], space="local:writer:longterm")
+
+    assert store.judged(entry.space, QUESTION, [entry.entry_id]) == set()
+
+
+def test_judged_of_nothing_is_empty(store):
+    assert store.judged("local:researcher:longterm", QUESTION, []) == set()
+
+
+def test_recording_no_judgments_is_a_noop(store):
+    entry = store.append(make_entry())
+
+    store.record_judgments(entry.space, QUESTION, [], at=datetime.now(UTC))
+
+    assert store.judged(entry.space, QUESTION, [entry.entry_id]) == set()
+
+
+def test_a_judgment_batch_is_all_or_nothing(store):
+    """묶음 중 하나가 거절되면 앞의 행도 남지 않는다.
+
+    절반만 기록되면 다시 묻지 않는 항목이 생긴다.
+    """
+    first = store.append(make_entry(content="앞"))
+    second = store.append(make_entry(content="뒤"))
+
+    with pytest.raises(AaestroError) as exc_info:
+        judge(store, [(first.entry_id, "reject"), (second.entry_id, "maybe")])
+
+    assert exc_info.value.code == "MEM_002"
+    assert store.judged(first.space, QUESTION, [first.entry_id, second.entry_id]) == set()
+
+
+def test_the_first_judgment_of_an_entry_is_the_one_kept(store):
+    """겹친 회차가 같은 항목을 다시 판정하면 늦은 판정은 버린다 — 묶음의 나머지는 기록된다."""
+    first, second = store.append(make_entry(content="앞")), store.append(make_entry(content="뒤"))
+    judge(store, [(first.entry_id, "act")])
+
+    judge(store, [(first.entry_id, "reject"), (second.entry_id, "reject")])
+
+    assert store.judged(first.space, QUESTION, [first.entry_id, second.entry_id]) == {
+        first.entry_id,
+        second.entry_id,
+    }
+    assert store.pending_rejects(first.space, QUESTION, exclude_kinds=[], limit=10) == (
+        second.entry_id,
+    )
+
+
+def test_a_duplicate_does_not_hide_a_bad_band_in_the_batch(store):
+    """충돌 무시는 유일 키에만 걸린다 — 같은 묶음의 모르는 band 는 여전히 묶음 전체를 거절한다."""
+    first, second = store.append(make_entry(content="앞")), store.append(make_entry(content="뒤"))
+    judge(store, [(first.entry_id, "act")])
+
+    with pytest.raises(AaestroError):
+        judge(store, [(first.entry_id, "reject"), (second.entry_id, "maybe")])
+
+    assert store.judged(first.space, QUESTION, [second.entry_id]) == set()
+
+
+def _three_in_order(store):
+    base = datetime(2026, 1, 1, tzinfo=UTC)
+    return [
+        store.append(make_entry(content=f"항목 {i}", created_at=base + timedelta(seconds=i)))
+        for i in range(3)
+    ]
+
+
+def test_candidates_are_the_oldest_first_up_to_the_limit(store):
+    oldest, middle, _newest = _three_in_order(store)
+
+    assert store.curation_candidates(oldest.space, QUESTION, exclude_kinds=[], limit=2) == (
+        oldest,
+        middle,
+    )
+
+
+def test_candidates_break_a_time_tie_by_entry_id(store):
+    at = datetime(2026, 1, 1, tzinfo=UTC)
+    store.append(make_entry(entry_id="b", content="b", created_at=at))
+    store.append(make_entry(entry_id="a", content="a", created_at=at))
+
+    found = store.curation_candidates(SPACE_LOCAL, QUESTION, exclude_kinds=[], limit=10)
+
+    assert [e.entry_id for e in found] == ["a", "b"]
+
+
+def test_candidates_leave_out_deactivated_entries(store):
+    oldest, middle, newest = _three_in_order(store)
+    mark(store, oldest.entry_id, TombstoneOp.DEACTIVATE)
+    mark(store, middle.entry_id, TombstoneOp.DEACTIVATE)
+    mark(store, middle.entry_id, TombstoneOp.RESTORE)
+
+    found = store.curation_candidates(oldest.space, QUESTION, exclude_kinds=[], limit=10)
+
+    assert found == (middle, newest)
+
+
+def test_candidates_leave_out_entries_judged_with_that_question_only(store):
+    oldest, middle, newest = _three_in_order(store)
+    judge(store, [(oldest.entry_id, "act")])
+    judge(store, [(middle.entry_id, "act")], question_ref="decisionsets/memory-curation@0.1.0#keep")
+    judge(store, [(newest.entry_id, "act")], space="local:writer:longterm")
+
+    found = store.curation_candidates(oldest.space, QUESTION, exclude_kinds=[], limit=10)
+
+    assert found == (middle, newest)
+
+
+def test_candidates_leave_out_the_excluded_kinds(store):
+    fact = store.append(make_entry(kind=MemoryKind.FACT))
+    observation = store.append(make_entry(kind=MemoryKind.OBSERVATION))
+    store.append(make_entry(kind=MemoryKind.SUMMARY))
+
+    found = store.curation_candidates(
+        fact.space, QUESTION, exclude_kinds=[MemoryKind.FACT, MemoryKind.SUMMARY], limit=10
+    )
+
+    assert found == (observation,)
+
+
+def test_candidates_stay_inside_the_space(store):
+    store.append(make_entry(space="local:writer:longterm"))
+
+    assert store.curation_candidates(SPACE_LOCAL, QUESTION, exclude_kinds=[], limit=10) == ()
+
+
+def test_pending_rejects_are_the_unapplied_rejects_in_judgment_order(store):
+    first, second, third = _three_in_order(store)
+    judge(store, [(second.entry_id, "reject"), (third.entry_id, "act")])
+    judge(store, [(first.entry_id, "reject")])
+
+    assert store.pending_rejects(first.space, QUESTION, exclude_kinds=[], limit=10) == (
+        second.entry_id,
+        first.entry_id,
+    )
+    assert store.pending_rejects(first.space, QUESTION, exclude_kinds=[], limit=1) == (
+        second.entry_id,
+    )
+
+
+def test_pending_rejects_leave_out_other_bands_and_questions(store):
+    act, uncertain, other = _three_in_order(store)
+    judge(store, [(act.entry_id, "act"), (uncertain.entry_id, "uncertain")])
+    judge(
+        store, [(other.entry_id, "reject")], question_ref="decisionsets/memory-curation@0.1.0#keep"
+    )
+
+    assert store.pending_rejects(act.space, QUESTION, exclude_kinds=[], limit=10) == ()
+
+
+def test_pending_rejects_leave_out_entries_with_any_tombstone(store):
+    """이미 비활성화됐거나 운영자가 복원한 항목은 다시 비활성화하지 않는다."""
+    hidden, restored, pending = _three_in_order(store)
+    judge(store, [(e.entry_id, "reject") for e in (hidden, restored, pending)])
+    mark(store, hidden.entry_id, TombstoneOp.DEACTIVATE)
+    mark(store, restored.entry_id, TombstoneOp.DEACTIVATE)
+    mark(store, restored.entry_id, TombstoneOp.RESTORE)
+
+    assert store.pending_rejects(hidden.space, QUESTION, exclude_kinds=[], limit=10) == (
+        pending.entry_id,
+    )
+
+
+def test_pending_rejects_leave_out_entries_that_are_gone_or_elsewhere(store):
+    mine = store.append(make_entry())
+    foreign = store.append(make_entry(space="local:writer:longterm"))
+    judge(store, [("never-stored", "reject")])
+    # 다른 space 의 항목에 이 space 로 적힌 판정은 적용 대상이 아니다
+    judge(store, [(foreign.entry_id, "reject")])
+    # 이 space 의 항목에 다른 space 로 적힌 판정도 아니다
+    judge(store, [(mine.entry_id, "reject")], space="local:writer:longterm")
+
+    assert store.pending_rejects(mine.space, QUESTION, exclude_kinds=[], limit=10) == ()
+
+
+def test_pending_rejects_leave_out_protected_kinds_before_the_limit(store):
+    """지금 보호되는 kind 는 기록 때 보호되지 않았어도 뺀다 — 상한 자리도 차지하지 않는다."""
+    base = datetime(2026, 1, 1, tzinfo=UTC)
+    fact = store.append(make_entry(kind=MemoryKind.FACT, created_at=base))
+    observation = store.append(
+        make_entry(kind=MemoryKind.OBSERVATION, created_at=base + timedelta(seconds=1))
+    )
+    judge(store, [(fact.entry_id, "reject")])
+    judge(store, [(observation.entry_id, "reject")])
+
+    assert store.pending_rejects(
+        fact.space, QUESTION, exclude_kinds=[MemoryKind.FACT], limit=1
+    ) == (observation.entry_id,)
+    assert store.pending_rejects(fact.space, QUESTION, exclude_kinds=[], limit=1) == (
+        fact.entry_id,
+    )
+
+
+def test_pending_rejects_keep_an_entry_superseded_since(store):
+    """정정으로 대체된 항목의 reject 도 적용 대상이다."""
+    original = store.append(make_entry(content="옛 내용"))
+    judge(store, [(original.entry_id, "reject")])
+    store.append(make_entry(content="정정", supersedes=original.entry_id))
+
+    assert store.pending_rejects(original.space, QUESTION, exclude_kinds=[], limit=10) == (
+        original.entry_id,
+    )
+
+
+def test_purge_drops_the_judgments_with_the_entry(store):
+    """지운 id 의 옛 판정이 남지 않는다 — 같은 id 가 다시 쓰여도 판정된 것으로 보이지 않는다."""
+    entry = store.append(make_entry())
+    judge(store, [(entry.entry_id, "reject")])
+
+    assert store.purge([entry.entry_id]) == 1
+
+    assert store.pending_rejects(entry.space, QUESTION, exclude_kinds=[], limit=10) == ()
+    store.append(entry)
+    assert store.judged(entry.space, QUESTION, [entry.entry_id]) == set()
+    assert store.pending_rejects(entry.space, QUESTION, exclude_kinds=[], limit=10) == ()

@@ -130,7 +130,7 @@ class MemoryEntry(BaseModel):
    [03](03-protocol-integration.md) A2A Client Rules 8, `core/identifiers.py`) 을 지나야 한다 — 어기면 `VAL_002`
 5. **id 와 시각은 서비스가 발급한다** (#456): append 요청은 내용 (`kind` · `content` · `tags` ·
    `importance` · `supersedes` · `source` 의 문맥) 만 싣는다. `entry_id` (UUID4) 와 `created_at`
-   (서비스 시계 — UTC 로 정규화하고 직전 발급보다 뒤로 가지 않는다) 은 서비스가 정하고, 저장된 항목을 응답으로 돌려준다 — 정정은 그 id 로 한다.
+   (서비스 시계 — UTC 로 정규화하고 직전 발급보다 뒤로 가지 않는다) 은 서비스가 정하고 (저장소는 저장된 시각 문자열 순으로 정렬한다 — 저장소를 직접 부르는 쪽도 UTC 로 쓴다, `MemoryStore.append`), 저장된 항목을 응답으로 돌려준다 — 정정은 그 id 로 한다.
    `entry_id` 는 space 를 넘는 전역 키라, 호출자가 고르면 다른 space 의 id 존재가 응답으로 드러나고
    남이 쓸 id 를 선점할 수 있다. 요청에 `entry_id` · `created_at` · `space` · `source.agent` 를 실으면
    조용히 버리지 않고 모르는 키로 `VAL_002` 다 (받은 값은 싣지 않는다)
@@ -186,7 +186,7 @@ spec:
     budget_tokens: 2000
 ```
 
-> **구현 상태**: 위 `curation` 선언은 받는다 (스키마 · 배포 검증, #1223). 정리 루프는 아직 Memory Service 에 연결되지 않았다 — 회차 엔진은 #1220 에서 진행 중이고 루프 등록 · provider · 모드 (record | enforce) 설정은 다음 단계다 (provider · 모드는 memoryset 이 아니라 Memory Service 설정이 정한다).
+> **구현 상태**: 위 `curation` 선언은 받는다 (스키마 · 배포 검증, #1223). 정리 루프는 아직 Memory Service 에 연결되지 않았다 — 회차 엔진은 `memory/curation.py` 에 있고 아직 호출하는 곳이 없다 — 루프 등록 · provider · 모드 (record | enforce) 설정은 다음 단계다 (provider · 모드는 memoryset 이 아니라 Memory Service 설정이 정한다).
 > 옛 키 `retention` (`ttl_days` · `compaction`) 과 모르는 키는 로드에서 `MOD_003` 이다 (`extra="forbid"`). `question` 형식 위반은 로드 `MOD_003`, 해석은 배포 검증이 한다 — decisionset · 질문이 없으면 `MOD_001`, predicate 가 아니면 `MOD_003` (모든 부착 위치).
 
 ### Attachment — 스코프별 선언 위치
@@ -466,7 +466,7 @@ agentd 가 태스크 프롬프트를 구성할 때:
 2. **회차**: 항목 수가 `trigger_entries` 를 넘은 space 가 회차 대상이다. 한 회차의 비활성화는
    `max_tombstones_per_pass` 까지이고, 비활성화한 항목은 `grace_days` 가 지난 뒤에야 지운다 (그 안에 복원할 수 있다).
    기본은 기록만 하는 모드다 (provider · 모드는 Memory Service 설정)
-   > **구현 상태**: 선언은 받는다 (스키마 · 배포 검증). 정리 루프는 아직 Memory Service 에 연결되지 않았다 — 회차 엔진은 #1220, 루프 등록 · 설정은 다음 단계.
+   > **구현 상태**: 선언은 받는다 (스키마 · 배포 검증). 정리 루프는 아직 Memory Service 에 연결되지 않았다 — 엔진은 `memory/curation.py` 에 있고 아직 호출하는 곳이 없다 — 루프 등록 · provider · 모드 설정은 다음 단계다.
    > 요약 (summarize) 압축과 요약 유지보수 그래프는 제거됐다 (#1217).
 3. **Service run 필수**: 상주 그래프의 run scope 는 정리 없이는 무한 성장 —
    service 그래프가 부착하는 run scope memoryset 은 `curation` 선언 필수 (배포 검증, `MOD_003`)
@@ -507,7 +507,28 @@ aaestro_memory_entries{space}                          # Gauge
 aaestro_memory_index_lag_seconds{space}                # 인덱싱 큐 지연
 aaestro_memory_recall_injected_tokens{agent}           # Histogram — 회상을 실행해 성공한 태스크마다 1회 observe (빈 회상은 0), 프롬프트 주입량 추적. auto: false · memory 미선언 · 회상 실패는 관측하지 않아 _count 는 태스크 수가 아니다
 aaestro_memory_recall_filtered_total{agent, band}      # 회상 필터가 본 항목 — act|uncertain|reject
+aaestro_memory_curation_passes_total{space, status}    # 메모리 정리 회차 — completed|halted|failed
+aaestro_memory_curation_deactivations_total{space}     # 정리 회차가 비활성화한 항목 (enforce 만)
 ```
+
+> **구현 상태 — 메모리 정리 회차** (#1220): `memory/curation.py` `run_curation_pass` 가 한 회차다 — 판정되지 않은
+> 후보를 오래된 순으로 묶음 한 요청에 묻고 (state 는 space 설명과 항목의 kind · tags · 나이 · importance · 정정 여부 ·
+> 자르고 `defang` 을 지난 본문 — 태그도 `defang` 을 지난다, `decision_use` 는 `curation`. 본문 몫 200자로도 provider 의
+> `max_state_chars` 를 넘으면 최신 후보부터 다음 회차로 미룬다 — 하나도 들지 않으면 묻지 않고 WARN), 새 판정이 10건 이상이고 그 reject 비율이 0.5 를 넘으면 (10건 미만이면 비율을 보지 않는다) 아무것도
+> 기록 · 적용하지 않고 `halted` (ERROR, 경보 `MemoryCurationHalted`) 다. 정지는 그 회차 하나뿐이다 — 다음 회차는 후보 구성이 달라지거나 새 판정이
+> 10건 미만이면 다시 기록 · 적용하고, 이미 저장된 reject 는 결정 모델 · 비율 검사 없이 적용한다 (질문이 의심스러우면 `record` 모드로 돌린다).
+> 비율 검사가 꺼지는 경우 (알려진 한계): `max_candidates` 가 10 미만이면 `ValueError`, provider `max_questions` 가 10 미만이면 회차마다 WARN 만 남기고,
+> 큰 태그 · 본문 탓에 `max_state_chars` 에 맞추느라 후보가 10건 미만으로 준 회차도 비율을 보지 않는다 — 셋 다 회차 상한만 지킨다. 정지하지 않으면 act · uncertain · reject 를 한
+> 트랜잭션으로 기록하고, `enforce` 만 저장된 reject 를 회차 상한까지 비활성화한다 (`decided_by: curation:<question ref>`,
+> 고정 사유) — 기본 `record` 는 tombstone 을 쓰지 않는다. 적용 때 다시 보는 조건: 지금의 `keep_kinds` (기록 때 보호되지 않았어도 빼고,
+> 상한을 세기 전에 거른다), 비활성화 · 복원 기록이 하나라도 있는 항목은 빼고, 지워진 항목은 판정도 함께 지워진다. 그 사이 정정으로 대체된
+> 항목은 적용한다 (이미 검색에서 가려져 있고 정정은 그대로다). 판정은 (space, 질문 ref, 항목) 마다 하나다 — 유일 제약이라 겹친 회차
+> (프로세스 사이 포함) 의 늦은 판정은 기록 때 버리고 먼저 온 판정만 적용된다. 유일 제약이 보장하는 것은 판정이 먼저 온 하나라는 것뿐이다 —
+> 겹치면 버려진 판정도 그 회차의 band 수 · 로그 · 비율에 들어 보고가 부풀고 (stale 후보가 10건 이상이면 `halted` 가 날 수 있다), 같은 reject 를
+> 둘이 함께 적용하면 비활성화 기록과 `deactivated` · 메트릭이 두 번 센다 (상태는 맞다). 루프 등록 단계는 space 마다 회차를 직렬로 부른다. 결정 모델이 없거나 답하지 못하면 판정을 기록하지 않는다.
+> 운영자가 복원한 항목은 다시 비활성화하지 않는다. 회차 시작에 `aaestro_memory_curation_passes_total` 의 세 상태와
+> `aaestro_memory_curation_deactivations_total` 을 0 으로 노출한다. **아직 아무도 이 함수를 부르지 않는다** — Memory Service 루프 등록 ·
+> 설정 키 · memoryset 정책 연결은 후속 단계다
 
 메모리 메트릭의 `space` 라벨은 **space id** 다 (별칭이 아니다 — 별칭은 에이전트 관점의
 이름이라 서로 다른 space 가 한 시계열로 합쳐진다). space 로 해석되지 않은 접근 (미선언 별칭, 레지스트리가

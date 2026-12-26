@@ -158,6 +158,11 @@ def test_metric_contract_snapshot():
         "aaestro_memory_index_lag_seconds": {"kind": "gauge", "labels": ["space"]},
         "aaestro_memory_recall_injected_tokens": {"kind": "histogram", "labels": ["agent"]},
         "aaestro_memory_recall_filtered_total": {"kind": "counter", "labels": ["agent", "band"]},
+        "aaestro_memory_curation_passes_total": {
+            "kind": "counter",
+            "labels": ["space", "status"],
+        },
+        "aaestro_memory_curation_deactivations_total": {"kind": "counter", "labels": ["space"]},
         "aaestro_decision_calls_total": {
             "kind": "counter",
             "labels": ["agent", "provider", "model", "use", "status"],
