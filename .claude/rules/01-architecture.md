@@ -213,6 +213,7 @@
      > (에이전트를 다시 부르지 않는다). 04 Node Approval.
      > service 그래프의 게이트도 구현됐다 (#1003) — 기다리는 iteration 은 실패 연속 · idle · iteration 메트릭을
      > 움직이지 않고, approve · edit 는 그 iteration 을 마친 뒤 다음 iteration 으로, reject 는 `stopped` 다 (04 Node Approval 7).
+     > `on_reject: skip_iteration` 게이트의 반려 · 만료는 run 을 멈추지 않고 그 iteration 만 건너뛴다 (#998 — 04 Node Approval 8).
      > `approval_timeout_s` 의 만료도 구현됐다 (#1004) — control plane 의 주기 태스크가 마감이 지난 게이트를 `timeout`
      > (`decided_by: system:timeout`) 으로 닫고 run 은 `stopped` 다 (조건부 갱신이라 사람의 결정과 겹쳐도 하나만 이긴다,
      > 04 Node Approval 6). Web UI 의 승인 · 수정 · 반려도 구현됐다 (#1005 — Run 탭의 승인 게이트 패널)

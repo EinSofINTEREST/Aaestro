@@ -164,6 +164,10 @@ Service run 이 활성인데 30분간 진행이 없다.
    입력이 실제로 없는 경우이며 **설계대로 동작 중**이다.
 2. 입력이 있는데도 멈춰 있다면 watcher 노드가 조용히 실패하고 있을 가능성이 높다.
    iteration 로그(`iteration` 필드)를 읽고 `is_idle` 판정이 항상 참이 아닌지 확인한다.
+3. `on_reject: skip_iteration` 게이트가 건너뛴 iteration 도 진행으로 세므로, 모든 iteration 이 반려 · 만료되는 동안에는
+   이 알림이 울리지 않는다. `increase(aaestro_service_iterations_total{status="skipped"}[1h])` 를
+   `aaestro_approval_decisions_total{verdict=~"reject|timeout"}` 와 함께 본다 — `completed` 없이 skipped 만 계속 오르는
+   그래프는 아무도 승인하지 않는 게이트에서 기다리는 중이다.
 
 ### AccessRegistryUnreachable
 

@@ -288,6 +288,7 @@ RICH_MISSION_GRAPH: dict[str, Any] = {
                 "agent": "agents/rich-agent@0.3.0",
                 "approval": "before",
                 "approval_timeout_s": 3600,
+                "on_reject": "stop",  # skip_iteration 은 service 만이다 (#998)
             }
         ],
         "edges": [{"from": "START", "to": "publisher"}, {"from": "publisher", "to": "END"}],

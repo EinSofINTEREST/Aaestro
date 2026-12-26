@@ -169,6 +169,11 @@ A service run is active but has made no progress for 30 minutes.
    **working as designed** if there is genuinely no input.
 2. If input exists, the watcher node is likely failing silently. Read the iteration logs
    (`iteration` field) and confirm the `is_idle` predicate is not always true.
+3. Iterations skipped by an `on_reject: skip_iteration` gate count as progress, so this alert stays quiet
+   while every iteration is being rejected or expiring. Watch
+   `increase(aaestro_service_iterations_total{status="skipped"}[1h])` next to
+   `aaestro_approval_decisions_total{verdict=~"reject|timeout"}`: a graph whose skipped count keeps rising
+   with no `completed` is waiting on a gate nobody approves.
 
 ### AccessRegistryUnreachable
 
