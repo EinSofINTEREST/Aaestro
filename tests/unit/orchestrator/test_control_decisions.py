@@ -11,15 +11,21 @@ from structlog.testing import capture_logs
 
 from aaestro.core.errors import ErrorCode
 from aaestro.orchestrator import control as control_module
+from aaestro.orchestrator import run as run_module
 from aaestro.orchestrator.control import GATE_PREVIEW_CHARS, _gate_state, create_app
 from tests.unit.orchestrator.test_approval_gate import (
     durable_saver,
     gated_mission,
+    metrics,
     parked,
     parked_after,
     process,
     settle,
 )
+from tests.unit.orchestrator.test_service_approval import FeedRuntime
+from tests.unit.orchestrator.test_service_approval import parked as parked_service
+from tests.unit.orchestrator.test_service_approval import settle as settle_service
+from tests.unit.orchestrator.test_service_skip_iteration import skipping_service
 
 
 @pytest.fixture(autouse=True)
@@ -143,6 +149,39 @@ async def test_reject_reports_stopped(tmp_path):
 
     assert response.status_code == 202 and response.json()["status"] == "stopped"
     assert runs.store.get(run_id).status == "stopped"
+
+
+@pytest.mark.parametrize(
+    ("on_reject", "verdict", "status"),
+    [
+        ("skip_iteration", "reject", "running"),  # 회차만 건너뛰고 run 은 이어진다 (#998)
+        ("stop", "reject", "stopped"),
+        ("skip_iteration", "approve", "running"),
+    ],
+)
+async def test_a_service_decision_reports_whether_the_run_goes_on(
+    tmp_path, monkeypatch, on_reject, verdict, status
+):
+    async def no_wait(_delay: float) -> None:
+        return None
+
+    # 결정이 이어 가는 구동은 sleep 을 주입받지 않는다 — 건너뛴 뒤 backoff 를 실제로 기다리지 않게
+    monkeypatch.setattr(run_module, "_no_sleep", no_wait)
+    runs, run_id = await parked_service(
+        tmp_path, FeedRuntime(), metrics(), topology=skipping_service(on_reject=on_reject)
+    )
+    app = create_app(runs.store, runs=runs)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://cp"
+    ) as client:
+        gate_id = runs.store.get(run_id).gate.gate_id
+        response = await client.post(
+            f"/v1/runs/{run_id}/decisions", json=decision(gate_id, verdict=verdict)
+        )
+        await settle_service(runs)
+
+    assert response.status_code == 202
+    assert response.json()["verdict"] == verdict and response.json()["status"] == status
 
 
 async def test_unknown_run_is_404(tmp_path):

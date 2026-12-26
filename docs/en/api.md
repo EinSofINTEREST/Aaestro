@@ -1456,6 +1456,12 @@ same conditional update as a human decision, so when a person decides at the sam
 share the run store, only one decision is recorded; a person who loses gets `409` `GRAPH_006`. A gate can close about
 one sweep period (15 seconds) after its deadline, and later than that when a sweep fails. A gate without `approval_timeout_s` never expires.
 
+A service gate declared with `on_reject: skip_iteration` does not stop the run on `reject` or expiry: the decision is
+recorded the same way (marked `skipped` in the history), the run stays `running` and goes on to the next iteration
+from the skipped iteration's start input, counted once as `aaestro_service_iterations_total{status="skipped"}`. A
+reject on such a gate takes a run slot first and is `GRAPH_001` with nothing recorded when none is free; an expiry
+that finds no slot leaves the gate open and is retried on the next sweep ([modules](modules.md#node-approval)).
+
 ### `POST /v1/runs/{run_id}/steer`
 
 Redirects the task a run is executing **without discarding the work done so far**. Cancelling

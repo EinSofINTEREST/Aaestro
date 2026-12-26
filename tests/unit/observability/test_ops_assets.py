@@ -383,6 +383,7 @@ def emitted_status_values() -> set[str]:
         agent_telemetry.STATUS_CANCELED,
         orchestrator_telemetry.STATUS_COMPLETED,
         orchestrator_telemetry.STATUS_FAILED,
+        orchestrator_telemetry.STATUS_SKIPPED,
         # release 가 받는 종료 상태만 라벨이 된다 — running/draining 은 진행 상태,
         # waiting_human 은 suspend 가 runs_total 에 세지 않는 대기 상태다
         *(
