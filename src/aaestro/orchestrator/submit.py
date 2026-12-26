@@ -741,6 +741,7 @@ class RunSubmitter:
         submitted_by: str = "operator",
         session_id: str = "",
         skipped: bool = False,
+        skip_streak: int = 0,
     ) -> RunHandle:
         """Start a service graph's perpetual loop.
 
@@ -774,8 +775,9 @@ class RunSubmitter:
                 (``continue_service``).
             submitted_by: run 을 제출한 쪽 (``operator`` | ``channel``, #1080) — 새 기록에만 남는다.
             session_id: run 을 낳은 대화 세션 (#1163) — 새 기록에만 남는다.
-            skipped: 앞 회차를 승인 게이트의 반려 · 만료로 건너뛰었다 — 첫 회차 전에 idle backoff 를
-                한 단계 올린다 (#998, ``continue_service`` 전용).
+            skipped: 앞 회차를 승인 게이트의 반려 · 만료로 건너뛰었다 — 첫 회차 전에 연속 건너뛰기
+                수만큼 올린 단계로 쉰다 (#998, 결정 뒤 이어가기와 그 재개).
+            skip_streak: 이어받는 연속 건너뛰기 수 (``RunRecord.skip_streak``, #998).
 
         Returns:
             The run handle — drain 요청과 상태 조회 창구입니다.
@@ -808,6 +810,7 @@ class RunSubmitter:
             announced=announced,
             reservation=reservation,
             failure_streak=failure_streak,
+            skip_streak=skip_streak,
             submitted_by=submitted_by,
             session_id=session_id,
         )
@@ -941,6 +944,7 @@ class RunSubmitter:
                 submitted_by=previous.submitted_by,
                 session_id=previous.session_id,
                 skipped=command is None,
+                skip_streak=previous.skip_streak,
             )
         except BaseException:
             self._let_go(topology, previous.run_id, previous.lease_until)
@@ -1068,7 +1072,11 @@ class RunSubmitter:
             state, pending_boundary, next_iteration = await self._resume_point(topology, previous)
             # 결정이 기록된 뒤 구동이 끊긴 run — 게이트에서 멈춘 회차를 이어 같은 게이트를 다시
             # 묻는다 (mission 의 재개와 같다). 다음 회차로 넘기면 승인 없이 그 노드를 건너뛴다
-            parked = await self._parked_iteration(topology, previous) if orphaned else None
+            waited = await self._parked_iteration(topology, previous) if orphaned else None
+        # 기록의 회차보다 앞에서 멈춘 thread 는 건너뛴 회차다 — 건너뛰는 결정이 기록을 다음 회차로
+        # 옮겼다 (#998). 그 회차는 실패한 회차처럼 다음 회차에서 잇고, 이어가기와 같이 쉰다
+        skipped = waited is not None and waited < previous.iteration
+        parked = None if skipped else waited
         if previous.lease_lost:
             raise run_refused(run_id, topology.metadata.name)
         return await self.start_service(
@@ -1091,6 +1099,8 @@ class RunSubmitter:
             submitted_by=previous.submitted_by,
             session_id=previous.session_id,
             lease_until=previous.lease_until if orphaned else 0.0,
+            skipped=skipped,
+            skip_streak=previous.skip_streak,
             # 죽은 소유자가 진행 중이던 iteration 을 잇는다면 그 (출처, 시도) 로 — 같은 task_id 라
             # 그 실행에 합류한다 (#743). 끝난 iteration 의 출력에서 잇는 것은 새 입력이다
             origin=(
@@ -1103,8 +1113,7 @@ class RunSubmitter:
     async def _parked_iteration(self, topology: GraphTopology, previous: RunHandle) -> int | None:
         """이 run 의 가장 최근 회차가 승인 게이트에서 멈춰 있으면 그 회차 — 아니면 None (#1003).
 
-        기록의 회차보다 앞에서 멈춘 thread 는 건너뛴 회차다 (#998) — 건너뛰는 결정이 기록을 다음
-        회차로 옮겼다. 그 회차는 실패한 회차처럼 다음 회차에서 잇는다 (`_resume_point`).
+        기록의 회차보다 앞이면 건너뛴 회차다 (#998) — 부르는 쪽 (`_continue`) 이 가른다.
         """
         graph = build_graph(topology, self.runtime, checkpointer=self.checkpointer)
         with merging_state(topology.metadata.name, previous.run_id):
@@ -1117,7 +1126,7 @@ class RunSubmitter:
                 return None
             newest = _thread_config(iteration_thread(previous.run_id, last - 1))
             snapshot = await graph.aget_state(newest)
-        return last - 1 if snapshot.interrupts and last > previous.iteration else None
+        return last - 1 if snapshot.interrupts else None
 
     async def _iteration_state(
         self, topology: GraphTopology, previous: RunHandle

@@ -831,8 +831,10 @@ nodes:
   계속된다. 결정 API · 판정 (`reject` · `timeout`) · 감사 로그 · `aaestro_approval_decisions_total` 은 그대로이고 이력 행에
   `skipped` 표시가 붙는다. 사람의 반려도 기록하기 전에 슬롯을 잡는다 (없으면 `GRAPH_001`, 기록 없음). 기록은 `running` 으로
   남고 회차는 N+1, 입력 시도는 하나 오른다 — 다음 iteration 은 회차 N 의 시작 입력에서 시작하고 (노드 출력과 보류된 `after`
-  출력은 버린다) 건너뛴 iteration 의 완료된 태스크에 합류하지 않는다. 그 iteration 전에 idle backoff 를 한 단계 올린다
-  (작업을 찾으면 평소처럼 처음 단계로). `aaestro_service_iterations_total{status="skipped"}` 가 한 번 세고, 실패 연속은
+  출력은 버린다) 건너뛴 iteration 의 완료된 태스크에 합류하지 않는다. 같은 갱신이 run 의 연속 건너뛰기 수를 하나 올리고,
+  그 iteration 전에 `idle.delay_for(skip_streak - 1)` 만큼 쉰다 — 연속해 건너뛸수록 한 단계씩 길어지고 (min, 그 2배, …)
+  idle 최대값에서 멈춘다. 건너뛴 뒤 구동이 끊겨 재개로 잇는 run 도 같은 만큼 쉰다. iteration 이 끝까지 가면 연속 수는 0 으로
+  돌아가고 (그 뒤 idle backoff 는 평소처럼), 실패한 iteration 은 연속 수를 그대로 둔다 — 실패 연속과 따로 센다. `aaestro_service_iterations_total{status="skipped"}` 가 한 번 세고, 실패 연속은
   오르지도 초기화되지도 않으며 run 은 끝난 것으로 세지 않는다. 결정 뒤 구동 시작이 실패하면 기록은 임대를 놓은 `running`
   으로 남고, 재개는 같은 게이트를 다시 묻지 않고 다음 iteration 으로 간다 (`approve` · `edit` 와 다르다). 건너뛰기가 이긴 뒤
   다음 iteration 전에 drain 을 보면 run 은 멈춘다 — 마저 돌릴 승인된 iteration 이 없다. 기다리는 중의 drain 은 그대로

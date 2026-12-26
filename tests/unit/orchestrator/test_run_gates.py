@@ -247,7 +247,7 @@ def test_a_decision_on_a_gate_that_is_not_pending_fails(store, case):
 @pytest.mark.parametrize("kind", ["reject", "timeout"])
 def test_a_skipping_decision_keeps_the_run_and_moves_it_to_the_next_try(store, kind):
     """#998 — 건너뛰기는 run 을 잇고 기록을 다음 회차 · 같은 입력의 다음 시도로 옮긴다."""
-    running(store, mode="service", iteration=4, origin_iteration=3, origin_attempt=1)
+    running(store, mode="service", iteration=4, origin_iteration=3, origin_attempt=1, skip_streak=2)
     store.park("run-1", OWNER, gate())
     decision = verdict(kind, skipped=True)
 
@@ -256,8 +256,22 @@ def test_a_skipping_decision_keeps_the_run_and_moves_it_to_the_next_try(store, k
     record = store.get("run-1")
     assert (record.status, record.owner, record.lease_until) == ("running", "proc-b", LATER)
     assert (record.iteration, record.origin_iteration, record.origin_attempt) == (5, 3, 2)
+    # 연속 건너뛰기도 같은 연산에서 오른다 — 다음 대기 단계다
+    assert record.skip_streak == 3
     [entry] = store.decisions("run-1")
     assert entry.decision == decision and entry.decision.skipped
+
+
+def test_the_skip_streak_is_kept_by_the_owner_updates(store):
+    """#998 — 구동의 갱신 (upsert) 이 연속 건너뛰기를 남기고, 0 으로 되돌린 값도 남긴다."""
+    running(store, mode="service", skip_streak=2)
+    assert store.get("run-1").skip_streak == 2
+
+    reset = RunRecord(
+        run_id="run-1", graph="g", mode="service", status="running", owner=OWNER, iteration=1
+    )
+    assert store.upsert(reset)
+    assert store.get("run-1").skip_streak == 0
 
 
 def test_a_reject_that_does_not_skip_stops_the_run_where_it_waited(store):

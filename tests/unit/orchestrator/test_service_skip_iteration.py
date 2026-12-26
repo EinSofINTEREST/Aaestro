@@ -220,6 +220,58 @@ async def test_a_skip_raises_the_backoff_one_step_and_found_work_resets_it(
     assert delays == expected
 
 
+async def rejects(runs: RunService, run_id: str, times: int) -> None:
+    for _ in range(times):
+        await reject(runs, run_id)
+
+
+async def test_each_skip_in_a_row_waits_one_step_longer(tmp_path, slept):
+    runs, run_id = await parked(tmp_path, FeedRuntime(), metrics(), topology=skipping_service())
+
+    await rejects(runs, run_id, 3)
+
+    assert slept == [MIN_DELAY_S, 2 * MIN_DELAY_S, 4 * MIN_DELAY_S]
+    record = runs.store.get(run_id)
+    assert record.status == WAITING_HUMAN and record.skip_streak == 3
+
+
+async def test_the_skip_wait_stops_at_the_idle_ceiling(tmp_path, slept):
+    runs, run_id = await parked(tmp_path, FeedRuntime(), metrics(), topology=skipping_service())
+
+    await rejects(runs, run_id, 7)
+
+    # make_service 의 idle: min 30 · max 600 — 30 · 60 · 120 · 240 · 480 다음은 600 에 머문다
+    assert slept == [30.0, 60.0, 120.0, 240.0, 480.0, 600.0, 600.0]
+
+
+async def test_a_finished_iteration_resets_the_skip_step(tmp_path, slept):
+    runtime = FeedRuntime()
+    runs, run_id = await parked(tmp_path, runtime, metrics(), topology=skipping_service())
+    await rejects(runs, run_id, 2)
+
+    await runs.decide(run_id, runs.store.get(run_id).gate.gate_id, "approve", by="alice")
+    await settle(runs)
+    assert runs.store.get(run_id).skip_streak == 0
+    await reject(runs, run_id)
+
+    assert "notifier" in runtime.calls
+    assert slept == [MIN_DELAY_S, 2 * MIN_DELAY_S, MIN_DELAY_S]
+
+
+async def test_a_failed_iteration_keeps_the_skip_step(tmp_path, slept):
+    runtime = FeedRuntime()
+    runs, run_id = await parked(tmp_path, runtime, metrics(), topology=skipping_service())
+    await reject(runs, run_id)
+    runtime.failing.append("watcher")
+
+    await reject(runs, run_id)  # 다음 회차가 한 번 실패한 뒤 다시 게이트에서 멈춘다
+    record = runs.store.get(run_id)
+    assert record.failure_streak == 1 and record.skip_streak == 2
+    await reject(runs, run_id)
+
+    assert slept == [MIN_DELAY_S, 2 * MIN_DELAY_S, 4 * MIN_DELAY_S]
+
+
 # --- 만료 -------------------------------------------------------------------------
 
 
@@ -459,6 +511,37 @@ async def test_an_expiry_follows_what_the_gate_was_parked_with(tmp_path, parked_
 
 
 # --- 재개 · drain -------------------------------------------------------------------
+
+
+async def test_a_skip_whose_continuation_dies_keeps_the_backoff_step_on_resume(
+    tmp_path, slept, monkeypatch
+):
+    runtime = FeedRuntime()
+    runs, run_id = await parked(tmp_path, runtime, metrics(), topology=skipping_service())
+    await reject(runs, run_id)
+
+    async def dies(*args: Any, **kwargs: Any) -> None:
+        return None  # 두 번째 건너뛰기를 기록한 뒤 구동을 띄우기 전에 죽었다
+
+    monkeypatch.setattr(runs.submitter, "continue_service", dies)
+    await runs.decide(run_id, runs.store.get(run_id).gate.gate_id, "reject", by="alice")
+    assert runs.store.get(run_id).skip_streak == 2
+
+    later = RunLease(owner="proc-b", clock=lambda: time.time() + 3_600)
+    other = process(
+        str(tmp_path / "runs.db"),
+        FeedRuntime(),
+        metrics(),
+        saver=runs.submitter.checkpointer,
+        topology=skipping_service(),
+        lease=later,
+    )
+    await other.resume(run_id)
+    await settle(other)
+
+    # 재개도 이어가기와 같은 단계로 쉰다 — 두 번째 건너뛰기라 2배
+    assert slept == [MIN_DELAY_S, 2 * MIN_DELAY_S]
+    assert other.store.get(run_id).status == WAITING_HUMAN
 
 
 async def test_a_skip_whose_continuation_dies_is_resumed_at_the_next_iteration(

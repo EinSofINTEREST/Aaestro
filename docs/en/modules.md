@@ -924,7 +924,11 @@ nodes:
   before it records anything (`GRAPH_001` and nothing recorded when there is none). The record stays `running`, the
   iteration number moves to N+1 and the input attempt goes up by one: the next iteration starts from iteration N's
   start input (node outputs and the held `after` output are dropped) and does not join the skipped iteration's
-  completed tasks. Idle backoff goes up one step before that iteration (work found resets it as usual).
+  completed tasks. The same update adds one to the run's skip streak, and the run waits
+  `idle.delay_for(skip_streak - 1)` before that iteration: each skip in a row waits one step longer (min, then
+  twice that, and so on), stopping at the idle maximum. A resumed run whose drive stopped after a skip waits the same.
+  An iteration that finishes resets the streak (later idle backoff works as usual); a failed iteration leaves it as
+  it is — it is counted apart from the failure streak.
   `aaestro_service_iterations_total{status="skipped"}` counts the skip once; the failure streak neither grows nor
   resets, and the run is not counted as finished. If the drive fails to start after the decision, the record stays
   `running` with the lease released and resuming it goes on to the next iteration instead of asking the same gate

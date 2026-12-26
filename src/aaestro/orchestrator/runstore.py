@@ -134,6 +134,8 @@ _ADDED_COLUMNS: dict[str, tuple[str, Any]] = {
     "submitted_by": ("TEXT NOT NULL DEFAULT 'operator'", "operator"),
     # 세션 없이 제출된 run (#1163)
     "session_id": ("TEXT NOT NULL DEFAULT ''", ""),
+    # 회차 건너뛰기가 없던 시절의 run 은 건너뛴 적이 없다 (#998)
+    "skip_streak": ("INTEGER NOT NULL DEFAULT 0", 0),
 }
 """첫 스키마 이후 더해진 컬럼 — 이름 → (선언, 그 기본값). `_migrate` 가 옛 DB 에 선언을 채우고,
 읽기 전용 저장소는 마이그레이션 없이 옛 DB 를 기본값으로 읽는다. 새로 더할 때 여기에도 적는다."""
@@ -261,6 +263,9 @@ class RunRecord:
     status: str
     iteration: int = 0
     failure_streak: int = 0
+    skip_streak: int = 0
+    """service: 승인 게이트의 반려 · 만료로 연속해 건너뛴 회차 수 (#998) — 건너뛰는 ``decide`` 가
+    올리고 회차가 끝까지 가면 0 이다. 실패한 회차는 바꾸지 않는다. 건너뛴 뒤의 대기 단계다."""
     drain: bool = False
     updated_at: str = ""
     model_overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -795,6 +800,7 @@ class InMemoryRunStore:
                     # 건너뛴 회차의 다음 회차 · 같은 입력의 다음 시도 — 결정과 한 연산이다
                     "iteration": existing.iteration + step,
                     "origin_attempt": existing.origin_attempt + step,
+                    "skip_streak": existing.skip_streak + step,
                     # 거절 쪽도 소유자를 바꾼다 — 옛 소유자의 갱신이 끝난 run 을 되살리지 않게
                     "owner": owner,
                     "lease_until": lease_until if resumed else 0.0,
@@ -917,15 +923,16 @@ class SqliteRunStore:
                                   memory_spaces, agents, transitions, owner, lease_until,
                                   epoch, origin_iteration, origin_attempt, nonce,
                                   deployment_id, forked_from, pending_gate, pending,
-                                  graph_version, submitted_by, session_id)
+                                  graph_version, submitted_by, session_id, skip_streak)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0,
-                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(run_id) DO UPDATE SET
                     -- 오른쪽은 갱신 전 행을 읽는다 — status 가 바뀐 갱신만 센다
                     transitions = runs.transitions + (runs.status <> excluded.status),
                     status = excluded.status,
                     iteration = excluded.iteration,
                     failure_streak = excluded.failure_streak,
+                    skip_streak = excluded.skip_streak,
                     -- epoch 는 갱신하지 않는다 — reopen 만 올린다 (#743)
                     origin_iteration = excluded.origin_iteration,
                     origin_attempt = excluded.origin_attempt,
@@ -982,9 +989,9 @@ class SqliteRunStore:
                                       memory_spaces, agents, transitions, owner, lease_until,
                                       epoch, origin_iteration, origin_attempt, nonce,
                                       deployment_id, forked_from, pending_gate, pending,
-                                  graph_version, submitted_by, session_id)
+                                  graph_version, submitted_by, session_id, skip_streak)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0,
-                            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(run_id) DO NOTHING
                     """,
                         _row(record),
@@ -1243,6 +1250,7 @@ class SqliteRunStore:
             UPDATE runs SET status = ?, owner = ?, lease_until = ?,
                             pending_gate = '', pending = '{}',
                             iteration = iteration + ?, origin_attempt = origin_attempt + ?,
+                            skip_streak = skip_streak + ?,
                             transitions = transitions + 1, updated_at = ?
             WHERE run_id = ? AND status = ? AND pending_gate = ?
             """,
@@ -1251,6 +1259,7 @@ class SqliteRunStore:
                 # 거절 쪽도 소유자를 바꾼다 — 옛 소유자의 갱신이 끝난 run 을 못 살리게
                 owner,
                 lease_until if resumed else 0.0,
+                step,
                 step,
                 step,
                 _now(),
@@ -1405,6 +1414,7 @@ def _row(record: RunRecord) -> tuple[Any, ...]:
         record.graph_version,
         record.submitted_by,
         record.session_id,
+        record.skip_streak,
     )
 
 
@@ -1472,6 +1482,7 @@ def _record(row: sqlite3.Row) -> RunRecord:
         error_retryable=bool(_expect(column("error_retryable"), int)),
         submitted_by=_expect(column("submitted_by"), str),
         session_id=_expect(column("session_id"), str),
+        skip_streak=_expect(column("skip_streak"), int),
     )
 
 

@@ -81,6 +81,8 @@ class RunHandle:
     status: RunStatus = RunStatus.RUNNING
     iteration: int = 0
     failure_streak: int = 0
+    skip_streak: int = 0
+    """연속해 건너뛴 회차 수 (#998, ``RunRecord.skip_streak``) — 건너뛴 뒤의 대기 단계다."""
     state: dict[str, Any] = field(default_factory=dict)
     error: AaestroError | None = None
     lease_lost: bool = False
@@ -455,6 +457,7 @@ class RunManager:
             status=str(handle.status),
             iteration=handle.iteration,
             failure_streak=handle.failure_streak,
+            skip_streak=handle.skip_streak,
             drain=handle.drain_requested,
             owner=self.lease.owner,
             lease_until=handle.lease_until,
@@ -555,6 +558,7 @@ class RunManager:
         origin: tuple[int, int] | None = None,
         reservation: SlotReservation | None = None,
         failure_streak: int = 0,
+        skip_streak: int = 0,
         submitted_by: str = "operator",
         session_id: str = "",
     ) -> RunHandle:
@@ -581,6 +585,7 @@ class RunManager:
                 것으로 남는다.
             failure_streak: 이어받는 service iteration 연속 실패 수 — 임대 만료로 가져간 재개와
                 승인 결정 뒤 재개 (#1003 · #1045) 가 기록의 값을 넘긴다.
+            skip_streak: 이어받는 연속 건너뛰기 수 (#998) — 이어가기 · 재개가 기록의 값을 넘긴다.
             submitted_by: run 을 제출한 쪽 (``operator`` | ``channel``, #1080) — 새 기록에만 남는다.
             session_id: run 을 낳은 대화 세션 (#1163) — 새 기록에만 남는다. 빈 값은 세션 없음.
 
@@ -609,6 +614,7 @@ class RunManager:
             lease_until=lease_until,
             iteration=iteration,
             failure_streak=failure_streak,
+            skip_streak=skip_streak,
             submitted_by=submitted_by,
             session_id=session_id,
         )
@@ -728,6 +734,7 @@ class RunManager:
             status=RunStatus(record.status),
             iteration=record.iteration,
             failure_streak=record.failure_streak,
+            skip_streak=record.skip_streak,
             epoch=record.epoch,
             origin_iteration=record.origin_iteration,
             origin_attempt=record.origin_attempt,
@@ -949,6 +956,7 @@ class ServiceRunner:
                 status=str(handle.status),
                 iteration=handle.iteration,
                 failure_streak=handle.failure_streak,
+                skip_streak=handle.skip_streak,
                 drain=handle.drain_requested,
                 owner=self._lease.owner if self._lease is not None else "",
                 origin_iteration=handle.origin_iteration,
@@ -1046,8 +1054,9 @@ class ServiceRunner:
             command: 첫 iteration 에 넘길 승인 결정 (``Command(resume=...)``) — 대기한 iteration 의
                 thread 를 게이트 노드부터 잇는다 (#1003). ``initial_state`` 는 그 iteration 이
                 실패하면 재시도할 입력이다.
-            skipped: 앞 회차를 승인 게이트의 반려 · 만료로 건너뛰었다 (#998) — 첫 회차 전에 idle
-                backoff 를 한 단계 올린다. 그 뒤 작업을 찾은 회차는 평소처럼 backoff 를 되돌린다.
+            skipped: 앞 회차를 승인 게이트의 반려 · 만료로 건너뛰었다 (#998) — 첫 회차 전에
+                ``idle.delay_for(skip_streak - 1)`` 만큼 쉰다. 그 뒤 작업을 찾은 회차는 평소처럼
+                backoff 를 되돌린다.
 
         Returns:
             The same handle, with terminal status recorded — 승인 게이트에서 멈췄으면
@@ -1183,8 +1192,9 @@ class ServiceRunner:
         origin = (handle.origin_iteration, handle.origin_attempt)
         if skipped:
             # 건너뛴 회차 뒤 — 같은 입력으로 같은 게이트를 곧바로 다시 묻지 않게 쉰다 (#998).
-            # drain 은 쉰 뒤 첫 경계가 본다: 건너뛰기에는 마저 돌릴 승인된 회차가 없다
-            idle_streak = await self._back_off(idle_streak)
+            # 연속해 건너뛸수록 한 단계씩 길게 (min → 2배 → … → max). drain 은 쉰 뒤 첫 경계가
+            # 본다: 건너뛰기에는 마저 돌릴 승인된 회차가 없다
+            idle_streak = await self._back_off(max(handle.skip_streak, 1) - 1)
 
         # 결정 뒤 이어가기 (command) 는 승인된 회차를 drain 과 무관하게 끝낸다 — 시작 전에
         # drain 을 보고 빠지면 stopped service run 은 재개할 수 없어 그 결정이 사라진다
@@ -1241,6 +1251,7 @@ class ServiceRunner:
             boundary = handle.iteration - 1  # _iterate 가 이미 카운터를 올렸다
             origin = (boundary, 0)
             handle.failure_streak = 0
+            handle.skip_streak = 0  # 끝까지 간 회차 — 다음 건너뛰기는 다시 첫 단계다
             self._record_iteration(STATUS_COMPLETED)
             self._publish_or_log(handle)
             idle_streak = await self._apply_idle_policy(state, idle_streak, is_idle)
