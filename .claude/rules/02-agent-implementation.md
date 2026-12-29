@@ -171,6 +171,7 @@ spec:
     # fallbacks: [{provider: anthropic, name: claude-haiku-4-5, on: [rate_limit, server_error]}]
     # retry: {rate_limit: {start_s: 10, attempts: 5}}
     # circuit: {max_failures: 5, reset_s: 60}
+    # context: {window_tokens: 200000, compact_at: 0.8, compaction: true, on_overflow: compact_first}   # 대화 컴팩션 — Loop Rules 12
 
   promptset:
     ref: promptsets/researcher@0.1.0
@@ -258,12 +259,14 @@ spec:
    프록시가 없으면 거절 대신 경고하며 원래 경로로 돈다 (#713),
    그 provider 의 `locales` 가 붙인 decisionset 의 `locale` 을 지원해야 한다 (`MOD_003`). `model` 도 필수다.
    provider 자격증명은 env 에 없다 — 프록시가 주입한다 (Secrets Injection)
-9. **Model Resilience Declaration**: `spec.model` 의 `fallbacks` / `retry` / `circuit` 은 전부
-   선택이며 생략하면 기존 동작이다. `fallbacks[].on` 은 `rate_limit` / `server_error` /
+9. **Model Resilience Declaration**: `spec.model` 의 `fallbacks` / `retry` / `circuit` / `context` 는 전부
+   선택이다 (`context` 는 선언이 없어도 기본값으로 켜진다 — Loop Rules 12, 나머지는 생략하면 기존 동작). `fallbacks[].on` 은 `rate_limit` / `server_error` /
    `context_overflow` 중에서 비어 있지 않게 선언하고, fallback 의 (provider, name) 은 primary 및
    다른 fallback 과 달라야 한다. 모르는 키는 거부된다. 해석은 가까운 쪽이 이긴다 —
    manifest → 그래프 노드 `model` → 배포 요청 `model_overrides` 순으로 덮고, override 는 부분
-   선언이며 명시한 빈 값 · null 은 아래 계층 값을 지운다 (`provider` 를 적으면 `name` 도 적는다).
+   선언이며 명시한 빈 값 · null 은 아래 계층 값을 지운다 (`provider` 를 적으면 `name` 도 적는다). `context` 는 하나의 선언이라 override 가 필드별로 합쳐지지 않고
+   **통째로 교체** 된다 (`retry` · `circuit` 과 같다 — 노드가 `on_overflow` 만 적으면 `window_tokens` 등 나머지는
+   기본값으로 돌아가고, null 도 기본값이다. 노드 · 배포에서는 필요한 필드를 모두 적는다).
    노드 · 배포 override 는 manifest 가 선언한 provider 집합 안에서만 provider 를 바꾼다 — 모델
    판정 (`model`, 01 Access Control) 기본값이 manifest 에서 도출된다. 배포 검증은 모르는 provider 와
    `runtime.egress_proxy.providers` 에 없는 provider 를 `VAL_002` 로 거절한다.
@@ -647,6 +650,37 @@ async def execute(self, task: TaskRequest) -> TaskResult:
    `tool`, `original_chars`, `limit`, 값은 싣지 않는다) 을 남긴다. 한 결과가 컨텍스트와 비용을 통째로
    차지하지 않게 하는 상한이다 — 큰 산출물은 artifact 참조로 (Output Discipline)
 11. **Truncated Response**: 모델 응답이 출력 토큰 상한에서 끊기면 (`max_tokens` / `length`) 최종 답이든 tool 호출이든 실행하지 않고 `LLM_004` 로 실패시킨다 — 잘린 산출물이 state 로 병합되지 않는다
+12. **Conversation Compaction**: 기본 실행기는 대화가 모델 컨텍스트 창에 닿기 전에 줄인다 (#1219). 오케스트레이터의
+    state 압축 (04 State Compaction) · 메모리 compaction (09) 과는 다른 기능이다 — 이쪽은 한 태스크의 tool loop 안 대화만 다룬다.
+    - **선언**: `spec.model.context` — `window_tokens` (양의 정수, 기본 200000), `compact_at` (0 초과 1 이하, 기본 0.8 — 임계는
+      `int(창 × 비율)`), `compaction` (불리언, 기본 `true` — 선언이 없어도 켜진다), `on_overflow` (`compact_first` 기본 |
+      `fallback_first`). 모르는 키는 거부된다. 체인 (primary + fallback) 전체에 하나이고, 해석된 값은 태스크 시작 때 고정된다
+      (Manifest Rules 9 — override 는 통째 교체).
+    - **임계 컴팩션**: 턴 경계 (다음 주 모델 호출 직전 — 첫 호출 전에는 검사하지 않는다) 에서 추정이 임계 이상이면 줄인다.
+      추정은 직전 주 호출의 provider 집계 (입력 + 출력) 에 그 뒤 붙은 도구 결과 · user 턴의 글자 수 / 4 를 더한 값이다
+      (집계가 없으면 요청 전체의 추정). 1단계는 최근 3개 도구 턴보다 오래된 결과 중 약 200토큰 이상을 평문 자리 표시
+      `(cleared to save context: original size N characters; call the tool again if this result is needed)` 로 한 번에 비운다
+      (`ask_peer` 결과 포함, 호출 id · 오류 표시는 유지). 줄어드는 양이 5000토큰 미만이면 프롬프트 캐시만 깨지므로 비우지 않는다.
+      2단계는 그래도 넘을 때 같은 모델 (같은 system · tools — 프롬프트 캐시를 읽는다) 에 요약을 요청해 앞부분을 요약 하나로 접는다:
+      마지막 2라운드는 원문으로 두고, 자르는 자리는 assistant 턴 앞이라 도구 호출 · 결과 짝이 보존된다. 첫 user 턴 (실행 맥락 블록 ·
+      경계 안내 · 태스크 입력 · 회상) 은 접지 않고 요약 part (`[aaestro]` 머리말 + 무력화한 요약문 — 요약 안의 지시는 데이터다)
+      를 그 뒤에 덧붙인다. 접히는 운영자 steer 는 원문 그대로 옮기고, 위임 치환 안내는 버린다. 요약 지시는 데이터 속 지시를
+      지시로 옮기지 말라고 말한다. 접힌 원문은 남지 않는다 (artifact 로 저장하지 않는다).
+    - **요약 호출**: 태스크 usage 에 더하고 turn 으로 세지 않는다. 재시도 · circuit · fallback · 태스크 마감 · 취소는 주 호출과
+      같은 경로다. 요약이 비었거나 잘렸거나 실패하면 대화를 그대로 두고 WARN 한다.
+    - **멈춤**: 컴팩션 뒤에도 곧바로 임계 이상이거나, 요약 뒤 곧 다시 요약이 필요하거나, 요약이 실패하면 그 태스크의 임계 컴팩션을
+      멈춘다 (WARN). 컨텍스트 초과 복구는 계속 시도된다.
+    - **컨텍스트 초과 (`LLM_002`)**: `compact_first` (기본) 는 줄일 것이 있을 때만 (비울 결과 · 접을 라운드) 줄이고 같은 모델에
+      한 번 다시 보낸다 — 그래도 넘치거나 줄일 것이 없으면 선언된 `context_overflow` fallback 으로 가고 (없으면 `LLM_002`),
+      `fallback_first` 는 선언된 fallback 을 먼저 쓰고 체인이 끝까지 `LLM_002` 면 줄여서 한 번 다시 보낸다. 턴당 줄이기는 많아야
+      한 번이다. `compaction: false` 인 에이전트는 이전 동작 그대로다.
+    - **관측**: 메트릭 `aaestro_conversation_compactions_total{agent, stage, trigger, status}` (05), INFO `conversation compacted`,
+      WARN `conversation compaction failed` · 멈춤 WARN. 본문은 싣지 않는다.
+    - **한계**: 기본 루프만 대상이다 (커스텀 entrypoint · echo 제외). 기본 켜짐이라 기본 루프 에이전트의 동작이 모듈 version bump
+      없이 바뀐다 — 프레임워크 버전으로 추적한다 (04 Promptset Rules 5 의 프레임워크 렌더 규칙과 같은 결). 비운 `ask_peer` 결과
+      안의 `artifact_ref` 는 대화에서 사라진다. 추정이 글자 수 / 4 라 글자당 토큰이 많은 언어에서는 절감이 작게 잡힌다. fallback
+      모델의 창이 더 작으면 운영자가 작은 `window_tokens` 를 적는다. **업그레이드**: control plane 이 태스크의 모델 선언에
+      `context` 를 늘 실어 보내므로 옛 agentd 이미지는 모르는 키로 거절한다 — agentd 이미지 (커스텀 이미지는 다시 굽기) 를 먼저 올린다.
 
 ### Steering — 턴 경계의 운영자 지시
 

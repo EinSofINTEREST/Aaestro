@@ -1146,6 +1146,7 @@ value — `fallbacks: []`, `circuit: null` — erases the lower layer's value. N
 requires naming `name` too (a model name belongs to its provider). Promoting a fallback to primary
 also needs `fallbacks` adjusted — a fallback equal to the primary is refused. Subgraph nodes cannot carry
 `model`.
+`context` is the exception to "partial": an override replaces it as a whole (see [Conversation compaction](#conversation-compaction-context)).
 
 ```yaml
 # graphs/01mahhb0eqs7775ke3eyh7cr37.yaml (excerpt)
@@ -1195,6 +1196,38 @@ An unparseable response (`LLM_004`) and configuration errors never trigger a swi
   `next_provider`. Skipping an open circuit also logs a WARN with `opened_by`.
 - A provider without an adapter is refused with `CFG_001` when the chain is built. Rotating keys
   within one provider is #360.
+
+### Conversation compaction (`context`)
+
+The default executor keeps one task's tool-loop conversation inside the model's context window (#1219). It is not the orchestrator's state compaction (see [State compaction](#state-compaction)) and not memory compaction. Custom entrypoints and echo are not affected.
+
+```yaml
+spec:
+  model:
+    context:                        # optional; the defaults below apply even when omitted
+      window_tokens: 200000         # positive integer
+      compact_at: 0.8               # (0, 1] — threshold = int(window_tokens * compact_at)
+      compaction: true              # false = previous behavior
+      on_overflow: compact_first    # compact_first | fallback_first
+```
+
+One declaration covers the whole chain (primary + fallbacks); unknown keys are refused. The resolved value is pinned when the task starts. A node or deployment override **replaces `context` as a whole**, like `retry` and `circuit`: naming only `on_overflow` resets `window_tokens` to 200000 and the threshold compaction never triggers on a smaller window — name every field you need.
+
+- **Threshold compaction** — at a turn boundary (right before the next main model call; never before the first), if the estimate is at or above the threshold: the estimate is the previous main call's provider-reported input + output tokens plus characters/4 for tool results and user turns added since (with no reported usage, the whole request is estimated).
+  1. Results of tool turns older than the last 3 that are about 200 tokens or larger are replaced at once by a plain marker, `(cleared to save context: original size N characters; call the tool again if this result is needed)`. `ask_peer` results are cleared too; call ids and error flags stay. If fewer than 5000 tokens would be saved (it only breaks the prompt cache), nothing is cleared.
+  2. If still over, the same model (same system and tools, so the prompt cache is read) is asked to summarize, and the earlier part is folded into one summary. The last 2 rounds stay verbatim; the cut is placed before an assistant turn so tool call/result pairs stay together. The first user turn (context block, boundary notice, task input, recall) is never folded; a summary part (`[aaestro]` header + neutralized summary text — instructions inside it are data) is appended after it. Operator steers that get folded are carried over verbatim; the delivery-budget notice is dropped. The originals are not kept anywhere.
+- **Summary call** — added to the task's usage, not counted as a turn; retry, circuit, fallback, the task deadline and cancellation work as for a main call. An empty, truncated or failed summary leaves the conversation as it was and logs a WARN.
+- **Stop** — if the conversation is still at the threshold right after compaction, needs another summary soon after one, or a summary fails, threshold compaction stops for that task (WARN). Context-overflow recovery keeps being tried.
+- **Context overflow (`LLM_002`)** — `compact_first` (default): if there is something to shrink (results to clear, rounds to fold), shrink and retry the same model once; if it still overflows or nothing can be shrunk, go to the declared `context_overflow` fallback (none: `LLM_002`). `fallback_first`: the declared fallback first; if the chain ends in `LLM_002`, shrink and retry once. At most one shrink per turn.
+- **Observability** — metric `aaestro_conversation_compactions_total{agent, stage, trigger, status}`; INFO `conversation compacted`, WARN `conversation compaction failed`, and a WARN when threshold compaction stops. Bodies are never logged.
+
+Limits worth knowing:
+
+- It is on by default, so a default-loop agent's behavior changes without a module version bump; it is tracked by the framework version.
+- An `artifact_ref` inside a cleared `ask_peer` result disappears from the conversation.
+- The estimate is characters/4, so languages with more tokens per character save less than estimated.
+- If a fallback model has a smaller window, declare the smaller `window_tokens`.
+- **Upgrade order**: the control plane always sends `context` in a task's model declaration, and an old agentd image refuses it as an unknown key. Roll out the agentd image first (rebuild custom images).
 
 ### Deploy-time checks (`model_providers`)
 
