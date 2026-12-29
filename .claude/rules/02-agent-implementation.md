@@ -659,7 +659,7 @@ async def execute(self, task: TaskRequest) -> TaskResult:
       (Manifest Rules 9 — override 는 통째 교체).
     - **임계 컴팩션**: 턴 경계 (다음 주 모델 호출 직전 — 첫 호출 전에는 검사하지 않는다) 에서 추정이 임계 이상이면 줄인다.
       추정은 직전 주 호출의 provider 집계 (입력 + 출력) 에 그 뒤 붙은 도구 결과 · user 턴의 글자 수 / 4 를 더한 값이다
-      (집계가 없으면 요청 전체의 추정). 1단계는 최근 3개 도구 턴보다 오래된 결과 중 약 200토큰 이상을 평문 자리 표시
+      (집계가 없거나 입력 수 없이 출력만 있으면 요청 전체의 추정). 1단계는 최근 3개 도구 턴보다 오래된 결과 중 약 200토큰 이상을 평문 자리 표시
       `(cleared to save context: original size N characters; call the tool again if this result is needed)` 로 한 번에 비운다
       (`ask_peer` 결과 포함, 호출 id · 오류 표시는 유지). 줄어드는 양이 5000토큰 미만이면 프롬프트 캐시만 깨지므로 비우지 않는다.
       2단계는 그래도 넘을 때 같은 모델 (같은 system · tools — 프롬프트 캐시를 읽는다) 에 요약을 요청해 앞부분을 요약 하나로 접는다:
@@ -668,7 +668,10 @@ async def execute(self, task: TaskRequest) -> TaskResult:
       를 그 뒤에 덧붙인다. 접히는 운영자 steer 는 원문 그대로 옮기고, 위임 치환 안내는 버린다. 요약 지시는 데이터 속 지시를
       지시로 옮기지 말라고 말한다. 접힌 원문은 남지 않는다 (artifact 로 저장하지 않는다).
     - **요약 호출**: 태스크 usage 에 더하고 turn 으로 세지 않는다. 재시도 · circuit · fallback · 태스크 마감 · 취소는 주 호출과
-      같은 경로다. 요약이 비었거나 잘렸거나 실패하면 대화를 그대로 두고 WARN 한다.
+      같은 경로다. 요약이 비었거나 잘렸거나 실패하면 (어댑터가 그대로 올린 예외 포함 — `error_code` `INTERNAL_001` + `exception_type`,
+      예외 문구는 싣지 않는다), 또는 요약이 대화를 줄이지 못하면 (`reason: summary_not_smaller`) 대화를 그대로 두고 WARN 한다 —
+      복구 경로에서는 줄인 것으로 치지 않는다. 취소 · 태스크 마감은 그대로 태스크를 끝낸다. provider 집계에 입력 수가 없으면
+      (출력만) 그 집계를 기준으로 쓰지 않고 요청 전체를 추정한다. 단계가 대화를 바꾸면 기준을 바뀐 대화의 추정으로 다시 잡는다.
     - **멈춤**: 임계 경로는 그 태스크에서 꺼진다 — (a) 컴팩션 뒤에도 곧바로 임계 이상이거나, (b) 임계 경로의 요약이 성공한 뒤 3턴
       (`KEEP_ROUNDS` + 1) 안에 다시 요약이 필요하면 (둘 다 WARN `conversation compaction stopped, context keeps refilling`),
       (c) 임계 경로의 요약이 실패하면 (WARN `conversation compaction stopped after a failed summary`). 컨텍스트 초과 (`LLM_002`)
@@ -685,7 +688,7 @@ async def execute(self, task: TaskRequest) -> TaskResult:
       WARN `conversation compaction failed` · 멈춤 WARN. 본문은 싣지 않는다.
     - **한계**: 기본 루프만 대상이다 (커스텀 entrypoint · echo 제외). 기본 켜짐이라 기본 루프 에이전트의 동작이 모듈 version bump
       없이 바뀐다 — 프레임워크 버전으로 추적한다 (04 Promptset Rules 5 의 프레임워크 렌더 규칙과 같은 결). 비운 `ask_peer` 결과
-      안의 `artifact_ref` 는 대화에서 사라진다. 추정이 글자 수 / 4 라 글자당 토큰이 많은 언어에서는 절감이 작게 잡힌다. fallback
+      안의 `artifact_ref` 는 대화에서 사라진다. 추정이 글자 수 / 4 라 글자당 토큰이 많은 언어에서는 토큰을 적게 센다 (단계의 실제 절감은 추정보다 크고, 입력 수가 없으면 임계에 늦게 닿는다). fallback
       모델의 창이 더 작으면 운영자가 작은 `window_tokens` 를 적는다. 추정이 provider 실측과 글자 수 / 4 를 섞어서 요약 뒤 `tokens_after` 가 크게 잡히면 임계 경로가 일찍 멈출 수 있다.
       **업그레이드**: 두 방향이 반대다 — 새 control plane + 옛 agentd 는 모델 선언에 실린 `context` 를 모르는 키로 거절하고, 새 agentd + 옛
       control plane (runtime) 은 컴팩션이 일어난 direct 스트림에서 모르는 이벤트로 `RT_002` 를 내 그 스트림이 끝난다. agentd 이미지

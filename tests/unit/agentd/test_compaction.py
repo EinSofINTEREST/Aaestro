@@ -980,3 +980,98 @@ async def test_compaction_token_counts_never_go_negative():
         CompactionEvent(
             task_id="t", stage="clear", trigger="threshold", tokens_before=1, tokens_after=-1
         )
+
+
+# --- PR #1236 리뷰 대응 ------------------------------------------------------------
+
+
+async def test_output_only_usage_falls_back_to_the_full_request_estimate():
+    """입력 수 없이 출력만 실린 집계는 기준이 아니다 — 직전 요청 전체를 글자 추정으로 잰다."""
+    script = [
+        ModelResponse(
+            content=chars(3_000),
+            tool_calls=(ToolCall(id=f"id-{n}", name=n),),
+            usage=ModelUsage(input_tokens=0, output_tokens=50),
+        )
+        for n in "abcd"
+    ]
+    rig = Rig([*script, text("s"), text("done")], window=10_000)
+
+    await rig.executor.execute(make_task())
+
+    assert is_summary_request(rig.model.requests[4][1])
+
+
+async def test_a_recovery_after_a_threshold_clear_in_the_same_turn_starts_from_the_cleared_size():
+    """임계 비우기가 반영된 대화를 기준으로 잰다 — 같은 턴의 복구 기록이 옛 크기를 싣지 않는다."""
+    rounds = [priced(n, input_tokens=100) for n in "abcd"]
+    rounds.append(priced("e", input_tokens=26_000))
+    rig = Chained([*rounds, overflow(), text("summary"), text("done")], window_tokens=30_000)
+    for name in "abcde":
+        rig.tools.script(name, chars(4_000))
+
+    events = [e async for e in rig.executor.stream(make_task())]
+
+    compactions = [e for e in events if isinstance(e, CompactionEvent)]
+    assert [(e.stage, e.trigger) for e in compactions] == [
+        ("clear", "threshold"),
+        ("summarize", "overflow"),
+    ]
+    assert compactions[1].tokens_before == compactions[0].tokens_after
+
+
+@pytest.mark.parametrize(
+    "error", [RuntimeError("boom"), ValueError("bad")], ids=["runtime", "value"]
+)
+async def test_an_unexpected_summary_exception_is_a_failed_stage_on_the_threshold_path(error):
+    rig = summary_rig(error)
+
+    with capture_logs() as logs:
+        result = await rig.executor.execute(make_task())
+
+    assert result.status is TaskStatus.COMPLETED
+    assert wire(rig.messages(5)) == wire((*rig.messages(3), *rig.messages(5)[-2:]))
+    assert rig.compactions("summarize", "threshold", "failed") == 1
+    failed = next(e for e in logs if e["event"] == "conversation compaction failed")
+    assert failed["error_code"] == ErrorCode.INTERNAL_001
+    assert failed["exception_type"] == type(error).__name__
+    assert "boom" not in json.dumps(logs, default=str)
+    assert "bad" not in json.dumps(logs, default=str)
+    assert "conversation compaction stopped after a failed summary" in [e["event"] for e in logs]
+
+
+async def test_an_unexpected_summary_exception_is_a_failed_stage_on_the_recovery_path():
+    rig = Chained(rounds_then(overflow(), RuntimeError("boom"), text("done")))
+
+    result = await rig.executor.execute(make_task())
+
+    assert result.status is TaskStatus.COMPLETED
+    assert rig.compactions("summarize", "failed") == 1
+    assert rig.compactions("clear") == 1
+    assert rig.fakes["backup"].turns == 0
+
+
+async def test_a_summary_that_does_not_shrink_keeps_the_conversation_on_the_threshold_path():
+    rig = summary_rig(text(chars(20_000)))
+
+    with capture_logs() as logs:
+        result = await rig.executor.execute(make_task())
+
+    assert result.status is TaskStatus.COMPLETED
+    assert wire(rig.messages(5)) == wire((*rig.messages(3), *rig.messages(5)[-2:]))
+    assert rig.compactions("summarize", "threshold", "failed") == 1
+    assert rig.compactions("summarize", "threshold", "completed") == 0
+    assert "conversation compaction stopped after a failed summary" in [e["event"] for e in logs]
+
+
+async def test_a_summary_that_does_not_shrink_does_not_count_as_a_recovery():
+    rig = Chained(rounds_then(overflow(), text(chars(20_000))), [text("from backup")])
+    for name in "abcd":
+        rig.tools.script(name, "small")
+
+    events = [e async for e in rig.executor.stream(make_task())]
+
+    assert events[-1].type == "done"
+    assert not any(isinstance(e, CompactionEvent) for e in events)
+    assert rig.compactions("summarize", "failed") == 1
+    assert rig.fakes["backup"].turns == 1

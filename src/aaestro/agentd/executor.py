@@ -1281,6 +1281,7 @@ class Executor:
                 + compaction.conversation_tokens(shrunk),
             )
             messages[:] = shrunk
+            budget.commit(after, messages)
             records.append(
                 self._compacted(
                     task,
@@ -1345,19 +1346,30 @@ class Executor:
         upto = cut if trigger == compaction.OVERFLOW else None
         request = compaction.summary_request(messages, upto)
         error_code: str | None = None
+        exception_type = reason = None
+        folded: list[Message] = []
         try:
             # 요약 호출의 fallback 은 태스크의 모델 전환 신호가 아니다 (#1093)
             response = await self._model_turn(request, binding, chain, tally, switches=False)
         except AaestroError as err:
             error_code = err.code
+        except Exception as err:  # noqa: BLE001 — 요약은 선택 단계다. 취소 · 마감은 잡히지 않는다
+            # 어댑터가 그대로 올린 예외 — 태스크를 INTERNAL_001 로 끝내지 않고 이 단계만 실패한다
+            error_code, exception_type = ErrorCode.INTERNAL_001, type(err).__name__
         else:
             tally.usage = tally.usage.merge(response.usage)
             if response.truncated or not response.content.strip():
                 error_code = ErrorCode.LLM_004
+            else:
+                folded = compaction.fold(
+                    messages, cut, response.content, opening_parts=budget.opening_parts
+                )
+                if compaction.conversation_tokens(folded) >= compaction.conversation_tokens(
+                    messages
+                ):
+                    # 접은 턴보다 긴 요약 — 바꾸면 대화가 줄지 않으면서 원문만 잃는다
+                    error_code, reason = ErrorCode.LLM_004, "summary_not_smaller"
         if error_code is None:
-            folded = compaction.fold(
-                messages, cut, response.content, opening_parts=budget.opening_parts
-            )
             after = max(
                 0,
                 before
@@ -1365,6 +1377,7 @@ class Executor:
                 + compaction.conversation_tokens(folded),
             )
             messages[:] = folded
+            budget.commit(after, messages)
             folded_count = cut - 1
             if trigger == compaction.THRESHOLD:
                 budget.summarized_at = turn
@@ -1382,6 +1395,8 @@ class Executor:
                 folded_messages=folded_count,
                 duration_ms=int((time.monotonic() - started) * 1000),
                 error_code=error_code,
+                exception_type=exception_type,
+                reason=reason,
             ),
         )
 
@@ -1403,6 +1418,10 @@ class Executor:
             "duration_ms": record.duration_ms,
         }
         if record.status == "failed":
+            if record.exception_type is not None:
+                fields["exception_type"] = record.exception_type
+            if record.reason is not None:
+                fields["reason"] = record.reason
             log.warning("conversation compaction failed", error_code=record.error_code, **fields)
         else:
             log.info(

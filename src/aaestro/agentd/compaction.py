@@ -67,6 +67,10 @@ class Compaction:
     folded_messages: int = 0
     duration_ms: int = 0
     error_code: str | None = None
+    exception_type: str | None = None
+    """AaestroError 가 아닌 예외로 실패한 요약의 종류 이름 — 예외 문자열은 싣지 않는다."""
+    reason: str | None = None
+    """실패 사유의 고정 낱말 (``summary_not_smaller``) — 없으면 error_code 가 사유다."""
 
 
 def message_tokens(message: Message) -> int:
@@ -111,8 +115,16 @@ class ConversationBudget:
         return self.summarized_at is not None and turn - self.summarized_at <= KEEP_ROUNDS + 1
 
     def observe(self, usage: ModelUsage, messages: Sequence[Message]) -> None:
-        """주 호출 하나가 끝났다 — ``messages`` 는 그 호출에 보낸 대화다."""
-        self.basis = usage.input_tokens + usage.output_tokens
+        """주 호출 하나가 끝났다 — ``messages`` 는 그 호출에 보낸 대화다.
+
+        입력 수가 없는 집계 (출력만 실림) 는 기준이 아니다 — 직전 요청이 추정에서 빠진다.
+        """
+        self.basis = usage.input_tokens + usage.output_tokens if usage.input_tokens else 0
+        self.seen = len(messages)
+
+    def commit(self, tokens: int, messages: Sequence[Message]) -> None:
+        """단계가 대화를 바꿨다 — 바뀐 대화의 추정을 기준으로 다시 잡는다."""
+        self.basis = tokens
         self.seen = len(messages)
 
     def estimate(self, system: str, tools: Sequence[Any], messages: Sequence[Message]) -> int:
