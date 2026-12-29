@@ -23,7 +23,7 @@ from aaestro.core.errors import (
     ErrorCode,
     RetryPolicy,
 )
-from aaestro.core.manifest import FallbackTrigger, ModelConfig
+from aaestro.core.manifest import ContextDeclaration, FallbackTrigger, ModelConfig
 from aaestro.observability.circuit import CircuitTelemetry
 from aaestro.resilience import retrying_any
 
@@ -128,6 +128,7 @@ class ModelChain:
 
     links: tuple[ModelLink, ...]
     retry_policies: tuple[RetryPolicy, ...] = ()
+    context: ContextDeclaration = ContextDeclaration()
 
     async def turn(
         self,
@@ -135,6 +136,32 @@ class ModelChain:
         *,
         sleep: Callable[[float], Awaitable[None]] | None,
         agent: str,
+        shrink: Callable[[], Awaitable[bool]] | None = None,
+    ) -> ModelResponse:
+        """Run one model turn, shrinking the conversation once on context overflow.
+
+        컨텍스트 초과 (``LLM_002``) 복구 (#1219). ``shrink`` 는 대화를 줄였으면 True 다 — 턴마다
+        많아야 한 번 부른다. ``compact_first`` 는 링크가 ``LLM_002`` 를 낸 자리에서 줄이고 같은
+        링크로 한 번 더 보낸다 (그래도 넘치면 선언된 ``context_overflow`` fallback).
+        ``fallback_first`` 는 체인을 그대로 돌고 ``LLM_002`` 로 끝났을 때만 줄여 체인을 한 번 더
+        돈다. 재시도 · breaker 는 실제 시도만 센다.
+        """
+        if shrink is None or self.context.on_overflow == "compact_first":
+            return await self._turn(call, sleep=sleep, agent=agent, shrink=shrink)
+        try:
+            return await self._turn(call, sleep=sleep, agent=agent, shrink=None)
+        except AaestroError as err:
+            if err.code != ErrorCode.LLM_002 or not await shrink():
+                raise
+        return await self._turn(call, sleep=sleep, agent=agent, shrink=None)
+
+    async def _turn(
+        self,
+        call: Callable[[ModelLink], Awaitable[ModelResponse]],
+        *,
+        sleep: Callable[[float], Awaitable[None]] | None,
+        agent: str,
+        shrink: Callable[[], Awaitable[bool]] | None,
     ) -> ModelResponse:
         """Run one model turn across the chain.
 
@@ -158,23 +185,42 @@ class ModelChain:
                 self._warn_skipping(link, last, position=position, agent=agent)
                 continue
             try:
-                return await retrying_any(
-                    self.retry_policies,
-                    _guarded(call, link, agent=agent),
-                    sleep=sleep,
-                    agent=agent,
-                    model=link.name,
-                    provider=link.provider,
-                )
+                return await self._attempt(call, link, sleep=sleep, agent=agent)
             except AaestroError as err:
+                if err.code == ErrorCode.LLM_002 and shrink is not None:
+                    attempt_after, shrink = shrink, None
+                    if await attempt_after():
+                        try:
+                            return await self._attempt(call, link, sleep=sleep, agent=agent)
+                        except AaestroError as again:
+                            err = again
                 if trigger_of(err) is None:
-                    raise
+                    # 다시 보낸 호출이 실패했으면 err 는 그 실패다 — bare raise 는 처음의 LLM_002 다
+                    raise err
                 last = err
                 self._warn_falling_back(link, err, position=position, agent=agent)
         # 링크가 하나 이상이고 primary 는 항상 후보라, 여기 오면 last 는 채워져 있다
         if last is None:  # pragma: no cover
             raise AssertionError("model chain has no links")
         raise last
+
+    async def _attempt(
+        self,
+        call: Callable[[ModelLink], Awaitable[ModelResponse]],
+        link: ModelLink,
+        *,
+        sleep: Callable[[float], Awaitable[None]] | None,
+        agent: str,
+    ) -> ModelResponse:
+        """링크 하나를 재시도 정책 안에서 부른다 — breaker 는 시도마다 센다."""
+        return await retrying_any(
+            self.retry_policies,
+            _guarded(call, link, agent=agent),
+            sleep=sleep,
+            agent=agent,
+            model=link.name,
+            provider=link.provider,
+        )
 
     def _upcoming(self, err: AaestroError, *, position: int) -> ModelLink | None:
         """``err`` 를 이어받을 다음 후보 — 부류가 ``on`` 에 있는 첫 fallback."""
@@ -341,7 +387,11 @@ class ModelChains:
             )
             for index, fallback in enumerate(config.fallbacks, start=1)
         )
-        chain = ModelChain(links=(primary, *fallbacks), retry_policies=self._policies(config))
+        chain = ModelChain(
+            links=(primary, *fallbacks),
+            retry_policies=self._policies(config),
+            context=config.context,
+        )
         self._chains[key] = chain
         return chain
 

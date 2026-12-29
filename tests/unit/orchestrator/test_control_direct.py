@@ -19,7 +19,7 @@ from aaestro.access.store import InMemoryAccessStore
 from aaestro.catalog import Catalog
 from aaestro.core.agent import DIRECT_RUN_PREFIX, TaskResult, TaskStatus
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
-from aaestro.core.events import DoneEvent, TokenEvent
+from aaestro.core.events import CompactionEvent, DoneEvent, TokenEvent
 from aaestro.orchestrator.control import RUN_HEADER, TASK_HEADER, create_app
 from aaestro.orchestrator.runs import RunService
 from aaestro.orchestrator.runstore import InMemoryRunStore, RunRecord
@@ -340,6 +340,32 @@ async def test_stream_relays_events_and_announces_ids_in_headers(agent, dispatch
     assert [event["type"] for event in events] == ["token", "done"]
     assert {event["task_id"] for event in events} == {sent["task_id"]}
     assert dispatcher.inflight == {}
+
+
+async def test_stream_relays_a_compaction_event_unchanged():
+    """컴팩션 이벤트 (#1219) 가 runtime · direct 중계 · control plane 프레임을 그대로 지난다."""
+    compaction = CompactionEvent(
+        task_id="t", stage="summarize", trigger="threshold", turn=3, tokens_before=9, tokens_after=2
+    )
+    agent = Agent(
+        frames=[
+            frame(compaction),
+            frame(DoneEvent(task_id="t")),
+        ]
+    )
+    dispatcher = DirectDispatcher(Launcher(planner=[agent.client()]))
+
+    async with api_for(create_app(InMemoryRunStore(), direct=dispatcher)) as api:
+        response = await api.post("/v1/agents/planner/stream", json={"input": {}})
+
+    events = parsed_frames(response.text)
+    assert [event["type"] for event in events] == ["compaction", "done"]
+    relayed = {k: v for k, v in events[0].items() if k not in ("task_id", "emitted_at")}
+    assert relayed == {
+        k: v
+        for k, v in compaction.model_dump(mode="json").items()
+        if k not in ("task_id", "emitted_at")
+    }
 
 
 async def test_an_agent_refusal_at_stream_start_ends_with_one_error_frame():

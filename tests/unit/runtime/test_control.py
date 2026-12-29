@@ -16,7 +16,7 @@ import pytest
 
 from aaestro.core.agent import CONTROL_OVERHEAD_S, HealthState, TaskConfig, TaskResult, TaskStatus
 from aaestro.core.errors import AaestroError, ErrorCategory
-from aaestro.core.events import DoneEvent, TokenEvent, ToolCallEvent
+from aaestro.core.events import CompactionEvent, DoneEvent, TokenEvent, ToolCallEvent
 from aaestro.runtime.control import DEFAULT_CANCEL_TIMEOUT_S, ControlClient, control_url
 from tests.fixtures.builders import make_task
 from tests.fixtures.waiting import reached
@@ -291,6 +291,23 @@ async def test_stream_yields_parsed_events():
     assert isinstance(events[1], ToolCallEvent)
     assert isinstance(events[2], DoneEvent)
     assert events[0].text == "he"
+
+
+async def test_stream_accepts_a_compaction_frame():
+    """새 이벤트 종류 (#1219) 를 runtime 이 계약 밖 (RT_002) 으로 거절하지 않는다."""
+    sent = CompactionEvent(
+        task_id="t1", stage="clear", trigger="threshold", turn=5, tokens_before=9, tokens_after=4
+    )
+    lines = [
+        f"data: {sent.model_dump_json()}",
+        'data: {"task_id": "t1", "type": "done", "status": "completed"}',
+    ]
+
+    async with client_with(sse_handler(lines)) as client:
+        events = [event async for event in client.stream(make_task())]
+
+    assert events[0] == sent
+    assert isinstance(events[1], DoneEvent)
 
 
 async def test_stream_skips_comments_and_sentinels():

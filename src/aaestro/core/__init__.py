@@ -31,6 +31,7 @@ from aaestro.core.errors import (
     RetryPolicy,
 )
 from aaestro.core.events import (
+    CompactionEvent,
     DoneEvent,
     ErrorEvent,
     SteerEvent,
@@ -72,6 +73,7 @@ __all__ = [
     "CircuitDeclaration",
     "CircuitState",
     "ComponentHealth",
+    "CompactionEvent",
     "DoneEvent",
     "ErrorCategory",
     "ErrorEvent",

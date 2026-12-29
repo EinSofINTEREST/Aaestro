@@ -21,7 +21,17 @@ from typing import TYPE_CHECKING, Any, Final, Protocol, TypedDict
 
 import structlog
 
+from aaestro.agentd import compaction
+from aaestro.agentd.compaction import Compaction, ConversationBudget
 from aaestro.agentd.health import ModelHealth
+from aaestro.agentd.messages import (
+    AssistantTurn,
+    Message,
+    ToolCall,
+    ToolOutcome,
+    ToolTurn,
+    UserTurn,
+)
 from aaestro.agentd.models import MODEL_RETRY_POLICIES, ModelChain, ModelLink
 from aaestro.agentd.slots import lend_slot, release_slot
 from aaestro.agentd.telemetry import (
@@ -65,6 +75,7 @@ from aaestro.core.errors import (
     ErrorCode,
 )
 from aaestro.core.events import (
+    CompactionEvent,
     DoneEvent,
     ErrorEvent,
     SteerEvent,
@@ -167,18 +178,6 @@ def _model_status(err: BaseException) -> str:
 
 
 @dataclass(frozen=True)
-class ToolCall:
-    """A tool invocation requested by the model.
-
-    모델이 요청한 tool 호출.
-    """
-
-    id: str
-    name: str
-    arguments: dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
 class ModelResponse:
     """One model turn.
 
@@ -200,45 +199,6 @@ class ModelResponse:
     def is_final(self) -> bool:
         """더 이상 tool 을 부르지 않는 최종 응답인지."""
         return not self.tool_calls
-
-
-@dataclass(frozen=True)
-class UserTurn:
-    """What the caller says — 태스크 입력, 그리고 그와 **따로 표시된** 회상 기억."""
-
-    parts: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class AssistantTurn:
-    """What the model said — 텍스트와 도구 호출, provider 원본."""
-
-    content: str = ""
-    tool_calls: tuple[ToolCall, ...] = ()
-    raw: Any = None
-
-
-@dataclass(frozen=True)
-class ToolOutcome:
-    """One tool's answer, bound to the call that asked for it."""
-
-    call_id: str
-    content: str
-    is_error: bool = False
-
-
-@dataclass(frozen=True)
-class ToolTurn:
-    """Every tool answer of one assistant turn — 한 메시지에 모아 돌려준다 (병렬 호출)."""
-
-    outcomes: tuple[ToolOutcome, ...]
-
-
-Message = UserTurn | AssistantTurn | ToolTurn
-"""대화 한 칸. 역할이 번갈아 쌓인다: user → assistant → tool → assistant → …
-
-운영자 steer 가 있으면 tool 뒤에 user 가 한 번 더 온다: … → tool → user(steer) → assistant → …
-최종 응답 직후의 steer 는 assistant(최종 내용) → user(steer) 로 붙는다."""
 
 
 @dataclass(frozen=True)
@@ -1213,6 +1173,9 @@ class Executor:
         binding: ModuleBinding,
         chain: ModelChain,
         tally: _UsageTally,
+        *,
+        shrink: Callable[[], Awaitable[bool]] | None = None,
+        switches: bool = True,
     ) -> ModelResponse:
         """모델 한 턴 — 정책이 허용하는 실패는 재시도하고, 소진되면 fallback 으로 넘어간다.
 
@@ -1225,12 +1188,250 @@ class Executor:
 
         async def call(link: ModelLink) -> ModelResponse:
             # fallback 을 처음 부르려 할 때 한 번 — 같은 턴의 재시도는 다시 세지 않는다
-            if link.index > 0 and link.index not in switched:
+            if switches and link.index > 0 and link.index not in switched:
                 switched.add(link.index)
                 tally.switched(link)
             return await self._call_model(link, messages, binding)
 
-        return await chain.turn(call, sleep=self._config.retry_sleep, agent=self._agent)
+        return await chain.turn(
+            call, sleep=self._config.retry_sleep, agent=self._agent, shrink=shrink
+        )
+
+    async def _compact_if_full(
+        self,
+        task: TaskRequest,
+        turn: int,
+        messages: list[Message],
+        binding: ModuleBinding,
+        chain: ModelChain,
+        tally: _UsageTally,
+        budget: ConversationBudget,
+    ) -> list[Compaction]:
+        """턴 경계의 임계 검사 — 넘었으면 줄이고, 줄여도 넘으면 이 태스크의 컴팩션을 끈다.
+
+        임계 아래면 아무것도 바꾸지 않는다 (요청 바이트가 컴팩션 없는 실행과 같다).
+        """
+        threshold = budget.context.threshold
+        before = budget.estimate(binding.system, binding.tool_schemas, messages)
+        if before < threshold:
+            return []
+        records = await self._compact(task, turn, messages, binding, chain, tally, budget)
+        if not budget.enabled or not records:
+            return records
+        last = records[-1]
+        if last.status == "failed":
+            # 실패하는 요약을 매 턴 사지 않는다 — 컨텍스트 초과 복구는 계속 시도한다
+            budget.enabled = False
+            log.warning(
+                "conversation compaction stopped after a failed summary",
+                agent=self._agent,
+                task_id=task.task_id,
+                run_id=task.run_id,
+                turn=turn,
+                error_code=last.error_code,
+            )
+        elif last.tokens_after >= threshold:
+            self._stop_refilling(task, turn, budget, tokens_after=last.tokens_after)
+        return records
+
+    def _stop_refilling(
+        self, task: TaskRequest, turn: int, budget: ConversationBudget, *, tokens_after: int
+    ) -> None:
+        """줄여도 곧 다시 차는 대화 — 이 태스크의 임계 컴팩션을 끈다 (복구 경로는 그대로)."""
+        budget.enabled = False
+        log.warning(
+            "conversation compaction stopped, context keeps refilling",
+            agent=self._agent,
+            task_id=task.task_id,
+            run_id=task.run_id,
+            turn=turn,
+            tokens_after=tokens_after,
+            threshold=budget.context.threshold,
+        )
+
+    async def _compact(
+        self,
+        task: TaskRequest,
+        turn: int,
+        messages: list[Message],
+        binding: ModuleBinding,
+        chain: ModelChain,
+        tally: _UsageTally,
+        budget: ConversationBudget,
+        *,
+        forced: bool = False,
+    ) -> list[Compaction]:
+        """대화를 제자리에서 줄인다 — 1단계 비우기, 그래도 넘치면 (``forced`` 면 늘) 2단계 요약.
+
+        ``forced`` 는 컨텍스트 초과 복구다: 비우기의 값어치 검사를 건너뛰고 요약 요청은 접을 범위만
+        싣는다 (전체를 다시 보내면 또 넘친다). 단계마다 기록 하나를 돌려준다.
+        """
+        trigger = compaction.OVERFLOW if forced else compaction.THRESHOLD
+        before = budget.estimate(binding.system, binding.tool_schemas, messages)
+        records: list[Compaction] = []
+        started = time.monotonic()
+        cleared = compaction.clear_tool_results(messages, forced=forced)
+        if cleared is not None:
+            shrunk, count = cleared
+            # 실측 기준에서 글자 추정으로 뺀다 — 추정이 커서 음수가 되지 않게 묶는다
+            after = max(
+                0,
+                before
+                - compaction.conversation_tokens(messages)
+                + compaction.conversation_tokens(shrunk),
+            )
+            messages[:] = shrunk
+            budget.commit(after, messages)
+            records.append(
+                self._compacted(
+                    task,
+                    Compaction(
+                        stage=compaction.CLEAR,
+                        trigger=trigger,
+                        turn=turn,
+                        status="completed",
+                        tokens_before=before,
+                        tokens_after=after,
+                        cleared=count,
+                        duration_ms=int((time.monotonic() - started) * 1000),
+                    ),
+                )
+            )
+            if not forced and after < budget.context.threshold:
+                return records
+            before = after
+        cut = compaction.fold_point(messages)
+        if cut is None:
+            return records
+        if not forced and budget.refills_quickly(turn):
+            # 방금 요약했는데 또 요약이 필요하다 — 요약할 때마다 거의 매 턴 사게 된다
+            self._stop_refilling(task, turn, budget, tokens_after=before)
+            return records
+        records.append(
+            await self._summarize(
+                task,
+                turn,
+                messages,
+                binding,
+                chain,
+                tally,
+                budget,
+                cut=cut,
+                before=before,
+                trigger=trigger,
+            )
+        )
+        return records
+
+    async def _summarize(
+        self,
+        task: TaskRequest,
+        turn: int,
+        messages: list[Message],
+        binding: ModuleBinding,
+        chain: ModelChain,
+        tally: _UsageTally,
+        budget: ConversationBudget,
+        *,
+        cut: int,
+        before: int,
+        trigger: compaction.Trigger,
+    ) -> Compaction:
+        """2단계 — 같은 모델에 앞부분 요약을 받아 접는다. 실패하면 대화를 그대로 둔다.
+
+        같은 시스템 · 도구로 보낸다 — 프롬프트 캐시 prefix 를 살린다. 턴으로 세지 않고, 그 동안
+        들어온 steer 는 다음 경계에 실린다. 취소 · 마감은 그대로 올라간다.
+        """
+        started = time.monotonic()
+        upto = cut if trigger == compaction.OVERFLOW else None
+        request = compaction.summary_request(messages, upto)
+        error_code: str | None = None
+        exception_type = reason = None
+        folded: list[Message] = []
+        try:
+            # 요약 호출의 fallback 은 태스크의 모델 전환 신호가 아니다 (#1093)
+            response = await self._model_turn(request, binding, chain, tally, switches=False)
+        except AaestroError as err:
+            error_code = err.code
+        except Exception as err:  # noqa: BLE001 — 요약은 선택 단계다. 취소 · 마감은 잡히지 않는다
+            # 어댑터가 그대로 올린 예외 — 태스크를 INTERNAL_001 로 끝내지 않고 이 단계만 실패한다
+            error_code, exception_type = ErrorCode.INTERNAL_001, type(err).__name__
+        else:
+            tally.usage = tally.usage.merge(response.usage)
+            if response.truncated or not response.content.strip():
+                error_code = ErrorCode.LLM_004
+            else:
+                folded = compaction.fold(
+                    messages, cut, response.content, opening_parts=budget.opening_parts
+                )
+                if compaction.conversation_tokens(folded) >= compaction.conversation_tokens(
+                    messages
+                ):
+                    # 접은 턴보다 긴 요약 — 바꾸면 대화가 줄지 않으면서 원문만 잃는다
+                    error_code, reason = ErrorCode.LLM_004, "summary_not_smaller"
+        if error_code is None:
+            after = max(
+                0,
+                before
+                - compaction.conversation_tokens(messages)
+                + compaction.conversation_tokens(folded),
+            )
+            messages[:] = folded
+            budget.commit(after, messages)
+            folded_count = cut - 1
+            if trigger == compaction.THRESHOLD:
+                budget.summarized_at = turn
+        else:
+            after, folded_count = before, 0
+        return self._compacted(
+            task,
+            Compaction(
+                stage=compaction.SUMMARIZE,
+                trigger=trigger,
+                turn=turn,
+                status="failed" if error_code else "completed",
+                tokens_before=before,
+                tokens_after=after,
+                folded_messages=folded_count,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                error_code=error_code,
+                exception_type=exception_type,
+                reason=reason,
+            ),
+        )
+
+    def _compacted(self, task: TaskRequest, record: Compaction) -> Compaction:
+        """기록 하나를 로그 · 메트릭에 남긴다 — 대화 · 요약 본문은 싣지 않는다."""
+        telemetry = self._services.telemetry
+        if telemetry is not None:
+            telemetry.conversation_compacted(
+                stage=record.stage, trigger=record.trigger, status=record.status
+            )
+        fields = {
+            "agent": self._agent,
+            "task_id": task.task_id,
+            "run_id": task.run_id,
+            "turn": record.turn,
+            "stage": record.stage,
+            "trigger": record.trigger,
+            "tokens_before": record.tokens_before,
+            "duration_ms": record.duration_ms,
+        }
+        if record.status == "failed":
+            if record.exception_type is not None:
+                fields["exception_type"] = record.exception_type
+            if record.reason is not None:
+                fields["reason"] = record.reason
+            log.warning("conversation compaction failed", error_code=record.error_code, **fields)
+        else:
+            log.info(
+                "conversation compacted",
+                cleared=record.cleared,
+                folded_messages=record.folded_messages,
+                tokens_after=record.tokens_after,
+                **fields,
+            )
+        return record
 
     def _chain_for(self, task: TaskRequest) -> ModelChain:
         """이 태스크가 끝까지 쓸 모델 체인 — 그래프가 해석한 선언이 있으면 그것.
@@ -1692,11 +1893,47 @@ class Executor:
 
         try:
             # 회상 대기 중의 취소도 같은 분기에서 정리한다 — 취소 정리는 이 try 한 곳이다
-            messages: list[Message] = [await self._opening(task, binding)]
+            opening = await self._opening(task, binding)
+            messages: list[Message] = [opening]
+            budget = ConversationBudget(
+                context=chain.context,
+                opening_parts=len(opening.parts),
+                enabled=chain.context.compaction,
+            )
             for turn in range(max_turns):
                 queue.turn, queue.phase = turn, TaskPhase.MODEL
-                response = await self._model_turn(messages, binding, chain, tally)
+                if turn and budget.enabled:
+                    # 컴팩션은 이 턴 경계에서 대화에 반영된다 — steer 와 같은 자리에서 알린다
+                    records = await self._compact_if_full(
+                        task, turn, messages, binding, chain, tally, budget
+                    )
+                    for compaction_event in _compaction_events(task, records):
+                        yield compaction_event
+                recovered: list[Compaction] = []
+
+                async def shrink(
+                    turn: int = turn,
+                    binding: ModuleBinding = binding,
+                    recovered: list[Compaction] = recovered,
+                ) -> bool:
+                    records = await self._compact(
+                        task, turn, messages, binding, chain, tally, budget, forced=True
+                    )
+                    recovered.extend(records)
+                    return any(r.status == "completed" for r in records)
+
+                response = await self._model_turn(
+                    messages,
+                    binding,
+                    chain,
+                    tally,
+                    shrink=shrink if chain.context.compaction else None,
+                )
+                budget.observe(response.usage, messages)
                 tally.usage = tally.usage.merge(response.usage)
+                # 복구 경로의 컴팩션은 이 호출 도중에 반영됐다 — 호출이 실패하면 종료 이벤트만
+                for compaction_event in _compaction_events(task, recovered):
+                    yield compaction_event
                 if response.truncated:
                     raise self._truncated_error(task, response)
 
@@ -2031,6 +2268,24 @@ def _append_final_steers(
         messages[-1] = UserTurn(parts=(*messages[-1].parts, *parts))
         return
     messages.append(UserTurn(parts=parts))
+
+
+def _compaction_events(task: TaskRequest, records: Iterable[Compaction]) -> list[CompactionEvent]:
+    """대화에 반영된 단계만 이벤트로 — 실패한 단계는 로그 · 메트릭만 남긴다."""
+    return [
+        CompactionEvent(
+            task_id=task.task_id,
+            stage=record.stage,
+            trigger=record.trigger,
+            turn=record.turn,
+            tokens_before=record.tokens_before,
+            tokens_after=record.tokens_after,
+            cleared=record.cleared,
+            folded_messages=record.folded_messages,
+        )
+        for record in records
+        if record.status == "completed"
+    ]
 
 
 def _steer_part(steer: Steer) -> str:

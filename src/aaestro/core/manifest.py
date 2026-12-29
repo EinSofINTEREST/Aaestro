@@ -355,6 +355,31 @@ class CircuitDeclaration(BaseModel):
     reset_s: float = Field(gt=0, allow_inf_nan=False)
 
 
+class ContextDeclaration(BaseModel):
+    """The context window and how the tool loop keeps the conversation inside it.
+
+    컨텍스트 창 선언과 대화 컴팩션 정책 (#1219). 체인 전체에 하나다 — fallback 마다 따로
+    두지 않는다.
+    선언이 없어도 기본값으로 켜진다 (``compaction: true``).
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    window_tokens: int = Field(default=200_000, gt=0, strict=True)
+    compact_at: float = Field(default=0.8, gt=0, le=1, allow_inf_nan=False, strict=True)
+    """창의 이 비율에 닿으면 턴 경계에서 컴팩션한다."""
+    compaction: bool = Field(default=True, strict=True)
+    """끄면 지금 동작 그대로다. YAML 의 ``on`` / ``off`` 도 불리언으로 읽힌다."""
+    on_overflow: Literal["compact_first", "fallback_first"] = "compact_first"
+    """provider 가 컨텍스트 초과 (``LLM_002``) 로 거절했을 때 컴팩션과 ``context_overflow``
+    fallback 중 무엇을 먼저 쓰는가."""
+
+    @property
+    def threshold(self) -> int:
+        """컴팩션을 시작하는 추정 토큰."""
+        return int(self.window_tokens * self.compact_at)
+
+
 class ModelConfig(BaseModel):
     """Model provider configuration.
 
@@ -378,6 +403,7 @@ class ModelConfig(BaseModel):
     fallbacks: tuple[FallbackModel, ...] = ()
     retry: ModelRetry | None = None
     circuit: CircuitDeclaration | None = None
+    context: ContextDeclaration = ContextDeclaration()
     credential: Literal["proxy", "subscription"] = "proxy"
     """모델 자격이 어디서 오는가 (#1099).
 
@@ -434,6 +460,9 @@ class ModelConfig(BaseModel):
                 data[key] = getattr(layer, key)
         if data["fallbacks"] is None:
             data["fallbacks"] = ()
+        # context 는 통째로 덮는다 (retry · circuit 과 같다) — null 은 기본값으로 되돌린다
+        if data["context"] is None:
+            data["context"] = ContextDeclaration()
         return type(self).model_validate(data)
 
 
@@ -452,6 +481,7 @@ class ModelOverride(BaseModel):
     fallbacks: tuple[FallbackModel, ...] | None = None
     retry: ModelRetry | None = None
     circuit: CircuitDeclaration | None = None
+    context: ContextDeclaration | None = None
 
     @model_validator(mode="after")
     def _provider_carries_name(self) -> ModelOverride:

@@ -567,6 +567,7 @@ aaestro_agent_info{agent, display_name}                  # Gauge (값 1) — age
 # Model metrics
 aaestro_model_requests_total{agent, provider, model, status, fallback_index}
 aaestro_model_tokens_total{agent, model, direction}      # direction: input|output
+aaestro_conversation_compactions_total{agent, stage, trigger, status}  # stage: clear|summarize, trigger: threshold|overflow — 대화 컴팩션 한 단계 (#1219)
 
 # Decision metrics (01 Decision Models)
 aaestro_decision_calls_total{agent, provider, model, use, status}   # use: recall_filter|input_screen|memory_screen|tool_gate|node|curation

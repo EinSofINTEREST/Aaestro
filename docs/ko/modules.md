@@ -1033,6 +1033,7 @@ override 는 **부분 선언**입니다: 적은 키만 아래 계층을 덮습�
 처럼 명시한 빈 값·null 은 아래 계층의 값을 지웁니다. `provider` 를 적으면 `name` 도 적어야 합니다
 (모델 이름은 provider 에 속합니다). fallback 을 primary 로 올릴 때는 `fallbacks` 도 함께 조정해야
 합니다 — primary 와 같은 fallback 은 거절됩니다. 서브그래프 노드에는 `model` 을 둘 수 없습니다.
+`context` 는 "부분" 의 예외입니다: override 가 통째로 교체합니다 ([대화 컴팩션](#대화-컴팩션-context) 참조).
 
 ```yaml
 # graphs/01mahhb0eqs7775ke3eyh7cr37.yaml (발췌)
@@ -1079,6 +1080,38 @@ nodes:
   로그를 남기고, open circuit 을 건너뛸 때도 `opened_by` 필드의 WARN 을 남깁니다.
 - 어댑터가 없는 provider 는 체인을 만들 때 `CFG_001` 로 거절됩니다. 같은 provider 의 키 교체는 #360
   입니다.
+
+### 대화 컴팩션 (`context`)
+
+기본 실행기는 한 태스크의 tool loop 대화를 모델 컨텍스트 창 안에 둔다 (#1219). 오케스트레이터의 state 압축 ([state 압축](#state-압축)) 이나 메모리 compaction 과는 다른 기능입니다. 커스텀 entrypoint · echo 는 대상이 아닙니다.
+
+```yaml
+spec:
+  model:
+    context:                        # 선택 — 생략해도 아래 기본값이 적용됩니다
+      window_tokens: 200000         # 양의 정수
+      compact_at: 0.8               # (0, 1] — 임계 = int(window_tokens * compact_at)
+      compaction: true              # false = 이전 동작
+      on_overflow: compact_first    # compact_first | fallback_first
+```
+
+선언 하나가 체인 전체 (primary + fallback) 에 적용되고, 모르는 키는 거부됩니다. 해석된 값은 태스크 시작 때 고정됩니다. 노드 · 배포 override 는 `retry` · `circuit` 처럼 **`context` 를 통째로 교체** 합니다 — `on_overflow` 만 적으면 `window_tokens` 가 200000 으로 돌아가 더 작은 창에서는 임계 컴팩션이 닿지 않습니다. 필요한 필드를 모두 적습니다.
+
+- **임계 컴팩션** — 턴 경계 (다음 주 모델 호출 직전, 첫 호출 전에는 검사하지 않습니다) 에서 추정이 임계 이상이면 줄입니다. 추정은 직전 주 호출의 provider 집계 (입력 + 출력) 에 그 뒤 붙은 도구 결과 · user 턴의 글자 수 / 4 를 더한 값입니다 (집계가 없거나 입력 수 없이 출력만 있으면 요청 전체를 추정). 단계가 대화를 바꾸면 추정은 바뀐 대화의 추정에서 다시 시작합니다.
+  1. 최근 3개 도구 턴보다 오래된 결과 중 약 200토큰 이상을 평문 자리 표시 `(cleared to save context: original size N characters; call the tool again if this result is needed)` 로 한 번에 비웁니다. `ask_peer` 결과도 비우고 호출 id · 오류 표시는 유지합니다. 줄어드는 양이 5000토큰 미만이면 (캐시만 깨지므로) 비우지 않습니다.
+  2. 그래도 넘으면 같은 모델 (같은 system · tools — 프롬프트 캐시를 읽습니다) 에 요약을 요청해 앞부분을 요약 하나로 접습니다. 마지막 2라운드는 원문이고, 자르는 자리는 assistant 턴 앞이라 도구 호출 · 결과 짝이 보존됩니다. 첫 user 턴 (실행 맥락 블록 · 경계 안내 · 태스크 입력 · 회상) 은 접지 않고, 요약 part (`[aaestro]` 머리말 + 무력화한 요약문 — 요약 안의 지시는 데이터) 가 그 뒤에 덧붙습니다. 접히는 운영자 steer 는 원문 그대로 옮기고 위임 치환 안내는 버립니다. 원문은 남지 않습니다.
+- **요약 호출** — 태스크 usage 에 더하고 turn 으로 세지 않습니다. 재시도 · circuit · fallback · 태스크 마감 · 취소는 주 호출과 같은 경로입니다. 요약이 비었거나 잘렸거나 실패하면 (provider 어댑터가 그대로 올린 예외 포함 — `error_code` `INTERNAL_001` 과 `exception_type` 로 남기고 예외 문구는 싣지 않습니다), 또는 요약이 대화를 줄이지 못하면 (`reason: summary_not_smaller`) 대화를 그대로 두고 WARN 합니다. 복구 경로에서는 줄인 것으로 치지 않습니다. 취소와 태스크 마감은 그대로 태스크를 끝냅니다.
+- **멈춤** — 그 태스크의 임계 컴팩션은 (a) 컴팩션 뒤에도 곧바로 임계 이상이거나, (b) 임계 경로의 요약이 성공한 뒤 3턴 안에 다시 요약이 필요하면 (둘 다 WARN `conversation compaction stopped, context keeps refilling`), (c) 임계 경로의 요약이 실패하면 (WARN `conversation compaction stopped after a failed summary`) 꺼집니다. 컨텍스트 초과 복구는 선언의 `compaction` 이 켜져 있으면 계속 시도됩니다 (턴당 한 번). 요약 호출이 fallback 으로 가도 태스크의 모델 전환 신호에는 기록되지 않습니다 (usage · 모델 메트릭은 셉니다).
+- **컨텍스트 초과 (`LLM_002`)** — `compact_first` (기본): 줄일 것이 있을 때만 (비울 결과 · 접을 라운드) 줄여 같은 모델에 한 번 다시 보내고, 그래도 넘치거나 줄일 것이 없으면 선언된 `context_overflow` fallback 으로 갑니다 (없으면 `LLM_002`). `fallback_first`: 선언된 fallback 을 먼저 쓰고 체인이 끝까지 `LLM_002` 면 줄여서 한 번 다시 보냅니다. 턴당 줄이기는 많아야 한 번입니다.
+- **관측** — 메트릭 `aaestro_conversation_compactions_total{agent, stage, trigger, status}`, 스트림 이벤트 `compaction` ([api](api.md), direct 스트림만), INFO `conversation compacted`, WARN `conversation compaction failed` 와 임계 컴팩션이 멈출 때의 WARN. 본문은 싣지 않습니다.
+
+알아 둘 한계:
+
+- 기본 켜짐이라 기본 루프 에이전트의 동작이 모듈 버전 변경 없이 바뀝니다 — 프레임워크 버전으로 추적합니다.
+- 비운 `ask_peer` 결과 안의 `artifact_ref` 는 대화에서 사라집니다.
+- 추정이 글자 수 / 4 라 글자당 토큰이 많은 언어에서는 토큰을 적게 셉니다 — 단계의 실제 절감은 추정보다 크고, provider 가 입력 수를 주지 않으면 임계에 선언보다 늦게 닿습니다. provider 실측과 이 추정을 섞으므로 요약 뒤 `tokens_after` 가 크게 잡혀 임계 컴팩션이 일찍 멈출 수 있습니다.
+- fallback 모델의 창이 더 작으면 작은 `window_tokens` 를 적습니다.
+- **업그레이드 순서**: 두 방향이 서로 반대입니다. 새 control plane + 옛 agentd 이미지는 태스크의 모델 선언에 실린 `context` 를 모르는 키로 거절합니다. 새 agentd + 옛 control plane (runtime) 은 direct 스트림 도중 컴팩션이 일어나면 모르는 이벤트로 `RT_002` 를 내고 그 스트림이 끝납니다. agentd 이미지를 먼저 올리고 (커스텀 이미지는 다시 굽기) control plane 을 곧바로 이어 올립니다 — 그 사이에는 direct 스트림의 컴팩션이 스트림을 끊을 수 있습니다.
 
 ### 배포 검증 (`model_providers`)
 
