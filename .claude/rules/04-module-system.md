@@ -329,7 +329,7 @@ spec:
 3. Embedding 모델/차원 변경 = **version bump + 전체 재인덱싱** (minor 이상)
    정리 선언 `spec.curation` (`trigger_entries` · `keep_kinds` · `question` 필수, `grace_days` · `max_tombstones_per_pass` 선택) 은 결정 모델 판정으로만
    비활성화한다 — 옛 `retention` (`ttl_days` · `compaction`) 은 모르는 키로 `MOD_003`. 영구 스코프와 service 그래프가 부착한 run scope 는 필수.
-   `question` 은 전체 ref 이고 해석 · predicate 검사는 배포 검증이 한다 (`MOD_001` · `MOD_003`) — 선언만 구현 (정리 루프 연결은 후속, 09)
+   `question` 은 전체 ref 이고 해석 · predicate 검사는 배포 검증이 한다 (`MOD_001` · `MOD_003`) — 루프는 Memory Service 설정 `memory.curation` 이 켠다 (09 Curation)
 4. Shared scope 의 access grant 는 모듈이 아니라 **그래프 선언** 소관 —
    memoryset 은 정책만, 권한은 배선이 결정
 
