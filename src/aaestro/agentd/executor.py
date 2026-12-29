@@ -1273,8 +1273,13 @@ class Executor:
         cleared = compaction.clear_tool_results(messages, forced=forced)
         if cleared is not None:
             shrunk, count = cleared
-            after = before - compaction.conversation_tokens(messages)
-            after += compaction.conversation_tokens(shrunk)
+            # 실측 기준에서 글자 추정으로 뺀다 — 추정이 커서 음수가 되지 않게 묶는다
+            after = max(
+                0,
+                before
+                - compaction.conversation_tokens(messages)
+                + compaction.conversation_tokens(shrunk),
+            )
             messages[:] = shrunk
             records.append(
                 self._compacted(
@@ -1353,8 +1358,12 @@ class Executor:
             folded = compaction.fold(
                 messages, cut, response.content, opening_parts=budget.opening_parts
             )
-            after = before - compaction.conversation_tokens(messages)
-            after += compaction.conversation_tokens(folded)
+            after = max(
+                0,
+                before
+                - compaction.conversation_tokens(messages)
+                + compaction.conversation_tokens(folded),
+            )
             messages[:] = folded
             folded_count = cut - 1
             if trigger == compaction.THRESHOLD:

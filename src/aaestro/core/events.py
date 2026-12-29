@@ -97,8 +97,8 @@ class CompactionEvent(_BaseEvent):
     stage: Literal["clear", "summarize"]
     trigger: Literal["threshold", "overflow"]
     turn: int = 0
-    tokens_before: int
-    tokens_after: int
+    tokens_before: int = Field(ge=0)
+    tokens_after: int = Field(ge=0)
     cleared: int = 0
     folded_messages: int = 0
 

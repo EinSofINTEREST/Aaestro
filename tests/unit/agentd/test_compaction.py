@@ -578,7 +578,7 @@ class Chained:
                 "context": context,
             }
         )
-        tools = FakeTools()
+        self.tools = tools = FakeTools()
         for name in "abcd":
             tools.script(name, chars(1_000))
         self.executor = Executor(
@@ -910,3 +910,58 @@ async def test_a_summary_answered_by_a_fallback_is_not_a_model_switch_signal():
     assert is_summary_request(rig.fakes["backup"].requests[0][1])
     assert result.signals is not None
     assert result.signals.model_switches == ()
+
+
+# --- qa 피드백 2회차 -------------------------------------------------------------
+
+
+async def test_the_assistant_turn_after_the_provider_count_is_not_counted_twice():
+    """직전 호출의 출력 토큰에 이미 든 assistant 턴을 다시 더하면 아래인 대화가 임계를 넘는다."""
+    script = [priced(n, input_tokens=100) for n in "abc"]
+    script.append(priced("d", input_tokens=5_000, content=chars(6_000)))
+    rig = Rig([*script, text("done")], window=10_000)
+
+    result = await rig.executor.execute(make_task())
+
+    assert result.status is TaskStatus.COMPLETED
+    assert not any(is_summary_request(r[1]) for r in rig.model.requests)
+    assert rig.model.turns == 5
+
+
+async def test_a_recovery_summary_does_not_count_as_a_recent_threshold_summary():
+    """복구 요약 뒤 곧 임계 요약이 필요해도 멈추지 않는다 — 빠른 재충전 판단은 임계 요약만 본다."""
+    rig = Chained(
+        rounds_then(
+            overflow(), text("summary"), tool_round("e"), tool_round("f"), text("s2"), text("done")
+        ),
+        window_tokens=6_000,
+        compact_at=1,
+    )
+    rig.tools.script("e", chars(2_000)).script("f", chars(2_000))
+
+    with capture_logs() as logs:
+        result = await rig.executor.execute(make_task())
+
+    assert result.status is TaskStatus.COMPLETED
+    primary = rig.fakes["primary"].requests
+    assert [i for i, r in enumerate(primary) if is_summary_request(r[1])] == [5, 8]
+    assert "conversation compaction stopped, context keeps refilling" not in [
+        e["event"] for e in logs
+    ]
+
+
+async def test_compaction_token_counts_never_go_negative():
+    """실측 기준에서 글자 추정으로 크게 빼도 0 아래로 내려가지 않는다 — 이벤트도 음수를 거절한다."""
+    rounds = [priced(n, input_tokens=10, content=chars(3_000)) for n in "abcd"]
+    rig = Chained([*rounds, overflow(), text("summary"), text("done")])
+
+    events = [e async for e in rig.executor.stream(make_task())]
+
+    compactions = [e for e in events if isinstance(e, CompactionEvent)]
+    assert compactions
+    assert compactions[-1].tokens_after == 0
+    assert all(e.tokens_before >= 0 and e.tokens_after >= 0 for e in compactions)
+    with pytest.raises(ValueError, match="greater than or equal to 0"):
+        CompactionEvent(
+            task_id="t", stage="clear", trigger="threshold", tokens_before=1, tokens_after=-1
+        )
