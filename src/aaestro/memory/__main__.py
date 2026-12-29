@@ -13,7 +13,7 @@ import asyncio
 import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import structlog
 import uvicorn
@@ -22,6 +22,7 @@ from aaestro.config import CONFIG_DIR_ENV, ENVIRONMENT_ENV, REPO_ROOT_ENV, load_
 from aaestro.core.startup import startup_guard
 from aaestro.memory.bootstrap import MemoryDeployment, build_deployment
 from aaestro.memory.client import MEMORY_ADMIN_TOKEN_ENV, MEMORY_TOKENS_PATH_ENV
+from aaestro.memory.curation import CurationMode, curation_loop
 from aaestro.memory.http import on_worker
 from aaestro.observability.logging import LOG_FORMAT_ENV, LOG_LEVEL_ENV
 from aaestro.observability.metrics import (
@@ -31,6 +32,11 @@ from aaestro.observability.metrics import (
     start_metrics_server,
 )
 from aaestro.resilience import cancel_all_and_wait
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from aaestro.config import MemoryCurationConfig
 
 log = structlog.get_logger(__name__)
 
@@ -129,10 +135,23 @@ def _start(metrics: Metrics) -> None:
 
     port = int(os.environ.get(PORT_ENV, DEFAULT_PORT))
     log.info("memory service starting", port=port)
-    _serve(deployment, port, interval_s=config.memory.index_lag_target_s)
+    _serve(
+        deployment,
+        port,
+        interval_s=config.memory.index_lag_target_s,
+        curation=config.memory.curation,
+        metrics=metrics,
+    )
 
 
-def _serve(deployment: MemoryDeployment, port: int, *, interval_s: float) -> None:
+def _serve(
+    deployment: MemoryDeployment,
+    port: int,
+    *,
+    interval_s: float,
+    curation: MemoryCurationConfig | None = None,
+    metrics: Metrics | None = None,
+) -> None:
     """Serve the app while an indexer drains the write queue.
 
     앱을 서빙하면서 **색인 큐를 비우는 루프**를 함께 돌립니다.
@@ -141,11 +160,18 @@ def _serve(deployment: MemoryDeployment, port: int, *, interval_s: float) -> Non
     기다리지 않습니다. 그 대신 **누군가 큐를 비워야** 하고, 그 주체가 없으면
     저장한 기억이 영원히 검색되지 않습니다 (#207).
     """
-    asyncio.run(_run(deployment, port, interval_s=interval_s))
+    asyncio.run(_run(deployment, port, interval_s=interval_s, curation=curation, metrics=metrics))
 
 
-async def _run(deployment: MemoryDeployment, port: int, *, interval_s: float) -> None:
-    """서버와 인덱서를 함께 돌린다 — 서버가 끝나면 인덱서도 정리한다."""
+async def _run(
+    deployment: MemoryDeployment,
+    port: int,
+    *,
+    interval_s: float,
+    curation: MemoryCurationConfig | None = None,
+    metrics: Metrics | None = None,
+) -> None:
+    """서버와 인덱서 (와 켜져 있으면 정리 루프) 를 함께 돌린다 — 서버가 끝나면 함께 정리한다."""
     server = uvicorn.Server(
         uvicorn.Config(deployment.app, host="0.0.0.0", port=port, log_config=None)  # noqa: S104
     )
@@ -159,13 +185,15 @@ async def _run(deployment: MemoryDeployment, port: int, *, interval_s: float) ->
         if access is not None
         else None
     )
+    curating = _curation_task(deployment, curation, metrics)
     try:
         await server.serve()
     finally:
-        # 두 태스크를 함께 끊는다 — 하나를 기다리는 동안 다른 하나가 취소를 못 받으면 안 된다.
-        # 바깥 취소가 와도 연결 정리와 마지막 색인은 하고, 취소는 그 뒤에 마저 전파된다
+        # 태스크를 함께 끊는다 — 하나를 기다리는 동안 다른 하나가 취소를 못 받으면 안 된다.
+        # 바깥 취소가 와도 연결 정리와 마지막 색인은 하고, 취소는 그 뒤에 마저 전파된다.
+        # 정리 회차가 worker 에 넣은 저장소 작업은 끊겨도 끝까지 돈다 (on_worker 의 shield)
         try:
-            background = [indexing] if watching is None else [indexing, watching]
+            background = [t for t in (indexing, watching, curating) if t is not None]
             failures = await cancel_all_and_wait(background)
             for task, err in failures.items():
                 log.warning(
@@ -182,6 +210,37 @@ async def _run(deployment: MemoryDeployment, port: int, *, interval_s: float) ->
                 # 건너뛰지 못한다
                 deployment.worker.submit(_drain_once, deployment.indexer)
                 deployment.worker.shutdown(wait=True)
+
+
+def _curation_task(
+    deployment: MemoryDeployment,
+    settings: MemoryCurationConfig | None,
+    metrics: Metrics | None,
+) -> asyncio.Task[None] | None:
+    """정리 루프 태스크 — ``mode: off`` 거나 대상 space 가 없으면 띄우지 않는다 (#1232)."""
+    if settings is None or settings.mode == "off" or deployment.store is None:
+        return None
+    if not deployment.curation_targets:
+        log.info("memory curation has no curated spaces", curation_mode=settings.mode)
+        return None
+    worker = deployment.worker
+
+    async def run[T](fn: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
+        return await on_worker(worker, fn, *args, **kwargs)
+
+    return asyncio.create_task(
+        curation_loop(
+            deployment.curation_targets,
+            store=deployment.store,
+            decision=deployment.decision,
+            mode=CurationMode(settings.mode),
+            interval_s=settings.interval_s,
+            forget=deployment.app.state.memory_forget,
+            run=run,
+            metrics=metrics,
+        ),
+        name="memory-curation",
+    )
 
 
 async def _index_loop(indexer: Any, interval_s: float, worker: ThreadPoolExecutor) -> None:

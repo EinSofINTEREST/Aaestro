@@ -12,24 +12,28 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import structlog
 
+from aaestro.core.decision import QuestionKind
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.memory.backend import create_store
+from aaestro.memory.curation import CurationTarget
 from aaestro.memory.http import TokenRegistry, create_app
 from aaestro.memory.providers import build_index_registry
 from aaestro.memory.recall import Recall
-from aaestro.memory.service import MemoryService
+from aaestro.memory.service import MemoryService, MemorySpace
 from aaestro.memory.tokens import issue_token
-from aaestro.modules.memoryset import ChunkSpec, EmbeddingSpec, MemorysetLoader
+from aaestro.modules.decisionset import DecisionsetLoader
+from aaestro.modules.memoryset import ChunkSpec, EmbeddingSpec, MemoryScope, MemorysetLoader
 from aaestro.modules.registry import ModuleRegistry
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Mapping
     from concurrent.futures import ThreadPoolExecutor
 
     from fastapi import FastAPI
@@ -37,7 +41,8 @@ if TYPE_CHECKING:
     from aaestro.access.client import AccessClient
     from aaestro.catalog import Catalog
     from aaestro.config import AaestroConfig
-    from aaestro.core.manifest import AgentManifest, GroupManifest
+    from aaestro.core.manifest import AgentManifest, GroupManifest, MemorySpaceRef
+    from aaestro.decision.client import DecisionClient
     from aaestro.memory.entry import MemoryEntry
     from aaestro.memory.store import MemoryStore
     from aaestro.observability.metrics import Metrics
@@ -45,6 +50,8 @@ if TYPE_CHECKING:
 log = structlog.get_logger(__name__)
 
 GLOBAL_GROUP = "global"
+CURATION_AGENT = "memory-service"
+"""정리 결정 호출의 ``agent`` (로그 · 메트릭 라벨 · circuit 대상) — 서비스가 묻는다."""
 
 
 @dataclass
@@ -65,6 +72,12 @@ class MemoryDeployment:
     """색인 큐 — **누군가 비워야** 저장한 기억이 검색된다 (09 Write Path)."""
     access: AccessClient | None = None
     """레지스트리 판정 클라이언트 — 있으면 **누군가 변경 알림을 따라가야** 캐시가 무효화된다."""
+    store: MemoryStore | None = None
+    """서비스의 저장소 — 정리 루프가 worker 에서 쓴다."""
+    curation_targets: tuple[CurationTarget, ...] = ()
+    """정리 대상 space — ``memory.curation.mode`` 가 ``off`` 면 비어 있다 (루프를 띄우지 않는다)."""
+    decision: DecisionClient | None = None
+    """정리 질문을 묻는 결정 클라이언트 — provider 가 없으면 None (새 판정 없이 돈다)."""
 
     @property
     def worker(self) -> ThreadPoolExecutor:
@@ -106,6 +119,114 @@ def _embedding_source(
                 memory_space=chosen or "",
             )
     return embedding, chunk
+
+
+def _attachments(
+    manifests: dict[str, AgentManifest], groups: dict[str, GroupManifest]
+) -> list[tuple[MemorySpace, MemorySpaceRef]]:
+    """영구 스코프 부착 전부 — (space, 선언). space id 는 토큰 · 게이트와 같은 ``MemorySpace``."""
+    found: list[tuple[MemorySpace, MemorySpaceRef]] = []
+    for name, manifest in manifests.items():
+        found += [
+            (MemorySpace(alias=s.alias, scope=MemoryScope.LOCAL, owner=name), s)
+            for s in manifest.spec.memory.spaces
+        ]
+    for name, group in groups.items():
+        scope = MemoryScope.GLOBAL if name == GLOBAL_GROUP else MemoryScope.GROUP
+        found += [
+            (MemorySpace(alias=s.alias, scope=scope, owner=name), s)
+            for s in group.spec.memory.spaces
+        ]
+    return found
+
+
+def _curation_targets(
+    manifests: dict[str, AgentManifest],
+    groups: dict[str, GroupManifest],
+    memorysets: MemorysetLoader,
+    decisionsets: DecisionsetLoader,
+) -> tuple[CurationTarget, ...]:
+    """``curation`` 을 선언한 영구 스코프 space 와 그 정책 · 질문 (run scope 는 다음 단계).
+
+    질문을 해석하지 못하면 기동을 거부한다 — 배포 검증과 같은 코드 (``MOD_001`` · ``MOD_003``).
+    """
+    targets: list[CurationTarget] = []
+    for space, declared in _attachments(manifests, groups):
+        loaded = memorysets.load(declared.ref)
+        policy = loaded.manifest.spec.curation
+        if policy is None:
+            continue
+        details = {"module_ref": declared.ref}
+        decisionset = decisionsets.load(policy.decisionset_ref)
+        # 정리 쓰임은 use_bands 가 없다 (USE_SHAPES 밖) — 질문의 기본 구간을 쓴다
+        question = decisionset.questions.get(policy.question_name)
+        if question is None:
+            raise AaestroError(
+                category=ErrorCategory.MODULE,
+                code=ErrorCode.MOD_001,
+                message="curation question is not declared in the decisionset",
+                details=details,
+            )
+        if question.kind is not QuestionKind.PREDICATE:
+            raise AaestroError(
+                category=ErrorCategory.MODULE,
+                code=ErrorCode.MOD_003,
+                message="curation needs a predicate question",
+                details=details,
+            )
+        metadata = loaded.manifest.metadata
+        targets.append(
+            CurationTarget(
+                space=space.space_id,
+                description=metadata.description or metadata.name,
+                question=question,
+                question_ref=policy.question,
+                policy=policy,
+            )
+        )
+    return tuple(targets)
+
+
+def _curation_decision(
+    config: AaestroConfig, metrics: Metrics | None, environ: Mapping[str, str]
+) -> DecisionClient | None:
+    """정리 질문의 결정 클라이언트 — provider 에 직접 (이그레스 프록시를 거치지 않는다, #1232).
+
+    provider 가 없으면 None 이고 WARN 한 번 (회차는 새 판정 없이 돈다 — 01 Decision Models 원칙 2).
+    ``key_env`` 가 비었으면 WARN 한 번 (env 이름만) 하고 자격증명 없이 부른다. 키 형식이 틀리면
+    어댑터의 ``CFG_001`` 로 기동이 실패한다 — 값은 싣지 않는다.
+    """
+    settings = config.memory.curation
+    if settings.provider is None or settings.model is None:
+        log.warning("memory curation runs without a decision provider", agent=CURATION_AGENT)
+        return None
+    from aaestro.decision.client import DecisionClient
+    from aaestro.decision.providers.registry import adapter_for
+
+    declared = config.decision.providers[settings.provider]
+    credential = environ.get(settings.key_env) if settings.key_env else None
+    if settings.key_env and not credential:
+        log.warning(
+            "memory curation decision key is not set",
+            agent=CURATION_AGENT,
+            setting=settings.key_env,
+        )
+        credential = None
+    provider = adapter_for(declared.kind)(
+        base_url=declared.base_url,
+        model=settings.model,
+        credential=credential,
+        timeout_s=config.decision.timeout_s,
+        allow_plaintext=declared.allow_plaintext,
+    )
+    return DecisionClient(
+        provider=provider,
+        agent=CURATION_AGENT,
+        provider_kind=declared.kind,
+        model=settings.model,
+        timeout_s=config.decision.timeout_s,
+        metrics=metrics,
+    )
 
 
 def _relative(path: str, root: Path) -> str:
@@ -175,6 +296,7 @@ def build_deployment(
     metrics: Metrics | None = None,
     access: AccessClient | None = None,
     admin_token: str | None = None,
+    environ: Mapping[str, str] | None = None,
 ) -> MemoryDeployment:
     """Assemble the Memory Service for a repository.
 
@@ -188,6 +310,7 @@ def build_deployment(
             plane 이 발급한 신원을 내밀고, 권한은 요청마다 레지스트리가 판정한다 (09 Access
             Enforcement). 정적 토큰을 함께 발급하면 회수가 닿지 않는 뒷문이 된다.
         admin_token: 운영자 관리 라우트의 자격 — 없으면 관리 라우트는 닫혀 있다 (#1031).
+        environ: 정리 provider 키 (``memory.curation.key_env``) 를 읽을 env — 기본은 프로세스 env.
 
     Returns:
         The app plus one token per declared agent (none in registry mode).
@@ -227,6 +350,13 @@ def build_deployment(
     indexer.warm(_stored_entries(service.store), chunk)
     recall = Recall(indexes=indexer.indexes, store=service.store, metrics=metrics)
     tokens = TokenRegistry()
+    # off 면 질문도 provider 도 읽지 않는다 — 지금과 같은 기동이다
+    targets: tuple[CurationTarget, ...] = ()
+    decision: DecisionClient | None = None
+    if config.memory.curation.mode != "off":
+        decisionsets = DecisionsetLoader(ModuleRegistry.under(root))
+        targets = _curation_targets(manifests, groups, loader, decisionsets)
+        decision = _curation_decision(config, metrics, os.environ if environ is None else environ)
 
     if access is not None:
         from aaestro.memory.gate import RegistryGate
@@ -244,6 +374,9 @@ def build_deployment(
             ),
             indexer=indexer,
             access=access,
+            store=service.store,
+            curation_targets=targets,
+            decision=decision,
         )
 
     issued: dict[str, str] = {}
@@ -270,6 +403,9 @@ def build_deployment(
         ),
         tokens=issued,
         indexer=indexer,
+        store=service.store,
+        curation_targets=targets,
+        decision=decision,
     )
 
 

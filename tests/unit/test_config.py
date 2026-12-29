@@ -851,3 +851,61 @@ def test_user_limits_default_and_refuse_unknown_keys(tmp_path):
         with pytest.raises(AaestroError) as exc_info:
             load_config("dev", config_dir=directory, environ={})
         assert exc_info.value.code == "CFG_001"
+
+
+# --- memory.curation (#1232) ----------------------------------------------------
+
+CURATION = (
+    DECISION
+    + """\
+memory:
+  curation:
+    mode: enforce
+    interval_s: 600
+    provider: jev
+    model: jev-1.13
+    key_env: CURATION_JEV_KEY
+"""
+)
+
+
+def test_memory_curation_is_off_by_default(tmp_path):
+    config = load_config("dev", config_dir=write(tmp_path, ""), environ={})
+
+    assert config.memory.curation.mode == "off"
+    assert config.memory.curation.provider is None
+
+
+def test_memory_curation_settings_are_accepted(tmp_path):
+    config = load_config("dev", config_dir=write(tmp_path, CURATION), environ={})
+
+    curation = config.memory.curation
+    assert (curation.mode, curation.interval_s, curation.provider) == ("enforce", 600, "jev")
+    assert curation.key_env == "CURATION_JEV_KEY"
+
+
+@pytest.mark.parametrize(
+    ("needle", "replacement"),
+    [
+        ("    mode: enforce\n", "    mode: delete\n"),
+        ("    interval_s: 600\n", "    interval_s: 0\n"),
+        ("    interval_s: 600\n", "    interval_s: -5\n"),
+        ("    interval_s: 600\n", "    interval_s: .inf\n"),
+        ("    provider: jev\n", "    provider: missing-provider\n"),
+        ("    model: jev-1.13\n", ""),
+        ("    provider: jev\n", ""),
+        ("    key_env: CURATION_JEV_KEY\n", "    key_env: sk-not-an-env-name\n"),
+        ("    key_env: CURATION_JEV_KEY\n", "    key_env: CURATION_JEV_KEY\n    typo: 1\n"),
+    ],
+)
+def test_invalid_memory_curation_settings_are_cfg_001(tmp_path, needle, replacement):
+    assert needle in CURATION
+    body = CURATION.replace(needle, replacement, 1)
+
+    with pytest.raises(AaestroError) as exc_info:
+        load_config("dev", config_dir=write(tmp_path, body), environ={})
+
+    assert exc_info.value.code == "CFG_001"
+    # key_env 자리에 잘못 적힌 비밀 값이 에러에 실리지 않는다
+    assert "sk-not-an-env-name" not in str(exc_info.value.details)
+    assert "sk-not-an-env-name" not in str(exc_info.value)

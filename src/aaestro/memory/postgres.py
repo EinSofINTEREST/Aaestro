@@ -19,10 +19,12 @@ from aaestro.memory.entry import MemoryEntry
 from aaestro.memory.store import (
     ACTIVE_ONLY_SQL,
     PENDING_REJECTS_SQL,
+    PURGEABLE_SQL,
     UNJUDGED_SQL,
     DriverErrors,
     TombstoneOp,
     converts_driver_errors,
+    like_prefix,
     validate_entry,
 )
 
@@ -341,6 +343,23 @@ class PostgresMemoryStore:
             cursor.execute(query, params)
             rows = cursor.fetchall()
         return tuple(str(row["entry_id"]) for row in rows)
+
+    def curation_purgeable(
+        self, space: str, *, decided_by_prefix: str, before: datetime, limit: int
+    ) -> tuple[str, ...]:
+        """유예가 지난 정리 비활성화 항목 id — 쿼리 한 번."""
+        params = (space, like_prefix(decided_by_prefix), before.isoformat(), limit)
+        with self._conn.cursor() as cursor:
+            cursor.execute(PURGEABLE_SQL.format(param="%s"), params)
+            rows = cursor.fetchall()
+        return tuple(str(row["entry_id"]) for row in rows)
+
+    def count_space(self, space: str) -> int:
+        """space 의 항목 수."""
+        with self._conn.cursor() as cursor:
+            cursor.execute("SELECT COUNT(*) AS n FROM memory_entries WHERE space = %s", (space,))
+            row = cursor.fetchone()
+        return int(row["n"]) if row is not None else 0
 
     def list_space(
         self,

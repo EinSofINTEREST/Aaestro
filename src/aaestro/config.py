@@ -634,10 +634,40 @@ class RegistryConfig(BaseModel):
     roots: RegistryRoots = Field(default_factory=RegistryRoots)
 
 
+class MemoryCurationConfig(BaseModel):
+    """Memory curation loop settings (09 Curation).
+
+    메모리 정리 루프 설정 (#1232). 질문 · 상한은 memoryset 의 ``curation`` 이, provider · 모드는
+    여기가 정한다. provider 키는 값이 아니라 env 이름 (``key_env``) 으로만 선언한다.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    mode: Literal["off", "record", "enforce"] = "off"
+    """``off`` 는 루프를 띄우지 않는다. ``record`` 는 판정만, ``enforce`` 는 비활성화 · 유예 뒤
+    삭제도 한다."""
+    interval_s: float = Field(default=3600.0, gt=0, allow_inf_nan=False)
+    provider: str | None = None
+    """``decision.providers`` 의 키 — 없으면 회차는 결정 모델 없이 돈다 (새 판정 없음)."""
+    model: str | None = Field(default=None, min_length=1)
+    key_env: str | None = Field(default=None, pattern=r"^[A-Z_][A-Z0-9_]*$")
+    """provider 키를 담은 env 이름 — 없으면 자격증명 없이 부른다."""
+
+    @model_validator(mode="after")
+    def _provider_settings(self) -> MemoryCurationConfig:
+        if self.provider is None and (self.model is not None or self.key_env is not None):
+            raise ValueError("memory.curation.model and key_env need a provider")
+        if self.provider is not None and self.model is None:
+            raise ValueError("memory.curation.provider needs a model")
+        return self
+
+
 class MemoryConfig(BaseModel):
     """Memory service settings."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
+
+    curation: MemoryCurationConfig = Field(default_factory=MemoryCurationConfig)
 
     backend: Literal["sqlite", "postgres"] = "sqlite"
     index_lag_target_s: float = Field(default=5.0, gt=0, allow_inf_nan=False)
@@ -754,6 +784,13 @@ class AaestroConfig(BaseModel):
     decision: DecisionConfig = Field(default_factory=DecisionConfig)
     access: AccessConfig = Field(default_factory=AccessConfig)
     observability: ObservabilityConfig = Field(default_factory=ObservabilityConfig)
+
+    @model_validator(mode="after")
+    def _curation_provider_declared(self) -> AaestroConfig:
+        provider = self.memory.curation.provider
+        if provider is not None and provider not in self.decision.providers:
+            raise ValueError("memory.curation.provider must name a decision.providers key")
+        return self
 
 
 def _coerce(raw: str) -> Any:
@@ -907,6 +944,7 @@ __all__ = [
     "AaestroConfig",
     "McpConfig",
     "MemoryConfig",
+    "MemoryCurationConfig",
     "ObservabilityConfig",
     "OrchestratorConfig",
     "ProtocolsConfig",

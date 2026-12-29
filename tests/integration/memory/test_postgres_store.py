@@ -131,6 +131,8 @@ CODE_BY_METHOD = {
     "judged": "MEM_004",
     "curation_candidates": "MEM_004",
     "pending_rejects": "MEM_004",
+    "curation_purgeable": "MEM_004",
+    "count_space": "MEM_004",
 }
 """메서드 → 실패 코드 — 구현의 분류 상수에서 뽑지 않고 여기 적는다."""
 

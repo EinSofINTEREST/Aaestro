@@ -7,17 +7,19 @@
 순서는 읽기 → 판정 → 기록 → 효과다. 판정은 한 트랜잭션으로 기록한 **뒤에** 비활성화하므로, 비활성화
 도중 끊겨도 다음 회차가 저장된 reject (``pending_rejects``) 로 마저 끝낸다.
 
-아직 호출하는 곳이 없다 — Memory Service 루프 등록 · 설정 키 · memoryset 정책 연결은
-다음 하위 단계다.
+Memory Service 가 설정 ``memory.curation`` 으로 ``curation_loop`` 를 띄운다 (#1232) — space 마다
+회차를 직렬로 부르고, ``enforce`` 면 유예가 지난 정리 비활성화 항목을 지운다 (``purge_expired``).
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections import Counter
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Any, Final, Protocol
 from uuid import uuid4
 
 import structlog
@@ -30,14 +32,13 @@ from aaestro.memory.telemetry import space_label
 from aaestro.observability.logging import LogField
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
-    from datetime import datetime
+    from collections.abc import Awaitable, Callable, Sequence
 
     from aaestro.core.decision import Decision, Question
     from aaestro.decision.client import DecisionClient
     from aaestro.memory.entry import MemoryEntry
     from aaestro.memory.store import MemoryStore
-    from aaestro.modules.memoryset import MemoryKind
+    from aaestro.modules.memoryset import CurationSpec, MemoryKind
     from aaestro.observability.metrics import Metrics
 
 log = structlog.get_logger(__name__)
@@ -59,6 +60,20 @@ DEACTIVATION_REASON: Final = "rejected by memory curation question"
 STATUS_COMPLETED: Final = "completed"
 STATUS_HALTED: Final = "halted"
 STATUS_FAILED: Final = "failed"
+DECIDED_BY_PREFIX: Final = "curation:"
+"""정리 비활성화 기록의 ``decided_by`` 접두 — 유예 뒤 삭제는 이 기록만 본다 (운영자는
+``operator``)."""
+
+
+class StoreRunner(Protocol):
+    """Runs a store call somewhere and awaits it — the store worker in the service."""
+
+    def __call__[T](self, fn: Callable[..., T], /, *args: Any, **kwargs: Any) -> Awaitable[T]: ...
+
+
+async def run_inline[T](fn: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
+    """저장소를 그 자리에서 부른다 — worker 없는 호출 (테스트 · 단독 실행) 의 기본값."""
+    return fn(*args, **kwargs)
 
 
 class CurationMode(StrEnum):
@@ -95,6 +110,7 @@ async def run_curation_pass(
     mode: CurationMode = CurationMode.RECORD,
     clock: Callable[[], datetime],
     metrics: Metrics | None = None,
+    run: StoreRunner = run_inline,
 ) -> CurationResult:
     """Run one curation pass over ``space``.
 
@@ -124,8 +140,9 @@ async def run_curation_pass(
     태그 · 본문으로 ``max_state_chars`` 에 들도록 후보가 10건 미만으로 줄어든 회차도 비율을 보지
     않는다 — 회차 상한 (``max_deactivations``) 만 지킨다.
 
-    shortcut: 저장소를 이벤트 루프에서 직접 부른다 — 루프 등록 단계에서 저장소 worker 스레드로
-    옮긴다 (09 Write Path 5).
+    저장소 호출은 ``run`` 으로 돈다 — Memory Service 는 저장소 worker (09 Write Path 5) 를 넘기고,
+    결정 호출은 그 밖에서 기다린다 (worker 를 쥐고 provider 를 기다리지 않는다). 후보 읽기 하나와
+    기록 · 적용 하나, 두 worker 작업이다.
 
     Raises:
         AaestroError: 저장소 실패 (``MEM_00x``) — 결정 모델 실패는 던지지 않는다 (unavailable).
@@ -175,6 +192,7 @@ async def run_curation_pass(
             limit=max_candidates,
             now=clock(),
             pass_id=pass_id,
+            run=run,
         )
         bands = Counter(str(d.band) for d in decisions)
         if (
@@ -189,33 +207,21 @@ async def run_curation_pass(
             )
             _count_pass(metrics, space, STATUS_HALTED)
             return CurationResult(STATUS_HALTED, bands, unavailable, 0)
-        store.record_judgments(
-            space,
-            question_ref,
-            [
+        deactivated = await run(
+            _record_and_apply,
+            store,
+            space=space,
+            question_ref=question_ref,
+            judgments=[
                 (e.entry_id, str(d.band), d.probability)
                 for e, d in zip(candidates, decisions, strict=True)
             ],
-            at=clock(),
+            enforce=mode is CurationMode.ENFORCE,
+            keep_kinds=keep_kinds,
+            max_deactivations=max_deactivations,
+            clock=clock,
+            metrics=metrics,
         )
-        deactivated = 0
-        if mode is CurationMode.ENFORCE:
-            for entry_id in store.pending_rejects(
-                space, question_ref, exclude_kinds=keep_kinds, limit=max_deactivations
-            ):
-                store.tombstone(
-                    space,
-                    entry_id,
-                    op=TombstoneOp.DEACTIVATE,
-                    reason=DEACTIVATION_REASON,
-                    decided_by=f"curation:{question_ref}",
-                    at=clock(),
-                )
-                deactivated += 1
-                if metrics is not None:
-                    metrics.counter("aaestro_memory_curation_deactivations_total").labels(
-                        space=space_label(space)
-                    ).inc()
     except AaestroError as err:
         log.error("memory curation pass failed", **context, **{LogField.ERROR_CODE: err.code})
         _count_pass(metrics, space, STATUS_FAILED)
@@ -243,19 +249,21 @@ async def _judge(
     limit: int,
     now: datetime,
     pass_id: str,
+    run: StoreRunner,
 ) -> tuple[list[Decision], tuple[MemoryEntry, ...], bool]:
     """후보를 묶음 한 요청에 묻는다 — ``(판정, 후보, unavailable)``. 모델 없으면 묻지 않는다."""
     if decision is None:
         return [], (), False
-    candidates = store.curation_candidates(
+    candidates, corrected = await run(
+        _candidates,
+        store,
         space,
         question_ref,
-        exclude_kinds=keep_kinds,
-        limit=min(limit, decision.provider.max_questions),
+        keep_kinds,
+        min(limit, decision.provider.max_questions),
     )
     if not candidates:
         return [], (), False
-    corrected = store.superseded(space, [e.entry_id for e in candidates])
     items = [_item(e, now=now, corrected=e.entry_id in corrected) for e in candidates]
     # 본문은 신뢰하지 않는 데이터다 — 자른 뒤 프레임워크 표기를 무력화한다
     contents = [defang(e.content[:MAX_CONTENT_CHARS]) for e in candidates]
@@ -301,6 +309,58 @@ async def _judge(
                 agent=decision.agent, use=CURATION, question=question.name, band=d.band
             ).inc()
     return decisions, candidates, False
+
+
+def _candidates(
+    store: MemoryStore,
+    space: str,
+    question_ref: str,
+    keep_kinds: Sequence[MemoryKind],
+    limit: int,
+) -> tuple[tuple[MemoryEntry, ...], set[str]]:
+    """후보와 그중 정정으로 대체된 id — worker 작업 하나."""
+    candidates = store.curation_candidates(
+        space, question_ref, exclude_kinds=keep_kinds, limit=limit
+    )
+    if not candidates:
+        return (), set()
+    return candidates, store.superseded(space, [e.entry_id for e in candidates])
+
+
+def _record_and_apply(
+    store: MemoryStore,
+    *,
+    space: str,
+    question_ref: str,
+    judgments: Sequence[tuple[str, str, float]],
+    enforce: bool,
+    keep_kinds: Sequence[MemoryKind],
+    max_deactivations: int,
+    clock: Callable[[], datetime],
+    metrics: Metrics | None,
+) -> int:
+    """판정을 기록하고 ``enforce`` 면 저장된 reject 를 상한까지 비활성화한다 — worker 작업 하나."""
+    store.record_judgments(space, question_ref, judgments, at=clock())
+    if not enforce:
+        return 0
+    deactivated = 0
+    for entry_id in store.pending_rejects(
+        space, question_ref, exclude_kinds=keep_kinds, limit=max_deactivations
+    ):
+        store.tombstone(
+            space,
+            entry_id,
+            op=TombstoneOp.DEACTIVATE,
+            reason=DEACTIVATION_REASON,
+            decided_by=f"{DECIDED_BY_PREFIX}{question_ref}",
+            at=clock(),
+        )
+        deactivated += 1
+        if metrics is not None:
+            metrics.counter("aaestro_memory_curation_deactivations_total").labels(
+                space=space_label(space)
+            ).inc()
+    return deactivated
 
 
 def _item(entry: MemoryEntry, *, now: datetime, corrected: bool) -> dict[str, object]:
@@ -359,4 +419,164 @@ def _count_pass(metrics: Metrics | None, space: str, status: str) -> None:
         ).inc()
 
 
-__all__ = ["CURATION", "CurationMode", "CurationResult", "run_curation_pass"]
+@dataclass(frozen=True)
+class CurationTarget:
+    """One space the loop curates, with its memoryset policy and resolved question.
+
+    정리 루프가 도는 space 하나 — ``question_ref`` 는 선언의 ``curation.question`` 그대로
+    (버전 포함).
+    """
+
+    space: str
+    description: str
+    question: Question
+    question_ref: str
+    policy: CurationSpec
+
+
+def utc_now() -> datetime:
+    """서비스 시계 — 비활성화 기록 · 유예 비교가 같은 UTC 문자열 형식을 쓴다."""
+    return datetime.now(UTC)
+
+
+async def curation_loop(
+    targets: Sequence[CurationTarget],
+    *,
+    store: MemoryStore,
+    decision: DecisionClient | None,
+    mode: CurationMode,
+    interval_s: float,
+    forget: Callable[[str, str], None],
+    run: StoreRunner = run_inline,
+    clock: Callable[[], datetime] = utc_now,
+    metrics: Metrics | None = None,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> None:
+    """Curate every target every ``interval_s`` until cancelled.
+
+    ``interval_s`` 마다 ``curate_once`` 를 부른다 — 끝나지 않는다 (취소로 멈춘다).
+    shortcut: 대상 · 정책은 기동 때 한 번 정한다, 선언을 바꾸면 재시작해야 반영된다.
+    """
+    while True:
+        await sleep(interval_s)
+        await curate_once(
+            targets,
+            store=store,
+            decision=decision,
+            mode=mode,
+            forget=forget,
+            run=run,
+            clock=clock,
+            metrics=metrics,
+        )
+
+
+async def curate_once(
+    targets: Sequence[CurationTarget],
+    *,
+    store: MemoryStore,
+    decision: DecisionClient | None,
+    mode: CurationMode,
+    forget: Callable[[str, str], None],
+    run: StoreRunner = run_inline,
+    clock: Callable[[], datetime] = utc_now,
+    metrics: Metrics | None = None,
+) -> None:
+    """One sweep: for each space in turn, a pass (over the trigger) then, in enforce, the purge.
+
+    space 를 하나씩 **직렬로** 돈다 — 같은 space 의 회차가 겹치지 않게 (``run_curation_pass``).
+    회차는 저장 항목 수가 ``trigger_entries`` 를 넘을 때만 (09 Curation 2), 유예 뒤 삭제는
+    ``enforce`` 에서 항목 수와 무관하게 돈다. space 하나의 실패는 WARN 으로 남기고 다음 space 로
+    간다 — 취소는 그대로 올라간다.
+    """
+    for target in targets:
+        policy = target.policy
+        try:
+            if await run(store.count_space, target.space) > policy.trigger_entries:
+                await run_curation_pass(
+                    store,
+                    decision,
+                    space=target.space,
+                    description=target.description,
+                    question=target.question,
+                    question_ref=target.question_ref,
+                    keep_kinds=policy.keep_kinds,
+                    max_deactivations=policy.max_tombstones_per_pass,
+                    mode=mode,
+                    clock=clock,
+                    metrics=metrics,
+                    run=run,
+                )
+            if mode is CurationMode.ENFORCE:
+                await run(
+                    purge_expired,
+                    store,
+                    target.space,
+                    grace_days=policy.grace_days,
+                    limit=policy.max_tombstones_per_pass,
+                    now=clock(),
+                    forget=forget,
+                )
+        except Exception as err:  # noqa: BLE001 — space 하나의 실패가 다음 space 를 막지 않는다
+            code = err.code if isinstance(err, AaestroError) else None
+            log.warning(
+                "memory curation space skipped after failure",
+                **{
+                    LogField.MEMORY_SPACE: target.space,
+                    LogField.DECISION_USE: CURATION,
+                    LogField.ERROR_CODE: code,
+                },
+                exc_info=err,
+            )
+
+
+def purge_expired(
+    store: MemoryStore,
+    space: str,
+    *,
+    grace_days: int,
+    limit: int,
+    now: datetime,
+    forget: Callable[[str, str], None],
+) -> int:
+    """Delete entries curation deactivated more than ``grace_days`` ago — one worker job.
+
+    정리가 비활성화했고 (마지막 기록) 유예가 지난 항목을 지운다 — 판정 · 비활성화 기록과 색인까지.
+    운영자 비활성화 · 복원 · 유예 안 · 같은 space 의 저장된 항목을 대체 중인 항목은 남는다
+    (``MemoryStore.curation_purgeable``). 조회와 삭제가 한 worker 작업이라 그 사이 HTTP 의 복원이
+    끼지 않는다 (같은 프로세스 안).
+    """
+    ids = store.curation_purgeable(
+        space,
+        decided_by_prefix=DECIDED_BY_PREFIX,
+        before=now - timedelta(days=grace_days),
+        limit=limit,
+    )
+    if not ids:
+        return 0
+    removed = store.purge(ids)
+    for entry_id in ids:
+        forget(space, entry_id)
+    log.info(
+        "memory curation purged deactivated entries",
+        **{LogField.MEMORY_SPACE: space, LogField.DECISION_USE: CURATION},
+        purged=removed,
+        grace_days=grace_days,
+    )
+    return removed
+
+
+__all__ = [
+    "CURATION",
+    "DECIDED_BY_PREFIX",
+    "CurationMode",
+    "CurationResult",
+    "CurationTarget",
+    "StoreRunner",
+    "curate_once",
+    "curation_loop",
+    "purge_expired",
+    "run_curation_pass",
+    "run_inline",
+    "utc_now",
+]

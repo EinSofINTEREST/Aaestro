@@ -374,6 +374,9 @@ def create_app(
             item for item in indexer.queue.pending if item[0].entry_id != entry_id
         ]
 
+    # 정리 루프의 유예 뒤 삭제 (``__main__._run``) 도 같은 색인 정리를 쓴다
+    app.state.memory_forget = forget
+
     def tombstone(entry_id: str, op: TombstoneOp, reason: str) -> str:
         """비활성화 · 복원 — 거른 id 와 기록을 worker 작업 하나로 (감사 줄 순서가 그대로다)."""
         return service.tombstone(operator_target(entry_id, op=op), op=op, reason=reason)
