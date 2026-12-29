@@ -372,10 +372,13 @@ def build_deployment(
     targets: tuple[CurationTarget, ...] = ()
     decision: DecisionClient | None = None
     if config.memory.curation.mode != "off":
-        decisionsets = DecisionsetLoader(ModuleRegistry.under(root))
+        # 설정 registry.roots 를 따른다 — 정리 대상의 memoryset · 질문을 같은 레지스트리에서 읽는다
+        registry = ModuleRegistry(catalog.roots)
+        decisionsets = DecisionsetLoader(registry)
         provider = config.memory.curation.provider
         locales = config.decision.providers[provider].locales if provider else None
-        targets = _curation_targets(manifests, groups, loader, decisionsets, locales)
+        curated = MemorysetLoader(registry)
+        targets = _curation_targets(manifests, groups, curated, decisionsets, locales)
         decision = _curation_decision(config, metrics, os.environ if environ is None else environ)
 
     if access is not None:

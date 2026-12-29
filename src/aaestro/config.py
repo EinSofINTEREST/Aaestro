@@ -653,6 +653,12 @@ class MemoryCurationConfig(BaseModel):
     key_env: str | None = Field(default=None, pattern=r"^[A-Z_][A-Z0-9_]*$")
     """provider 키를 담은 env 이름 — 없으면 자격증명 없이 부른다."""
 
+    @field_validator("mode", mode="before")
+    @classmethod
+    def _yaml_off(cls, value: object) -> object:
+        # YAML 1.1 은 따옴표 없는 off 를 False 로 읽는다 (파일 · env) — on 은 모호해 그대로 거절
+        return "off" if value is False else value
+
     @model_validator(mode="after")
     def _provider_settings(self) -> MemoryCurationConfig:
         if self.provider is None and (self.model is not None or self.key_env is not None):

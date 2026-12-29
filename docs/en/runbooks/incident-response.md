@@ -245,9 +245,17 @@ question or its bands are wrong for that space.
    earlier passes are deactivated without asking the decision model or checking the ratio.
    To keep the space as it is while you investigate, run curation in `record` mode — set
    `memory.curation.mode: record` in the framework config and restart the Memory Service;
-   `record` stores judgments without deactivating or purging anything.
-3. Recalibrate or rewrite the question (06 Calibration) and bump the decisionset version.
-   A new version re-asks every entry. Do not raise the ratio limit to silence the alert.
+   `record` stores judgments without deactivating or purging anything. Switching to `record`
+   and restarting only stops changes made after shutdown completes: deactivations and purges
+   already handed to the store worker finish during shutdown, so check the space's
+   tombstones for changes made around the restart separately.
+3. Recalibrate or rewrite the question (06 Calibration) and publish it as a new decisionset
+   version. Bumping the decisionset alone changes nothing: the loop reads the memoryset's
+   `curation.question`, a full versioned ref. Published versions are immutable, so publish a
+   new memoryset version whose `curation.question` points to the new ref, move the attachments
+   (manifest · group · global) to it, and restart the Memory Service — targets are built once
+   at startup. Judgments are stored per question ref, so the new ref re-asks every entry.
+   Do not raise the ratio limit to silence the alert.
 
 ## Escalation
 

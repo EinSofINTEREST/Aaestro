@@ -201,9 +201,12 @@ async def _run(
                 )
         finally:
             try:
-                await _close_decision(deployment)
-                if access is not None:
-                    await access.aclose()
+                try:
+                    await _close_decision(deployment)
+                finally:
+                    # 닫기를 기다리다 취소돼도 access 정리는 돈다 — 취소는 그 뒤에 그대로 전파된다
+                    if access is not None:
+                        await access.aclose()
             finally:
                 # 종료 직전 한 번 더 비운다 — 버리면 그 항목은 영원히 검색되지 않는다.
                 # 같은 worker 에 넣고 닫기를 기다린다: 진행 중이던 drain 이 끝난 뒤에 돈다.

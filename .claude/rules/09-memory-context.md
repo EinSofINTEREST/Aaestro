@@ -480,7 +480,7 @@ agentd 가 태스크 프롬프트를 구성할 때:
    > `memory curation space skipped after failure` (`memory_space` · `error_code`) 뒤 다음 space 로 간다. `enforce` 만 유예 뒤 삭제를 한다 —
    > 마지막 기록이 정리 (`decided_by` 가 `curation:` 으로 시작) 의 `deactivate` 이고 그 시각이 `grace_days` 보다 오랜 항목을 회차 상한까지
    > `purge` 하고 색인에서도 뺀다 (운영자 delete 와 같은 길). 운영자의 비활성화 · 복원된 항목 · 유예 안의 항목 · 같은 space 의 저장된 항목을 대체하고
-   > 있는 항목 · 지금의 `keep_kinds` kind 항목은 지우지 않는다 (Entry Rules 1). 비활성화 기록과 유예 비교의 시계는 UTC 로 정규화하고 naive 시계는 `MEM_002` 다. 종료는 진행 중인 회차를 끊는다 — 판정 기록 전에 끊기면 아무것도 남지 않는다
+   > 있는 항목 · 지금의 `keep_kinds` kind 항목은 지우지 않는다 (Entry Rules 1). 비활성화 기록과 유예 비교의 시계는 UTC 로 정규화하고 naive 시계는 `MEM_002` 다. 종료는 진행 중인 회차를 끊는다 — 아직 저장소 worker 에 넘기지 않은 쓰기만 건너뛴다. 이미 넘긴 판정 기록 · 비활성화 · 삭제는 끝까지 돈다 (`on_worker` 의 shield, Write Path 5)
    > 요약 (summarize) 압축과 요약 유지보수 그래프는 제거됐다 (#1217).
 3. **Service run 필수**: 상주 그래프의 run scope 는 정리 없이는 무한 성장 —
    service 그래프가 부착하는 run scope memoryset 은 `curation` 선언 필수 (배포 검증, `MOD_003`)

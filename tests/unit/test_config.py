@@ -884,6 +884,33 @@ def test_memory_curation_settings_are_accepted(tmp_path):
     assert curation.key_env == "CURATION_JEV_KEY"
 
 
+def test_an_unquoted_off_mode_reads_as_off_from_the_file_and_the_env(tmp_path):
+    """YAML 1.1 은 따옴표 없는 off 를 False 로 읽는다 — 파일과 env override 모두 off 로 받는다."""
+    from_file = load_config(
+        "dev", config_dir=write(tmp_path, "memory:\n  curation:\n    mode: off\n"), environ={}
+    )
+    from_env = load_config(
+        "dev",
+        config_dir=write(tmp_path, CURATION),
+        environ={"AAESTRO_MEMORY__CURATION__MODE": "off"},
+    )
+
+    assert from_file.memory.curation.mode == "off"
+    assert from_env.memory.curation.mode == "off"
+
+
+@pytest.mark.parametrize("value", ["on", "yes", "true"])
+def test_an_unquoted_on_mode_is_refused_as_ambiguous(tmp_path, value):
+    with pytest.raises(AaestroError) as exc_info:
+        load_config(
+            "dev",
+            config_dir=write(tmp_path, f"memory:\n  curation:\n    mode: {value}\n"),
+            environ={},
+        )
+
+    assert exc_info.value.code == "CFG_001"
+
+
 @pytest.mark.parametrize(
     ("needle", "replacement"),
     [

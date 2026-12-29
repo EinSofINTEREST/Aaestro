@@ -14,6 +14,7 @@ from typing import Any
 
 import httpx
 import pytest
+import yaml
 from structlog.testing import capture_logs
 
 from aaestro.config import AaestroConfig, MemoryCurationConfig, load_config
@@ -423,10 +424,20 @@ def test_record_assembles_every_persistent_curated_space(token_root):
     with capture_logs() as logs:
         deployment = build_deployment(_config(mode="record"), root=token_root)
 
-    spaces = {t.space for t in deployment.curation_targets}
-    agents = {p.parent.name for p in (REPO_ROOT / "agents").glob("*/manifest.yaml")}
-    assert {"group:research:knowledge", "global:global:org"} <= spaces
-    assert {s for s in spaces if s.startswith("local:")} <= {f"local:{a}:longterm" for a in agents}
+    # 기대 집합은 저장소 선언에서 따로 읽는다 — 부분집합이면 local 대상이 전부 빠져도 통과한다
+    local = {
+        f"local:{doc['metadata']['name']}:{space['as']}"
+        for doc in (
+            yaml.safe_load(p.read_text()) for p in (REPO_ROOT / "agents").glob("*/manifest.yaml")
+        )
+        for space in (doc["spec"].get("memory") or {}).get("spaces", [])
+    }
+    assert local
+    assert {t.space for t in deployment.curation_targets} == {
+        *local,
+        "group:research:knowledge",
+        "global:global:org",
+    }
     assert all(
         t.question_ref.startswith("decisionsets/memory-curation@")
         for t in deployment.curation_targets
@@ -576,3 +587,71 @@ def test_a_naive_clock_is_refused():
         aware_utc(datetime(2026, 12, 25))  # noqa: DTZ001 — naive 시계를 일부러 만든다
 
     assert exc_info.value.code == "MEM_002"
+
+
+def test_curation_questions_follow_the_configured_decisionset_root(tmp_path):
+    """``registry.roots.decisionsets`` 를 기본 배치 밖에 두어도 정리 질문을 그곳에서 찾는다."""
+    root = tmp_path / "moved-root"
+    (root / "modules").mkdir(parents=True)
+    for name in ("agents", "groups", "configs"):
+        (root / name).symlink_to(REPO_ROOT / name, target_is_directory=True)
+    for kind in ("skillsets", "promptsets", "memorysets", "skillpacks"):
+        (root / "modules" / kind).symlink_to(REPO_ROOT / "modules" / kind, target_is_directory=True)
+    (root / "elsewhere").mkdir()
+    (root / "elsewhere" / "decisionsets").symlink_to(
+        REPO_ROOT / "modules" / "decisionsets", target_is_directory=True
+    )
+    (root / "graphs").mkdir()
+    config = _config(mode="record")
+    roots = {**config.registry.roots.model_dump(), "decisionsets": "./elsewhere/decisionsets"}
+    moved = config.model_copy(
+        update={
+            "registry": config.registry.model_copy(
+                update={"roots": type(config.registry.roots)(**roots)}
+            )
+        }
+    )
+
+    deployment = build_deployment(moved, root=root)
+
+    assert deployment.curation_targets
+
+
+async def test_a_cancel_while_closing_the_decision_client_still_closes_access(monkeypatch):
+    """provider 닫기를 기다리는 중 취소가 와도 access 정리는 돌고, 취소는 그대로 올라간다."""
+    closing = asyncio.Event()
+
+    class Stuck(FakeDecisionModel):
+        async def aclose(self) -> None:
+            closing.set()
+            await asyncio.Event().wait()
+
+    class Access:
+        closed = False
+
+        async def watch(self) -> None:
+            await asyncio.Event().wait()
+
+        async def aclose(self) -> None:
+            Access.closed = True
+
+    store = SqliteMemoryStore()
+    app, _access, _ = _app(store, IndexRegistry(embedder=HashEmbedder()))
+
+    async def serve(self) -> None:
+        return None
+
+    monkeypatch.setattr(entry.uvicorn.Server, "serve", serve)
+    deployment = MemoryDeployment(
+        app=app, store=store, access=Access(), decision=client_of(Stuck({QUESTION.name: ACT}))
+    )
+    running = asyncio.create_task(
+        entry._run(deployment, 0, interval_s=60, curation=MemoryCurationConfig())  # noqa: SLF001
+    )
+    await asyncio.wait_for(closing.wait(), WAIT_S)
+    running.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    assert Access.closed
+    store.close()
