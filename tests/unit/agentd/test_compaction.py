@@ -35,6 +35,7 @@ from aaestro.agentd.providers.openai_compat import to_messages
 from aaestro.agentd.telemetry import ExecutorTelemetry
 from aaestro.core.agent import ModelUsage, TaskConfig, TaskStatus
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.events import CompactionEvent
 from aaestro.core.manifest import ContextDeclaration, ModelConfig, ModelOverride
 from aaestro.core.markers import STEER_HEADER, TOOL_RESULT_CLEARED, UNTRUSTED_INSTRUCTIONS
 from aaestro.modules.boundary import (
@@ -386,7 +387,8 @@ async def test_a_failed_summary_leaves_the_conversation_and_stops_compaction(sum
     assert rig.compactions("summarize", "threshold", "failed") == 1
     events = [e["event"] for e in logs]
     assert "conversation compaction failed" in events
-    assert "conversation compaction stopped, context keeps refilling" in events
+    assert "conversation compaction stopped after a failed summary" in events
+    assert "conversation compaction stopped, context keeps refilling" not in events
     assert sum(is_summary_request(r[1]) for r in rig.model.requests) == 1
 
 
@@ -427,7 +429,8 @@ async def test_cancel_during_the_summary_propagates_without_a_record():
     rig = summary_rig(text("s"))
     rig.model.__class__ = Hanging
     run = asyncio.create_task(rig.executor.execute(make_task()))
-    await started.wait()
+    # 요약을 부르지 않는 회귀는 여기서 멈추지 않고 실패한다
+    await asyncio.wait_for(started.wait(), timeout=5)
     run.cancel()
 
     with pytest.raises(asyncio.CancelledError):
@@ -699,3 +702,211 @@ async def test_usage_of_the_summary_is_part_of_the_task_usage():
     result = await rig.executor.execute(make_task())
 
     assert (result.usage.input_tokens, result.usage.output_tokens) == (11, 3)
+
+
+# --- 스트림 이벤트 ----------------------------------------------------------------
+
+
+async def streamed(executor: Executor) -> list[Any]:
+    return [event async for event in executor.stream(make_task())]
+
+
+async def test_a_threshold_compaction_is_announced_at_the_boundary_before_the_next_call():
+    rig = Rig(five_rounds(), window=20_000, results={n: chars(4_000) for n in "abcde"})
+
+    events = await streamed(rig.executor)
+
+    kinds = [event.type for event in events]
+    compactions = [event for event in events if isinstance(event, CompactionEvent)]
+    assert len(compactions) == 1
+    [event] = compactions
+    assert (event.stage, event.trigger, event.turn, event.cleared) == ("clear", "threshold", 5, 2)
+    assert event.tokens_after < event.tokens_before
+    # 회차 4 의 도구 결과 뒤, 회차 5 의 출력 앞 — 경계 자리다
+    at = kinds.index("compaction")
+    assert kinds[at - 1] == "tool_result"
+    assert kinds[at + 1 :] == ["token", "done"]
+    # 대화 · 결과 본문은 싣지 않는다
+    assert "x" * 50 not in event.model_dump_json()
+
+
+async def test_a_summary_compaction_is_announced_and_a_failed_one_is_not():
+    ok = summary_rig(text("s"))
+    failed = summary_rig(text(""))
+
+    ok_events = [e for e in await streamed(ok.executor) if isinstance(e, CompactionEvent)]
+    failed_events = [e for e in await streamed(failed.executor) if isinstance(e, CompactionEvent)]
+
+    assert [(e.stage, e.trigger, e.folded_messages) for e in ok_events] == [
+        ("summarize", "threshold", 4)
+    ]
+    assert failed_events == []
+
+
+async def test_below_the_threshold_no_compaction_event():
+    rig = Rig([tool_round("a"), text("done")], results={"a": "small"})
+
+    assert not any(isinstance(e, CompactionEvent) for e in await streamed(rig.executor))
+
+
+async def test_a_recovery_compaction_is_announced_after_the_model_call_of_that_turn():
+    rig = Chained(rounds_then(overflow(), text("summary"), text("done")))
+
+    events = [event async for event in rig.executor.stream(make_task())]
+
+    kinds = [event.type for event in events]
+    compactions = [e for e in events if isinstance(e, CompactionEvent)]
+    assert [(e.stage, e.trigger, e.turn) for e in compactions] == [
+        ("clear", "overflow", 4),
+        ("summarize", "overflow", 4),
+    ]
+    # 복구한 호출이 답한 뒤, 그 응답의 출력보다 먼저
+    assert kinds[-4:] == ["compaction", "compaction", "token", "done"]
+
+
+async def test_a_recovery_whose_call_still_fails_ends_with_only_the_terminal_event():
+    rig = Chained(
+        rounds_then(overflow(), text("summary"), overflow()),
+        [overflow()],
+    )
+
+    events = [event async for event in rig.executor.stream(make_task())]
+
+    assert events[-1].type == "error"
+    assert not any(isinstance(e, CompactionEvent) for e in events)
+
+
+def test_the_agentd_frame_carries_the_compaction_event():
+    from pydantic import TypeAdapter
+
+    from aaestro.agentd.server import _sse_frame
+    from aaestro.core.events import TaskEvent
+
+    sent = CompactionEvent(
+        task_id="t", stage="clear", trigger="threshold", turn=1, tokens_before=5, tokens_after=1
+    )
+
+    line = _sse_frame(sent, AGENT).decode()
+
+    assert line.startswith("data: ")
+    assert TypeAdapter(TaskEvent).validate_json(line[len("data: ") :].strip()) == sent
+
+
+# --- qa 피드백 1회차 -------------------------------------------------------------
+
+
+def priced(
+    name: str, *, input_tokens: int, output_tokens: int = 0, content: str = ""
+) -> ModelResponse:
+    """provider 집계를 실은 도구 호출 응답 — 임계 추정의 기준이 된다."""
+    return ModelResponse(
+        content=content,
+        tool_calls=(ToolCall(id=f"id-{name}", name=name),),
+        usage=ModelUsage(input_tokens=input_tokens, output_tokens=output_tokens),
+    )
+
+
+async def test_the_provider_count_decides_the_threshold_not_the_character_estimate():
+    """글자 추정으로는 넘지만 provider 집계로는 아래 — 컴팩션하지 않는다."""
+    script = [priced(n, input_tokens=500, content=chars(3_000)) for n in "abcd"]
+    rig = Rig([*script, text("done", input_tokens=500)], window=10_000)
+
+    result = await rig.executor.execute(make_task())
+
+    assert result.status is TaskStatus.COMPLETED
+    assert not any(is_summary_request(r[1]) for r in rig.model.requests)
+    assert rig.model.turns == 5
+
+
+async def test_a_provider_count_over_the_threshold_compacts_and_the_next_call_resets_it():
+    """provider 집계가 임계를 넘으면 요약하고, 다음 주 호출의 집계로 다시 잰다.
+
+    a · b 의 글이 커서 접으면 크게 준다 — 글자 추정 합은 임계 아래라 집계만이 컴팩션을 부른다.
+    """
+    script = [
+        priced("a", input_tokens=100, content=chars(3_000)),
+        priced("b", input_tokens=100, content=chars(3_000)),
+        priced("c", input_tokens=100),
+        priced("d", input_tokens=9_990, output_tokens=20),
+        text("s"),
+        priced("e", input_tokens=100),
+        text("done"),
+    ]
+    rig = Rig(script, window=10_000)
+
+    with capture_logs() as logs:
+        result = await rig.executor.execute(make_task())
+
+    assert result.status is TaskStatus.COMPLETED
+    assert [is_summary_request(r[1]) for r in rig.model.requests].count(True) == 1
+    assert is_summary_request(rig.model.requests[4][1])
+    assert rig.model.turns == 7
+    assert "conversation compaction stopped, context keeps refilling" not in [
+        e["event"] for e in logs
+    ]
+
+
+class Refilling(FakeModel):
+    """요약 요청에는 요약을, 그 밖에는 늘 도구 호출을 — 매 턴 결과가 대화를 다시 채운다."""
+
+    async def run(self, system: str, messages: Any, tools: Any) -> ModelResponse:
+        await super().run(system, messages, tools)
+        if is_summary_request(messages):
+            return text("s")
+        return tool_round(f"t{len(self.calls)}")
+
+
+async def test_a_conversation_that_refills_right_after_a_summary_stops_summarizing():
+    """qa 탐침 — 창 20000 · 입력 13000 · 매 턴 결과 2400 · 12턴. 요약이 거의 매 턴 나지 않는다."""
+    rig = Rig([text("unused")], window=20_000, prompt=chars(13_000), max_turns=12)
+    rig.model.__class__ = Refilling
+    rig.tools.call = _always(chars(2_400))  # type: ignore[method-assign]
+
+    with capture_logs() as logs:
+        await rig.executor.execute(make_task())
+
+    summaries = sum(is_summary_request(r[1]) for r in rig.model.requests)
+    assert summaries == 1
+    assert [e["event"] for e in logs].count(
+        "conversation compaction stopped, context keeps refilling"
+    ) == 1
+
+
+def _always(result: str) -> Any:
+    async def call(name: str, arguments: Any, ctx: Any) -> Any:
+        return result
+
+    return call
+
+
+async def test_overflow_recovery_still_runs_after_a_failed_threshold_summary():
+    rig = Chained(
+        rounds_then(text(""), overflow(), text("summary"), text("done")),
+        window_tokens=4_000,
+        compact_at=1,
+    )
+
+    result = await rig.executor.execute(make_task())
+
+    assert result.status is TaskStatus.COMPLETED
+    failed = rig.metrics.registry.get_sample_value(
+        "aaestro_conversation_compactions_total",
+        {"agent": AGENT, "stage": "summarize", "trigger": "threshold", "status": "failed"},
+    )
+    assert failed == 1
+    assert rig.compactions("summarize") == 1
+    assert rig.fakes["backup"].turns == 0
+
+
+async def test_a_summary_answered_by_a_fallback_is_not_a_model_switch_signal():
+    rig = Chained(
+        rounds_then(overflow(), text("done")), [text("summary")], window_tokens=4_000, compact_at=1
+    )
+
+    result = await rig.executor.execute(make_task())
+
+    assert result.status is TaskStatus.COMPLETED
+    assert rig.fakes["backup"].turns == 1
+    assert is_summary_request(rig.fakes["backup"].requests[0][1])
+    assert result.signals is not None
+    assert result.signals.model_switches == ()

@@ -75,6 +75,7 @@ NOT_FORBIDDEN = {
     "TaskResult": "agentd → orchestrator 전송",
     "TraceContext": "A2A 호출을 따라 전파된다",
     "AaestroErrorPayload": "TaskResult / API 응답에 실린다",
+    "CompactionEvent": "스트리밍 이벤트",
     "DoneEvent": "스트리밍 이벤트",
     "ErrorEvent": "스트리밍 이벤트",
     "SteerEvent": "스트리밍 이벤트",

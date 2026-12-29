@@ -100,8 +100,15 @@ class ConversationBudget:
     context: ContextDeclaration
     opening_parts: int
     enabled: bool
+    """임계 경로가 켜져 있는가 — 반복 · 요약 실패로 이 태스크에서 꺼진다. 복구 경로와 따로다."""
     basis: int = 0
     seen: int = 0
+    summarized_at: int | None = None
+    """임계 경로의 요약이 마지막으로 성공한 회차."""
+
+    def refills_quickly(self, turn: int) -> bool:
+        """요약한 지 ``KEEP_ROUNDS + 1`` 턴 안에 다시 요약이 필요해졌는가."""
+        return self.summarized_at is not None and turn - self.summarized_at <= KEEP_ROUNDS + 1
 
     def observe(self, usage: ModelUsage, messages: Sequence[Message]) -> None:
         """주 호출 하나가 끝났다 — ``messages`` 는 그 호출에 보낸 대화다."""

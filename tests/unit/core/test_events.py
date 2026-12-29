@@ -7,6 +7,7 @@ from pydantic import TypeAdapter
 from aaestro.core.agent import ModelUsage, TaskStatus
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.events import (
+    CompactionEvent,
     DoneEvent,
     ErrorEvent,
     EventType,
@@ -27,6 +28,7 @@ def test_event_types_cover_documented_units():
         "tool_call",
         "tool_result",
         "steer",
+        "compaction",
         "done",
         "error",
     }
@@ -101,3 +103,32 @@ def test_error_event_usage_defaults_to_none_and_round_trips():
     assert isinstance(restored, ErrorEvent)
     assert restored.usage is not None
     assert restored.usage.input_tokens == 4
+
+
+def test_compaction_event_discriminates_and_survives_the_wire():
+    """대화 컴팩션 (#1219) — 단계 · 사유 · 추정 토큰 · 수만 싣는다."""
+    sent = CompactionEvent(
+        task_id="t1",
+        stage="summarize",
+        trigger="overflow",
+        turn=4,
+        tokens_before=180_000,
+        tokens_after=40_000,
+        folded_messages=6,
+    )
+
+    received = _adapter.validate_json(sent.model_dump_json())
+
+    assert received == sent
+    assert set(sent.model_dump()) == {
+        "task_id",
+        "emitted_at",
+        "type",
+        "stage",
+        "trigger",
+        "turn",
+        "tokens_before",
+        "tokens_after",
+        "cleared",
+        "folded_messages",
+    }
