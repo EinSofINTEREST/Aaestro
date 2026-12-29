@@ -17,7 +17,14 @@ from prometheus_client import CollectorRegistry
 from structlog.testing import capture_logs
 
 from aaestro.agentd import compaction
-from aaestro.agentd.compaction import fold, fold_point, summary_part, summary_request
+from aaestro.agentd.compaction import (
+    Compaction,
+    ConversationBudget,
+    fold,
+    fold_point,
+    summary_part,
+    summary_request,
+)
 from aaestro.agentd.executor import (
     AssistantTurn,
     Executor,
@@ -28,6 +35,7 @@ from aaestro.agentd.executor import (
     ToolOutcome,
     ToolTurn,
     UserTurn,
+    _UsageTally,
 )
 from aaestro.agentd.models import ModelChain, ModelChains, ModelLink
 from aaestro.agentd.providers.anthropic import to_message_params
@@ -1062,6 +1070,9 @@ async def test_a_summary_that_does_not_shrink_keeps_the_conversation_on_the_thre
     assert rig.compactions("summarize", "threshold", "failed") == 1
     assert rig.compactions("summarize", "threshold", "completed") == 0
     assert "conversation compaction stopped after a failed summary" in [e["event"] for e in logs]
+    failed = next(e for e in logs if e["event"] == "conversation compaction failed")
+    assert failed["reason"] == "summary_not_smaller"
+    assert failed["error_code"] == ErrorCode.LLM_004
 
 
 async def test_a_summary_that_does_not_shrink_does_not_count_as_a_recovery():
@@ -1075,3 +1086,74 @@ async def test_a_summary_that_does_not_shrink_does_not_count_as_a_recovery():
     assert not any(isinstance(e, CompactionEvent) for e in events)
     assert rig.compactions("summarize", "failed") == 1
     assert rig.fakes["backup"].turns == 1
+
+
+# --- 기준 재설정 · 줄지 않음 경계 (qa 2회차) ------------------------------------------
+
+
+def big_rounds() -> list[Any]:
+    """접히는 라운드의 글이 커서 요약으로 줄 수 있는 대화."""
+    messages: list[Any] = [UserTurn(parts=("context", "prompt"))]
+    for i in range(4):
+        messages += [
+            AssistantTurn(chars(500), (ToolCall(f"c{i}", "t"),)),
+            ToolTurn(outcomes=(ToolOutcome(f"c{i}", "r"),)),
+        ]
+    return messages
+
+
+async def compact_directly(
+    summary: str, messages: list[Any], budget: ConversationBudget
+) -> list[Compaction]:
+    """실행기의 컴팩션 한 번을 대화 · 기준에 직접 건다 — 요약 호출은 FakeModel 이 답한다."""
+    rig = Rig([text(summary)])
+    executor = rig.executor
+    return await executor._compact(  # noqa: SLF001 — 기준 재설정은 바깥에서 보이지 않는다
+        make_task(),
+        4,
+        messages,
+        executor.binding,
+        executor._chain,  # noqa: SLF001
+        _UsageTally(),
+        budget,
+    )
+
+
+def fresh_budget() -> ConversationBudget:
+    return ConversationBudget(
+        context=ContextDeclaration(window_tokens=10, compact_at=1), opening_parts=2, enabled=True
+    )
+
+
+async def test_a_committed_fold_resets_the_estimate_to_its_tokens_after():
+    """접은 뒤의 추정이 그 단계의 tokens_after 다 — 옛 provider 기준이 남지 않는다."""
+    messages = big_rounds()
+    budget = fresh_budget()
+    budget.basis, budget.seen = 50_000, len(messages)
+
+    records = await compact_directly("short", messages, budget)
+
+    assert [(r.stage, r.status) for r in records] == [("summarize", "completed")]
+    assert budget.estimate(SYSTEM, (), messages) == records[-1].tokens_after
+
+
+async def test_a_summary_that_only_matches_the_folded_size_is_a_failed_stage():
+    """접은 대화의 추정이 원래와 같으면 (줄지 않으면) 바꾸지 않는다 — 경계 값."""
+    original = big_rounds()
+    cut = fold_point(original)
+    assert cut is not None
+    target = compaction.conversation_tokens(original)
+    length = next(
+        n
+        for n in range(20_000)
+        if compaction.conversation_tokens(fold(original, cut, "x" * n, opening_parts=2)) == target
+    )
+    messages = list(original)
+
+    with capture_logs() as logs:
+        records = await compact_directly("x" * length, messages, fresh_budget())
+
+    assert [(r.stage, r.status) for r in records] == [("summarize", "failed")]
+    assert messages == original
+    failed = next(e for e in logs if e["event"] == "conversation compaction failed")
+    assert failed["reason"] == "summary_not_smaller"
