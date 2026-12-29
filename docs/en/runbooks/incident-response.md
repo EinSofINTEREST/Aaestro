@@ -243,9 +243,9 @@ question or its bands are wrong for that space.
    next pass judges and applies again: a different mix of candidates can bring the ratio under
    the limit, a pass with fewer than ten new judgments never checks it, and rejects stored by
    earlier passes are deactivated without asking the decision model or checking the ratio.
-   To keep the space as it is while you investigate, run curation in `record` mode — the mode
-   is set where the curation loop is registered (nothing calls the pass yet; the loop and its
-   settings are the next stage), and `record` stores judgments without deactivating anything.
+   To keep the space as it is while you investigate, run curation in `record` mode — set
+   `memory.curation.mode: record` in the framework config and restart the Memory Service;
+   `record` stores judgments without deactivating or purging anything.
 3. Recalibrate or rewrite the question (06 Calibration) and bump the decisionset version.
    A new version re-asks every entry. Do not raise the ratio limit to silence the alert.
 
