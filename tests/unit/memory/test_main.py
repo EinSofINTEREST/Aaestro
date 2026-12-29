@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from aaestro.access.client import ACCESS_URL_ENV, ENFORCER_TOKEN_ENV, AccessClient
+from aaestro.config import AaestroConfig
 from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.memory import __main__ as entry
 from aaestro.memory.bootstrap import MemoryDeployment
@@ -139,3 +140,16 @@ async def test_shutdown_still_closes_and_drains_when_cancelled_from_outside(monk
 
     assert closed == [True] and drained == [True] and cancelled == ["watch"]
     assert all(task.done() and task.cancelled() for task in watchers)
+
+
+def test_start_hands_the_configured_curation_to_the_server(monkeypatch):
+    """설정의 ``memory.curation`` 이 서빙까지 간다 — 빠지면 루프가 조용히 뜨지 않는다 (#1232)."""
+    config = AaestroConfig(memory={"curation": {"mode": "record"}})
+    served = {}
+    monkeypatch.setattr(entry, "load_config", lambda *a, **k: config)
+    monkeypatch.setattr(entry, "build_deployment", lambda *a, **k: SimpleNamespace(access=None))
+    monkeypatch.setattr(entry, "_serve", lambda *a, **k: served.update(k))
+
+    entry._start(metrics=None)  # noqa: SLF001
+
+    assert served["curation"] is config.memory.curation

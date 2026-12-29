@@ -132,6 +132,23 @@ PENDING_REJECTS_SQL: Final = (
 ``LIMIT`` 앞에서 걸러 보호된 항목이 상한 자리를 차지하지 않는다."""
 
 
+PURGEABLE_SQL: Final = (
+    "SELECT e.entry_id FROM memory_entries e JOIN memory_tombstones t "
+    "ON t.space = e.space AND t.entry_id = e.entry_id "
+    "WHERE e.space = {param} AND t.seq = (SELECT MAX(u.seq) FROM memory_tombstones u "
+    "WHERE u.space = e.space AND u.entry_id = e.entry_id) "
+    "AND t.op = 'deactivate' AND t.decided_by LIKE {param} AND t.at < {param} "
+    "AND NOT EXISTS (SELECT 1 FROM memory_entries r WHERE r.space = e.space "
+    "AND r.entry_id = e.supersedes){kinds} "
+    "ORDER BY t.seq LIMIT {param}"
+)
+"""``curation_purgeable`` 의 쿼리 — 마지막 기록이 그 결정 주체의 비활성화이고 유예가 지난 항목.
+같은 space 에 아직 저장된 항목을 ``supersedes`` 로 대체하는 항목은 뺀다 (운영자 delete 와 같은
+규칙 — 지우면 가리던 옛 내용이 되살아난다, 09 Entry Rules 1). ``at`` 은 UTC ISO 문자열이라 글자
+비교가 시각 비교다. ``{param}`` 은 백엔드의 바인드 표기,
+``{kinds}`` 는 보호 kind 를 빼는 조각이다."""
+
+
 def storage_error(message: str, *, space: str, agent: str, **details: Any) -> AaestroError:
     """저장 실패를 구조화 에러로 만든다."""
     return AaestroError(
@@ -259,6 +276,28 @@ class MemoryStore(Protocol):
         """
         ...
 
+    def curation_purgeable(
+        self,
+        space: str,
+        *,
+        decided_by_prefix: str,
+        before: datetime,
+        exclude_kinds: Sequence[MemoryKind],
+        limit: int,
+    ) -> tuple[str, ...]:
+        """유예가 지나 지워도 되는 정리 비활성화 항목 id — 비활성화 순, ``limit`` 개, 쿼리 한 번.
+
+        마지막 기록이 ``decided_by_prefix`` 로 시작하는 결정 주체의 비활성화이고 그 시각이
+        ``before`` 보다 앞선 항목만이다 — 운영자 비활성화 · 복원된 항목은 빠진다. 같은 space 에
+        아직 저장된 항목을 대체하는 항목과 지금의 보호 kind (``exclude_kinds``) 항목도 뺀다
+        (``PURGEABLE_SQL``).
+        """
+        ...
+
+    def count_space(self, space: str) -> int:
+        """space 에 저장된 항목 수 (비활성화 포함) — 정리 회차의 ``trigger_entries`` 비교용."""
+        ...
+
     def list_space(
         self,
         space: str,
@@ -339,6 +378,8 @@ SPACE_SCOPED_METHODS: Final = frozenset(
         "judged",
         "curation_candidates",
         "pending_rejects",
+        "curation_purgeable",
+        "count_space",
     }
 )
 """첫 인자가 space id 인 메서드 — 실패 사유에 어느 space 였는지 싣는다."""
@@ -477,6 +518,13 @@ def _rollback(store: SqliteMemoryStore) -> None:
     함께 확정한다.
     """
     store._conn.rollback()  # noqa: SLF001 — 같은 모듈의 구현 내부다
+
+
+def like_prefix(prefix: str) -> str:
+    """LIKE 접두 패턴 — 접두사에 와일드카드가 있으면 거절한다 (상수만 받는다)."""
+    if "%" in prefix or "_" in prefix:
+        raise ValueError("decided_by_prefix must not contain LIKE wildcards")
+    return prefix + "%"
 
 
 # SQLite 의 바인드 변수 상한은 빌드마다 다르다 (3.32 이전 999, 이후 32766) —
@@ -711,6 +759,31 @@ class SqliteMemoryStore:
         ).fetchall()
         return tuple(str(row["entry_id"]) for row in rows)
 
+    def curation_purgeable(
+        self,
+        space: str,
+        *,
+        decided_by_prefix: str,
+        before: datetime,
+        exclude_kinds: Sequence[MemoryKind],
+        limit: int,
+    ) -> tuple[str, ...]:
+        """유예가 지난 정리 비활성화 항목 id — 쿼리 한 번."""
+        kinds = [str(k) for k in exclude_kinds]
+        fragment = f" AND e.kind NOT IN ({', '.join('?' for _ in kinds)})" if kinds else ""
+        rows = self._conn.execute(
+            PURGEABLE_SQL.format(param="?", kinds=fragment),
+            (space, like_prefix(decided_by_prefix), before.isoformat(), *kinds, limit),
+        ).fetchall()
+        return tuple(str(row["entry_id"]) for row in rows)
+
+    def count_space(self, space: str) -> int:
+        """space 의 항목 수."""
+        row = self._conn.execute(
+            "SELECT COUNT(*) AS n FROM memory_entries WHERE space = ?", (space,)
+        ).fetchone()
+        return int(row["n"])
+
     def list_space(
         self,
         space: str,
@@ -829,12 +902,14 @@ __all__ = [
     "ACTIVE_ONLY_SQL",
     "LAST_TOMBSTONE_OP",
     "PENDING_REJECTS_SQL",
+    "PURGEABLE_SQL",
     "UNJUDGED_SQL",
     "DriverErrors",
     "MemoryStore",
     "SqliteMemoryStore",
     "TombstoneOp",
     "converts_driver_errors",
+    "like_prefix",
     "query_failure",
     "query_methods",
     "storage_error",

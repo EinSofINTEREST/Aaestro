@@ -404,8 +404,13 @@ Memoryset 은 memory space 의 정책을 고정합니다: scope (`run | local | 
 또한 `service` 그래프가 `curation` 없는 run scope memoryset 을 부착하면 거절하고, 영구 스코프 (local · group · global) 도 `curation` 이 필수입니다.
 `curation.question` (전체 ref `decisionsets/{name}@{version}#question`) 은 모든 부착 위치에서 해석합니다: decisionset · 질문이 없으면 `MOD_001`,
 `predicate` 가 아니면 `MOD_003`. 옛 `retention` 키 (`ttl_days` · `compaction`) 는 로드에서 `MOD_003` 으로 거절합니다.
-`reject` 만 항목을 비활성화하고 `act` · `uncertain` · provider 불가는 남깁니다. 현황: 선언은 받지만 (스키마 · 배포 검증)
-정리 루프는 아직 Memory Service 에 연결되지 않았습니다 (회차 엔진은 #1220, 루프 등록 · provider · 모드 (record | enforce) 설정은 다음 단계).
+`reject` 만 항목을 비활성화하고 `act` · `uncertain` · provider 불가는 남깁니다. 정리 루프는 Memory Service 가 돌립니다 (#1232).
+프레임워크 설정 `memory.curation` 이 정합니다: `mode` (기본 `off`, `record` 는 판정만 저장, `enforce` 는 비활성화하고 `grace_days` 뒤 정리가 비활성화한 항목을 지움),
+`interval_s` (기본 3600), `provider` (`decision.providers` 의 키), `model`, `key_env` (provider 키를 담은 env 변수의 *이름* — 값은 설정 · 로그 · 에러에 들어가지 않음).
+Memory Service 는 provider 를 이그레스 프록시를 거치지 않고 직접 부릅니다 — 그래서 평문 (`http`) `base_url` 은 `allow_plaintext` 와 무관하게
+기동에서 거절하고 (`CFG_001`), 정리 decisionset 의 `locale` 이 provider `locales` 에 있어야 합니다 (`MOD_003`). 유예 뒤 삭제는 지금의 `keep_kinds` kind 항목을 건너뜁니다. 대상은 영구 스코프 (local · group · global) 부착 중 memoryset 이 `curation` 을 선언한 space 이고,
+run scope 는 정리하지 않습니다. 대상과 설정은 기동 때 읽으므로 바꾸면 Memory Service 를 재시작합니다. 켤 때는 `record` 로 시작해 판정과
+`aaestro_decision_bands_total{use="curation"}` 분포를 확인한 뒤 `enforce` 로 바꿉니다.
 게시된 모듈은 `memorysets/{agent-longterm,domain-knowledge,org-facts,run-scratch}@0.2.0` 입니다.
 
 ## 스킬팩

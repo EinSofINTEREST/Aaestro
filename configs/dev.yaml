@@ -56,6 +56,12 @@ registry:
 memory:
   backend: sqlite
   index_lag_target_s: 5
+  # curation:                   # 메모리 정리 루프 — 생략하면 off (09 Curation)
+  #   mode: record              # off | record (판정만) | enforce
+  #   interval_s: 3600
+  #   provider: jev             # decision.providers 의 키
+  #   model: jev-1.13
+  #   key_env: CURATION_JEV_KEY # provider 키를 담은 env 이름 — 값은 여기 두지 않는다
 
 observability:
   log_level: DEBUG

@@ -407,14 +407,7 @@ class MemoryService:
         Raises:
             AaestroError: MEMORY/``MEM_002`` if the clock returns a naive timestamp.
         """
-        now = self.clock()
-        if now.tzinfo is None or now.utcoffset() is None:
-            raise AaestroError(
-                category=ErrorCategory.MEMORY,
-                code=ErrorCode.MEM_002,
-                message="memory service clock returned a naive timestamp",
-            )
-        now = now.astimezone(UTC)
+        now = aware_utc(self.clock())
         if self._last_issued is not None and now < self._last_issued:
             now = self._last_issued
         self._last_issued = now
@@ -671,6 +664,23 @@ class MemoryService:
         )
 
 
+def aware_utc(now: datetime) -> datetime:
+    """Normalize a service clock reading to UTC.
+
+    저장소는 시각을 ISO 문자열로 비교 · 정렬한다 — 오프셋이 섞이면 글자 순서가 시각 순서와 어긋난다.
+
+    Raises:
+        AaestroError: MEMORY/``MEM_002`` if the clock returns a naive timestamp.
+    """
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise AaestroError(
+            category=ErrorCategory.MEMORY,
+            code=ErrorCode.MEM_002,
+            message="memory service clock returned a naive timestamp",
+        )
+    return now.astimezone(UTC)
+
+
 def build_token(
     *,
     agent: str,
@@ -751,6 +761,7 @@ def build_token(
 
 
 __all__ = [
+    "aware_utc",
     "OPERATOR_DECIDED_BY",
     "OP_DELETE",
     "OP_REINDEX",

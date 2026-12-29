@@ -545,7 +545,7 @@ TypeSafe 의 Jev 이지만, 시스템은 Jev 가 아니라 **`DecisionModel` 계
 
 ### 📋 Planned (v0.1.0 — bootstrap)
 
-> **구현 상태**: 아래 "Decision Models" 항목의 선언 중 memoryset `curation` (메모리 정리, #599 · #1223) 은 선언만 받는다 — 스키마 · 배포 검증까지이고 정리 루프는 아직 Memory Service 에 연결되지 않았다 (회차 엔진은 `memory/curation.py` 에 있고 아직 호출하는 곳이 없다 — #1220, 루프 등록 · 설정은 다음 단계). 옛 키 `retention` 은 모르는 키로 거절된다 (`MOD_003`). 그래프 노드 `decision` 은 구현됐다 (#598 — 04 Decision Nodes). 구간 보정 명령 `aaestro decision calibrate` 도 구현됐다 (#601 — 06 Calibration) — 단건 · 묶음 두 모양을 보정하고 구간은 쓰임별로 선언할 수 있다 (#989, 04 Decisionset Rules 2). manifest `spec.decision` 과 설정 `decision:` 은 스키마 · 배포 검증까지 받는다 (#593). 이그레스 프록시의 결정 provider 종단과 agentd 의 provider 클라이언트 생성은 있다 (#595). 회상 필터와 도구 결과의 입력 판별 (#596), 회상 기억의 입력 판별 (#785 — 태스크당 묶음 한 요청), 도구 게이트 (#597) 가 그 클라이언트를 부른다 — manifest 쓰임은 모두 연결됐다.
+> **구현 상태**: 아래 "Decision Models" 항목의 선언 중 memoryset `curation` (메모리 정리, #599 · #1223) 은 스키마 · 배포 검증을 받고, 정리 루프가 Memory Service 에 등록됐다 (#1232 — 설정 `memory.curation`, 기본 `off`, 09 Curation). 옛 키 `retention` 은 모르는 키로 거절된다 (`MOD_003`). 그래프 노드 `decision` 은 구현됐다 (#598 — 04 Decision Nodes). 구간 보정 명령 `aaestro decision calibrate` 도 구현됐다 (#601 — 06 Calibration) — 단건 · 묶음 두 모양을 보정하고 구간은 쓰임별로 선언할 수 있다 (#989, 04 Decisionset Rules 2). manifest `spec.decision` 과 설정 `decision:` 은 스키마 · 배포 검증까지 받는다 (#593). 이그레스 프록시의 결정 provider 종단과 agentd 의 provider 클라이언트 생성은 있다 (#595). 회상 필터와 도구 결과의 입력 판별 (#596), 회상 기억의 입력 판별 (#785 — 태스크당 묶음 한 요청), 도구 게이트 (#597) 가 그 클라이언트를 부른다 — manifest 쓰임은 모두 연결됐다.
 
 - **Core Framework**
   - Agent interface + manifest schema (pydantic)
@@ -892,6 +892,12 @@ decision:
 memory:
   backend: sqlite               # sqlite (dev) | postgres (prod)
   index_lag_target_s: 5         # 비동기 인덱싱 목표 지연
+  curation:                     # 메모리 정리 루프 (09 Curation) — 생략하면 off
+    mode: record                # off (기본) | record (판정만) | enforce (비활성화 + 유예 뒤 삭제)
+    interval_s: 3600
+    provider: jev               # decision.providers 의 키 — 없으면 결정 모델 없이 돈다
+    model: jev-1.13
+    key_env: CURATION_JEV_KEY   # provider 키를 담은 env 이름 — 값은 설정에 두지 않는다
 
 observability:
   log_level: DEBUG

@@ -50,6 +50,14 @@ QUERY_CALLS = {
     "pending_rejects": lambda store: store.pending_rejects(
         "local:researcher:longterm", QUESTION, exclude_kinds=[], limit=10
     ),
+    "curation_purgeable": lambda store: store.curation_purgeable(
+        "local:researcher:longterm",
+        decided_by_prefix="curation:",
+        before=datetime.now(UTC),
+        exclude_kinds=[],
+        limit=10,
+    ),
+    "count_space": lambda store: store.count_space("local:researcher:longterm"),
 }
 """계약의 쿼리 메서드마다 드라이버에 닿는 호출 하나 — 빈 입력은 쿼리 없이 돌아오므로 쓰지 않는다."""
 
@@ -693,3 +701,89 @@ def test_purge_drops_the_judgments_with_the_entry(store):
     store.append(entry)
     assert store.judged(entry.space, QUESTION, [entry.entry_id]) == set()
     assert store.pending_rejects(entry.space, QUESTION, exclude_kinds=[], limit=10) == ()
+
+
+# --- 정리 유예 뒤 삭제 (#1232) ---------------------------------------------------
+
+CURATOR = f"curation:{QUESTION}"
+DAY0 = datetime(2026, 1, 1, tzinfo=UTC)
+
+
+def _record(store, entry_id: str, op: TombstoneOp, *, by: str, at: datetime) -> None:
+    store.tombstone(SPACE_LOCAL, entry_id, op=op, reason="test", decided_by=by, at=at)
+
+
+def _purgeable(store, before: datetime, limit: int = 10, keep=()) -> tuple[str, ...]:
+    return store.curation_purgeable(
+        SPACE_LOCAL, decided_by_prefix="curation:", before=before, exclude_kinds=keep, limit=limit
+    )
+
+
+def test_count_space_counts_stored_entries_of_that_space_only(store):
+    mine = store.append(make_entry())
+    store.append(make_entry())
+    store.append(make_entry(space="local:writer:longterm"))
+    _record(store, mine.entry_id, TombstoneOp.DEACTIVATE, by=CURATOR, at=DAY0)
+
+    assert store.count_space(SPACE_LOCAL) == 2
+    assert store.count_space("local:nobody:longterm") == 0
+
+
+def test_purgeable_are_curation_deactivations_past_the_grace(store):
+    entries = [store.append(make_entry()) for _ in range(5)]
+    expired, fresh, by_operator, restored, recurated = entries
+    _record(store, expired.entry_id, TombstoneOp.DEACTIVATE, by=CURATOR, at=DAY0)
+    _record(store, fresh.entry_id, TombstoneOp.DEACTIVATE, by=CURATOR, at=DAY0 + timedelta(days=9))
+    _record(store, by_operator.entry_id, TombstoneOp.DEACTIVATE, by="operator", at=DAY0)
+    _record(store, restored.entry_id, TombstoneOp.DEACTIVATE, by=CURATOR, at=DAY0)
+    _record(store, restored.entry_id, TombstoneOp.RESTORE, by="operator", at=DAY0)
+    # 운영자가 복원했다가 정리가 다시 비활성화했다 — 마지막 기록이 정리의 것이다
+    _record(store, recurated.entry_id, TombstoneOp.DEACTIVATE, by="operator", at=DAY0)
+    _record(store, recurated.entry_id, TombstoneOp.RESTORE, by="operator", at=DAY0)
+    _record(store, recurated.entry_id, TombstoneOp.DEACTIVATE, by=CURATOR, at=DAY0)
+
+    found = _purgeable(store, DAY0 + timedelta(days=1))
+
+    assert found == (expired.entry_id, recurated.entry_id)
+    assert _purgeable(store, DAY0 + timedelta(days=1), limit=1) == (expired.entry_id,)
+
+
+def test_purgeable_leaves_out_an_entry_still_replacing_a_stored_one(store):
+    """지우면 가리던 옛 내용이 되살아난다 — 운영자 delete 와 같은 규칙 (09 Entry Rules 1)."""
+    original = store.append(make_entry(content="옛 내용"))
+    correction = store.append(make_entry(content="정정", supersedes=original.entry_id))
+    _record(store, correction.entry_id, TombstoneOp.DEACTIVATE, by=CURATOR, at=DAY0)
+    _record(store, original.entry_id, TombstoneOp.DEACTIVATE, by=CURATOR, at=DAY0)
+
+    before = DAY0 + timedelta(days=1)
+    assert _purgeable(store, before) == (original.entry_id,)
+    store.purge([original.entry_id])
+    # 가리던 항목이 지워진 뒤에는 정정도 지울 수 있다
+    assert _purgeable(store, before) == (correction.entry_id,)
+
+
+def test_purgeable_leaves_out_kinds_now_kept(store):
+    """비활성화 뒤 ``keep_kinds`` 에 든 kind 는 지우지 않는다 — pending_rejects 와 같은 재확인."""
+    fact = store.append(make_entry(kind=MemoryKind.FACT))
+    note = store.append(make_entry(kind=MemoryKind.OBSERVATION))
+    for entry in (fact, note):
+        _record(store, entry.entry_id, TombstoneOp.DEACTIVATE, by=CURATOR, at=DAY0)
+
+    before = DAY0 + timedelta(days=1)
+    assert _purgeable(store, before, keep=[MemoryKind.FACT]) == (note.entry_id,)
+    assert _purgeable(store, before, keep=[MemoryKind.FACT, MemoryKind.OBSERVATION]) == ()
+    assert _purgeable(store, before) == (fact.entry_id, note.entry_id)
+
+
+def test_purgeable_stays_inside_the_space(store):
+    foreign = store.append(make_entry(space="local:writer:longterm"))
+    store.tombstone(
+        foreign.space,
+        foreign.entry_id,
+        op=TombstoneOp.DEACTIVATE,
+        reason="test",
+        decided_by=CURATOR,
+        at=DAY0,
+    )
+
+    assert _purgeable(store, DAY0 + timedelta(days=1)) == ()

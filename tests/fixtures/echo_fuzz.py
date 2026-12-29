@@ -377,16 +377,24 @@ RICH_CONFIG: dict[str, Any] = {
         "index_lag_target_s": 5,
         "path": "/var/lib/aaestro/memory.db",
         "dsn": "postgresql://memory@db/aaestro",
+        "curation": {
+            "mode": "record",
+            "interval_s": 3600,
+            "provider": "jev",
+            "model": "jev-1.13",
+            "key_env": "CURATION_JEV_KEY",
+        },
     },
     "decision": {
         "timeout_s": 5,
         "providers": {
+            "jev": {"kind": "jev", "base_url": "https://api.typesafe.ai", "locales": ["en"]},
             "posek": {
                 "kind": "jev",
                 "base_url": "http://posek.internal:8000",
                 "locales": ["en"],
                 "allow_plaintext": True,
-            }
+            },
         },
     },
     "observability": {"log_level": "INFO", "log_format": "json", "metrics_port": 9090},

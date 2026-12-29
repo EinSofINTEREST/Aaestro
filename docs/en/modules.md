@@ -453,9 +453,17 @@ does not resolve), and rejects a `service` graph that attaches a run-scope memor
 `curation.question` (a full `decisionsets/{name}@{version}#question` ref) is resolved at every attachment
 location: a missing decisionset or question is `MOD_001`, a question that is not a `predicate` is `MOD_003`.
 The old `retention` key (`ttl_days`, `compaction`) is rejected at load (`MOD_003`). Only `reject` deactivates an
-entry; `act`, `uncertain` and an unavailable provider keep it. Status: the declaration is accepted (schema and deploy
-validation), but the cleanup loop is not yet wired into the Memory Service (the round engine is #1220; the loop
-registration and the provider / mode (record | enforce) setting are the next step). The shipped modules are
+entry; `act`, `uncertain` and an unavailable provider keep it. The Memory Service runs the curation loop
+(#1232), set by `memory.curation` in the framework config: `mode` (`off` by default, `record` stores judgments only,
+`enforce` also deactivates and, after `grace_days`, purges what curation deactivated), `interval_s` (default 3600),
+`provider` (a `decision.providers` key), `model`, and `key_env` (the *name* of the env variable that holds the
+provider key — the value never goes into the config, logs or errors). The Memory Service calls the provider directly,
+not through the egress proxy, so a plaintext (`http`) `base_url` is refused at startup whatever `allow_plaintext` says
+(`CFG_001`), and the curation decisionset's `locale` must be one of the provider's `locales` (`MOD_003`). Purging after
+the grace period skips entries whose kind is in the current `keep_kinds`. Targets are the permanent-scope (local, group, global) attachments whose memoryset
+declares `curation`; run scope is not curated. Targets and settings are read at startup — restart the Memory Service
+after changing them. To turn curation on, start with `record`, check the judgments and the
+`aaestro_decision_bands_total{use="curation"}` mix, then switch to `enforce`. The shipped modules are
 `memorysets/{agent-longterm,domain-knowledge,org-facts,run-scratch}@0.2.0`.
 
 ## Skillpacks
