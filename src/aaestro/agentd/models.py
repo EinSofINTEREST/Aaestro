@@ -195,7 +195,8 @@ class ModelChain:
                         except AaestroError as again:
                             err = again
                 if trigger_of(err) is None:
-                    raise
+                    # 다시 보낸 호출이 실패했으면 err 는 그 실패다 — bare raise 는 처음의 LLM_002 다
+                    raise err
                 last = err
                 self._warn_falling_back(link, err, position=position, agent=agent)
         # 링크가 하나 이상이고 primary 는 항상 후보라, 여기 오면 last 는 채워져 있다

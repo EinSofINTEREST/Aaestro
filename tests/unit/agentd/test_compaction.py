@@ -655,6 +655,21 @@ async def test_compact_first_still_overflowing_after_shrinking_falls_back():
     assert rig.fakes["backup"].turns == 1
 
 
+async def test_compact_first_resend_failing_otherwise_reports_that_failure():
+    # 다시 보낸 호출의 실패가 fallback 대상이 아니면 그 실패가 올라간다 (LLM_002 아님)
+    truncated = AaestroError(
+        category=ErrorCategory.MODEL, code=ErrorCode.LLM_004, message="cut off", retryable=False
+    )
+    rig = Chained(rounds_then(overflow(), text("summary"), truncated), [text("from backup")])
+
+    result = await rig.executor.execute(make_task())
+
+    assert result.status is TaskStatus.FAILED
+    assert result.error is not None
+    assert result.error.code == ErrorCode.LLM_004
+    assert rig.fakes["backup"].turns == 0
+
+
 async def test_fallback_first_runs_the_chain_before_shrinking():
     rig = Chained(
         rounds_then(overflow(), text("summary"), text("done")),
