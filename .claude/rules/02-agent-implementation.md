@@ -34,7 +34,7 @@ class BaseAgent(ABC):
 
         호출자는 `async for event in agent.stream(task)` 로 소비한다 (별도 await 없음).
         07 의 async-first 규칙을 async generator 형태로 적용한 계약이다.
-        이벤트 단위: token / tool_call / tool_result / steer / done / error.
+        이벤트 단위: token / tool_call / tool_result / steer / compaction / done / error.
         """
 
     @abstractmethod
@@ -604,7 +604,8 @@ async def execute(self, task: TaskRequest) -> TaskResult:
 3. **Parallel Tools**: 독립 tool call 은 `asyncio.gather` 로 병렬 실행
 4. **Usage Tracking**: 매 모델 호출의 토큰 사용량 누적 → TaskResult.usage
 5. **Event Emission**: 스트리밍 모드에서 turn 별 tool_call/tool_result 이벤트 발행 —
-   운영자 지시가 대화에 들어간 턴 경계에서는 steer 이벤트 (Steering)
+   운영자 지시가 대화에 들어간 턴 경계에서는 steer 이벤트 (Steering),
+   대화 컴팩션 단계가 반영됐을 때는 compaction 이벤트 (Loop Rules 12)
 6. **Model Failover**: 모델 호출의 재시도가 소진되면 `spec.model.fallbacks` 중 실패 부류가
    `on` 에 든 다음 모델로 같은 턴을 보낸다 — 전환 주체는 agentd (05 Retry Layering).
    circuit open 인 모델은 건너뛴다
@@ -668,19 +669,27 @@ async def execute(self, task: TaskRequest) -> TaskResult:
       지시로 옮기지 말라고 말한다. 접힌 원문은 남지 않는다 (artifact 로 저장하지 않는다).
     - **요약 호출**: 태스크 usage 에 더하고 turn 으로 세지 않는다. 재시도 · circuit · fallback · 태스크 마감 · 취소는 주 호출과
       같은 경로다. 요약이 비었거나 잘렸거나 실패하면 대화를 그대로 두고 WARN 한다.
-    - **멈춤**: 컴팩션 뒤에도 곧바로 임계 이상이거나, 요약 뒤 곧 다시 요약이 필요하거나, 요약이 실패하면 그 태스크의 임계 컴팩션을
-      멈춘다 (WARN). 컨텍스트 초과 복구는 계속 시도된다.
+    - **멈춤**: 임계 경로는 그 태스크에서 꺼진다 — (a) 컴팩션 뒤에도 곧바로 임계 이상이거나, (b) 임계 경로의 요약이 성공한 뒤 3턴
+      (`KEEP_ROUNDS` + 1) 안에 다시 요약이 필요하면 (둘 다 WARN `conversation compaction stopped, context keeps refilling`),
+      (c) 임계 경로의 요약이 실패하면 (WARN `conversation compaction stopped after a failed summary`). 컨텍스트 초과 (`LLM_002`)
+      복구는 선언의 `compaction` 이 켜져 있으면 계속 시도된다 (턴당 한 번). 요약 호출이 fallback 으로 가도 태스크의 모델 전환 신호에는
+      기록되지 않는다 (usage · 모델 메트릭은 센다).
     - **컨텍스트 초과 (`LLM_002`)**: `compact_first` (기본) 는 줄일 것이 있을 때만 (비울 결과 · 접을 라운드) 줄이고 같은 모델에
       한 번 다시 보낸다 — 그래도 넘치거나 줄일 것이 없으면 선언된 `context_overflow` fallback 으로 가고 (없으면 `LLM_002`),
       `fallback_first` 는 선언된 fallback 을 먼저 쓰고 체인이 끝까지 `LLM_002` 면 줄여서 한 번 다시 보낸다. 턴당 줄이기는 많아야
       한 번이다. `compaction: false` 인 에이전트는 이전 동작 그대로다.
-    - **관측**: 메트릭 `aaestro_conversation_compactions_total{agent, stage, trigger, status}` (05), INFO `conversation compacted`,
+    - **관측**: 메트릭 `aaestro_conversation_compactions_total{agent, stage, trigger, status}` (05), 스트림 이벤트 `compaction`
+      (`CompactionEvent` — `stage` · `trigger` · `turn` · `tokens_before` · `tokens_after` (추정) · `cleared` · `folded_messages`, 대화 · 요약문 ·
+      에러 문구는 싣지 않는다. 성공한 단계만 — 임계 경로는 그 턴의 모델 호출 앞 턴 경계, 복구 경로는 그 호출이 성공한 뒤 출력 전이고 종료 이벤트 뒤에는
+      없다. 보는 것은 direct 스트림뿐이다 — 그래프 노드 · A2A 수신 · CLI · Web UI Run 탭은 스트림을 쓰지 않는다), INFO `conversation compacted`,
       WARN `conversation compaction failed` · 멈춤 WARN. 본문은 싣지 않는다.
     - **한계**: 기본 루프만 대상이다 (커스텀 entrypoint · echo 제외). 기본 켜짐이라 기본 루프 에이전트의 동작이 모듈 version bump
       없이 바뀐다 — 프레임워크 버전으로 추적한다 (04 Promptset Rules 5 의 프레임워크 렌더 규칙과 같은 결). 비운 `ask_peer` 결과
       안의 `artifact_ref` 는 대화에서 사라진다. 추정이 글자 수 / 4 라 글자당 토큰이 많은 언어에서는 절감이 작게 잡힌다. fallback
-      모델의 창이 더 작으면 운영자가 작은 `window_tokens` 를 적는다. **업그레이드**: control plane 이 태스크의 모델 선언에
-      `context` 를 늘 실어 보내므로 옛 agentd 이미지는 모르는 키로 거절한다 — agentd 이미지 (커스텀 이미지는 다시 굽기) 를 먼저 올린다.
+      모델의 창이 더 작으면 운영자가 작은 `window_tokens` 를 적는다. 추정이 provider 실측과 글자 수 / 4 를 섞어서 요약 뒤 `tokens_after` 가 크게 잡히면 임계 경로가 일찍 멈출 수 있다.
+      **업그레이드**: 두 방향이 반대다 — 새 control plane + 옛 agentd 는 모델 선언에 실린 `context` 를 모르는 키로 거절하고, 새 agentd + 옛
+      control plane (runtime) 은 컴팩션이 일어난 direct 스트림에서 모르는 이벤트로 `RT_002` 를 내 그 스트림이 끝난다. agentd 이미지
+      (커스텀 이미지는 다시 굽기) 를 먼저 올리고 control plane 을 곧바로 이어 올린다 — 그 사이에는 direct 스트림의 컴팩션이 스트림을 끊을 수 있다.
 
 ### Steering — 턴 경계의 운영자 지시
 
