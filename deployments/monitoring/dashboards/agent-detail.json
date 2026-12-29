@@ -17,6 +17,8 @@
      "targets": [{"expr": "sum by (model, status) (rate(aaestro_model_requests_total{agent=\"$agent\"}[5m]))"}]},
     {"title": "Tokens", "type": "timeseries",
      "targets": [{"expr": "sum by (direction) (rate(aaestro_model_tokens_total{agent=\"$agent\"}[5m]))"}]},
+    {"title": "Conversation compactions", "type": "timeseries",
+     "targets": [{"expr": "sum by (stage, trigger, status) (increase(aaestro_conversation_compactions_total{agent=\"$agent\"}[1h]))"}]},
     {"title": "Restarts by reason", "type": "timeseries",
      "targets": [{"expr": "sum by (reason) (increase(aaestro_container_restarts_total{agent=\"$agent\"}[1h]))"}]},
     {"title": "Health", "type": "stat",

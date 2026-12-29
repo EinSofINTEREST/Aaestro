@@ -80,6 +80,12 @@ METRIC_SPECS: Final[tuple[MetricSpec, ...]] = (
         ("agent", "model", "direction"),
         "Model tokens consumed by direction",
     ),
+    MetricSpec(
+        "aaestro_conversation_compactions_total",
+        "counter",
+        ("agent", "stage", "trigger", "status"),
+        "Conversation compaction stages by trigger and status",
+    ),
     # Decision model — 01 Decision Models
     MetricSpec(
         "aaestro_decision_calls_total",

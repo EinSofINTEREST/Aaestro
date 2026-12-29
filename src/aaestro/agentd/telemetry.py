@@ -122,6 +122,12 @@ class ExecutorTelemetry:
             if count:
                 tokens.labels(agent=self._agent, model=model, direction=direction).inc(count)
 
+    def conversation_compacted(self, *, stage: str, trigger: str, status: str) -> None:
+        """대화 컴팩션 한 단계 — 1단계 비우기 · 2단계 요약 (#1219)."""
+        self._metrics.counter("aaestro_conversation_compactions_total").labels(
+            agent=self._agent, stage=stage, trigger=trigger, status=status
+        ).inc()
+
     def skill_viewed(self, *, skill: str) -> None:
         """``skill_view`` 호출 — 선언된 skill 이름이거나 ``unknown`` (호출자가 가른다, #1025)."""
         self._metrics.counter("aaestro_skill_views_total").labels(

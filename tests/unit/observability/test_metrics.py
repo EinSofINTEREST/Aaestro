@@ -107,6 +107,10 @@ def test_metric_contract_snapshot():
             "kind": "counter",
             "labels": ["agent", "model", "direction"],
         },
+        "aaestro_conversation_compactions_total": {
+            "kind": "counter",
+            "labels": ["agent", "stage", "trigger", "status"],
+        },
         "aaestro_tool_calls_total": {
             "kind": "counter",
             "labels": ["agent", "source", "tool", "status"],

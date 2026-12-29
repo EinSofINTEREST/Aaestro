@@ -38,6 +38,15 @@ TOOL_RESULT_TRUNCATED = "(truncated: original size {total} characters, limit {li
 "데이터" 라고 부르는 자리에 진짜 안내가 생기지 않고, 데이터가 같은 문구를 흉내 내도 잘렸다고
 주장할 뿐이다."""
 
+TOOL_RESULT_CLEARED = (
+    "(cleared to save context: original size {total} characters; "
+    "call the tool again if this result is needed)"
+)
+"""대화 컴팩션이 오래된 도구 결과를 비운 자리에 남는 문구 (#1219).
+
+``TOOL_RESULT_TRUNCATED`` 와 같은 결 — 프레임워크 표기가 아니라 데이터 자리의 평문이다. 다시 부르는
+것의 비용 · 부수효과는 말하지 않는다 (판단은 프레임워크 지시의 "Acting with care" 가 한다)."""
+
 OMITTED_VALUE = "(omitted)"
 """출력 예산을 넘어 생략된 값의 자리에 남는 문구 (04 Promptset Rules 2).
 
