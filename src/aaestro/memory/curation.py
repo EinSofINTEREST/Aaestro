@@ -27,6 +27,7 @@ import structlog
 from aaestro.core.decision import Band, QuestionKind
 from aaestro.core.errors import AaestroError
 from aaestro.core.markers import defang
+from aaestro.memory.service import aware_utc
 from aaestro.memory.store import TombstoneOp
 from aaestro.memory.telemetry import space_label
 from aaestro.observability.logging import LogField
@@ -150,6 +151,7 @@ async def run_curation_pass(
             실패면 남은 것은 다음 회차가 적용한다.
     """
     mode = CurationMode(mode)  # 모르는 값은 ValueError — 호출 코드의 오류다
+    clock = _utc_clock(clock)
     for name, value in (
         ("max_deactivations", max_deactivations),
         ("max_candidates", max_candidates),
@@ -434,6 +436,11 @@ class CurationTarget:
     policy: CurationSpec
 
 
+def _utc_clock(clock: Callable[[], datetime]) -> Callable[[], datetime]:
+    """``clock`` 을 UTC 로 정규화한 시계 — 비활성화 기록과 유예 비교가 같은 형식으로 비교된다."""
+    return lambda: aware_utc(clock())
+
+
 def utc_now() -> datetime:
     """서비스 시계 — 비활성화 기록 · 유예 비교가 같은 UTC 문자열 형식을 쓴다."""
     return datetime.now(UTC)
@@ -489,6 +496,7 @@ async def curate_once(
     ``enforce`` 에서 항목 수와 무관하게 돈다. space 하나의 실패는 WARN 으로 남기고 다음 space 로
     간다 — 취소는 그대로 올라간다.
     """
+    clock = _utc_clock(clock)
     for target in targets:
         policy = target.policy
         try:
@@ -513,6 +521,7 @@ async def curate_once(
                     store,
                     target.space,
                     grace_days=policy.grace_days,
+                    keep_kinds=policy.keep_kinds,
                     limit=policy.max_tombstones_per_pass,
                     now=clock(),
                     forget=forget,
@@ -535,6 +544,7 @@ def purge_expired(
     space: str,
     *,
     grace_days: int,
+    keep_kinds: Sequence[MemoryKind],
     limit: int,
     now: datetime,
     forget: Callable[[str, str], None],
@@ -542,14 +552,16 @@ def purge_expired(
     """Delete entries curation deactivated more than ``grace_days`` ago — one worker job.
 
     정리가 비활성화했고 (마지막 기록) 유예가 지난 항목을 지운다 — 판정 · 비활성화 기록과 색인까지.
-    운영자 비활성화 · 복원 · 유예 안 · 같은 space 의 저장된 항목을 대체 중인 항목은 남는다
+    운영자 비활성화 · 복원 · 유예 안 · 같은 space 의 저장된 항목을 대체 중인 항목과 지금의 보호 kind
+    (``keep_kinds``) 항목은 남는다
     (``MemoryStore.curation_purgeable``). 조회와 삭제가 한 worker 작업이라 그 사이 HTTP 의 복원이
     끼지 않는다 (같은 프로세스 안).
     """
     ids = store.curation_purgeable(
         space,
         decided_by_prefix=DECIDED_BY_PREFIX,
-        before=now - timedelta(days=grace_days),
+        before=aware_utc(now) - timedelta(days=grace_days),
+        exclude_kinds=keep_kinds,
         limit=limit,
     )
     if not ids:

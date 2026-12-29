@@ -139,13 +139,14 @@ PURGEABLE_SQL: Final = (
     "WHERE u.space = e.space AND u.entry_id = e.entry_id) "
     "AND t.op = 'deactivate' AND t.decided_by LIKE {param} AND t.at < {param} "
     "AND NOT EXISTS (SELECT 1 FROM memory_entries r WHERE r.space = e.space "
-    "AND r.entry_id = e.supersedes) "
+    "AND r.entry_id = e.supersedes){kinds} "
     "ORDER BY t.seq LIMIT {param}"
 )
 """``curation_purgeable`` 의 쿼리 — 마지막 기록이 그 결정 주체의 비활성화이고 유예가 지난 항목.
 같은 space 에 아직 저장된 항목을 ``supersedes`` 로 대체하는 항목은 뺀다 (운영자 delete 와 같은
 규칙 — 지우면 가리던 옛 내용이 되살아난다, 09 Entry Rules 1). ``at`` 은 UTC ISO 문자열이라 글자
-비교가 시각 비교다. ``{param}`` 은 백엔드의 바인드 표기다."""
+비교가 시각 비교다. ``{param}`` 은 백엔드의 바인드 표기,
+``{kinds}`` 는 보호 kind 를 빼는 조각이다."""
 
 
 def storage_error(message: str, *, space: str, agent: str, **details: Any) -> AaestroError:
@@ -276,13 +277,20 @@ class MemoryStore(Protocol):
         ...
 
     def curation_purgeable(
-        self, space: str, *, decided_by_prefix: str, before: datetime, limit: int
+        self,
+        space: str,
+        *,
+        decided_by_prefix: str,
+        before: datetime,
+        exclude_kinds: Sequence[MemoryKind],
+        limit: int,
     ) -> tuple[str, ...]:
         """유예가 지나 지워도 되는 정리 비활성화 항목 id — 비활성화 순, ``limit`` 개, 쿼리 한 번.
 
         마지막 기록이 ``decided_by_prefix`` 로 시작하는 결정 주체의 비활성화이고 그 시각이
         ``before`` 보다 앞선 항목만이다 — 운영자 비활성화 · 복원된 항목은 빠진다. 같은 space 에
-        아직 저장된 항목을 대체하는 항목도 뺀다 (``PURGEABLE_SQL``).
+        아직 저장된 항목을 대체하는 항목과 지금의 보호 kind (``exclude_kinds``) 항목도 뺀다
+        (``PURGEABLE_SQL``).
         """
         ...
 
@@ -752,12 +760,20 @@ class SqliteMemoryStore:
         return tuple(str(row["entry_id"]) for row in rows)
 
     def curation_purgeable(
-        self, space: str, *, decided_by_prefix: str, before: datetime, limit: int
+        self,
+        space: str,
+        *,
+        decided_by_prefix: str,
+        before: datetime,
+        exclude_kinds: Sequence[MemoryKind],
+        limit: int,
     ) -> tuple[str, ...]:
         """유예가 지난 정리 비활성화 항목 id — 쿼리 한 번."""
+        kinds = [str(k) for k in exclude_kinds]
+        fragment = f" AND e.kind NOT IN ({', '.join('?' for _ in kinds)})" if kinds else ""
         rows = self._conn.execute(
-            PURGEABLE_SQL.format(param="?"),
-            (space, like_prefix(decided_by_prefix), before.isoformat(), limit),
+            PURGEABLE_SQL.format(param="?", kinds=fragment),
+            (space, like_prefix(decided_by_prefix), before.isoformat(), *kinds, limit),
         ).fetchall()
         return tuple(str(row["entry_id"]) for row in rows)
 

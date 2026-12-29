@@ -16,6 +16,7 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 import structlog
 
@@ -145,6 +146,7 @@ def _curation_targets(
     groups: dict[str, GroupManifest],
     memorysets: MemorysetLoader,
     decisionsets: DecisionsetLoader,
+    locales: tuple[str, ...] | None = None,
 ) -> tuple[CurationTarget, ...]:
     """``curation`` 을 선언한 영구 스코프 space 와 그 정책 · 질문 (run scope 는 다음 단계).
 
@@ -173,6 +175,15 @@ def _curation_targets(
                 code=ErrorCode.MOD_003,
                 message="curation needs a predicate question",
                 details=details,
+            )
+        locale = decisionset.manifest.spec.locale
+        if locales is not None and locale not in locales:
+            # 배포 검증의 locale 거절과 같은 코드 — 검증되지 않은 언어로 조용히 판정하지 않는다
+            raise AaestroError(
+                category=ErrorCategory.MODULE,
+                code=ErrorCode.MOD_003,
+                message="decision provider does not support the decisionset locale",
+                details={"module_ref": policy.decisionset_ref, "locale": locale},
             )
         metadata = loaded.manifest.metadata
         targets.append(
@@ -204,6 +215,14 @@ def _curation_decision(
     from aaestro.decision.providers.registry import adapter_for
 
     declared = config.decision.providers[settings.provider]
+    if urlsplit(declared.base_url).scheme != "https":
+        # 직접 경로엔 이그레스 프록시의 사설 목적지 강제가 없다 — 평문은 opt-in 과 무관하게 거절한다
+        raise AaestroError(
+            category=ErrorCategory.CONFIG,
+            code=ErrorCode.CFG_001,
+            message="memory curation calls its decision provider directly and needs https",
+            details={"provider": settings.provider},
+        )
     credential = environ.get(settings.key_env) if settings.key_env else None
     if settings.key_env and not credential:
         log.warning(
@@ -217,7 +236,6 @@ def _curation_decision(
         model=settings.model,
         credential=credential,
         timeout_s=config.decision.timeout_s,
-        allow_plaintext=declared.allow_plaintext,
     )
     return DecisionClient(
         provider=provider,
@@ -355,7 +373,9 @@ def build_deployment(
     decision: DecisionClient | None = None
     if config.memory.curation.mode != "off":
         decisionsets = DecisionsetLoader(ModuleRegistry.under(root))
-        targets = _curation_targets(manifests, groups, loader, decisionsets)
+        provider = config.memory.curation.provider
+        locales = config.decision.providers[provider].locales if provider else None
+        targets = _curation_targets(manifests, groups, loader, decisionsets, locales)
         decision = _curation_decision(config, metrics, os.environ if environ is None else environ)
 
     if access is not None:

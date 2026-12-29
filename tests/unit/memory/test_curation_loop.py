@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -35,7 +35,7 @@ from aaestro.memory.embedding import HashEmbedder
 from aaestro.memory.http import TokenRegistry, create_app, on_worker, store_worker
 from aaestro.memory.index import IndexRegistry
 from aaestro.memory.recall import Recall
-from aaestro.memory.service import MemoryService, build_token
+from aaestro.memory.service import MemoryService, aware_utc, build_token
 from aaestro.memory.store import SqliteMemoryStore, TombstoneOp
 from aaestro.modules.memoryset import CurationSpec, MemoryKind
 from tests.fixtures.fake_decision import FakeDecisionModel
@@ -400,13 +400,15 @@ async def test_off_starts_no_curation_task(monkeypatch):
 # --- 조립 ------------------------------------------------------------------------
 
 
-def _config(**curation: Any) -> AaestroConfig:
+JEV = {"kind": "jev", "base_url": "https://jev.test", "locales": ["en"]}
+ENFORCE = {"mode": "enforce", "provider": "jev", "model": "jev-1.13", "key_env": "CURATION_KEY"}
+
+
+def _config(declared: dict[str, Any] = JEV, /, **curation: Any) -> AaestroConfig:
     base = load_config("dev", config_dir=REPO_ROOT / "configs", environ=IN_MEMORY)
     data = base.model_dump(mode="json")
     data["memory"]["curation"] = curation
-    data["decision"]["providers"] = {
-        "jev": {"kind": "jev", "base_url": "https://jev.test", "locales": ["en"]}
-    }
+    data["decision"]["providers"] = {"jev": declared}
     return AaestroConfig.model_validate(data)
 
 
@@ -481,3 +483,96 @@ def test_an_unresolvable_curation_question_refuses_to_start(token_root, monkeypa
         build_deployment(_config(mode="record"), root=token_root)
 
     assert exc_info.value.code == "MOD_001"
+
+
+def test_a_plaintext_provider_is_refused_on_the_direct_path(token_root):
+    """프록시의 사설 목적지 강제가 없는 직접 경로 — opt-in 이 있어도 평문은 기동 거절."""
+    url = "http://decide.example.com"
+    plain = {**JEV, "base_url": url, "allow_plaintext": True}
+
+    with pytest.raises(AaestroError) as exc_info:
+        build_deployment(
+            _config(plain, **ENFORCE), root=token_root, environ={"CURATION_KEY": SECRET}
+        )
+
+    assert exc_info.value.code == "CFG_001"
+    # 어댑터 종류와 무관한 직접 경로의 검사 — 어댑터의 평문 거절에 기대지 않는다
+    assert "calls its decision provider directly" in exc_info.value.message
+    assert exc_info.value.details == {"provider": "jev"}
+    assert url not in str(exc_info.value)
+
+
+def test_a_provider_without_the_decisionset_locale_refuses_to_start(token_root):
+    korean = {**JEV, "locales": ["ko"]}
+
+    with pytest.raises(AaestroError) as exc_info:
+        build_deployment(_config(korean, **ENFORCE), root=token_root, environ={})
+
+    assert exc_info.value.code == "MOD_003"
+    assert exc_info.value.details["locale"] == "en"
+    assert exc_info.value.details["module_ref"].startswith("decisionsets/memory-curation@")
+
+
+async def test_shutdown_closes_the_decision_client_and_survives_a_failed_close(monkeypatch):
+    class Closing(FakeDecisionModel):
+        closed = False
+
+        async def aclose(self) -> None:
+            Closing.closed = True
+            raise OSError("socket already gone")
+
+    store = SqliteMemoryStore()
+    app, _access, _ = _app(store, IndexRegistry(embedder=HashEmbedder()))
+    worker = app.state.memory_worker
+
+    async def serve(self) -> None:
+        return None
+
+    monkeypatch.setattr(entry.uvicorn.Server, "serve", serve)
+    decision = client_of(Closing({QUESTION.name: ACT}))
+    deployment = MemoryDeployment(app=app, store=store, decision=decision)
+
+    with capture_logs() as logs:
+        await entry._run(deployment, 0, interval_s=60, curation=MemoryCurationConfig())  # noqa: SLF001
+
+    assert Closing.closed
+    assert any(e["event"] == "memory curation decision client close failed" for e in logs)
+    assert worker._shutdown  # noqa: SLF001 — 닫기 실패 뒤에도 worker 정리가 돌았다
+    store.close()
+
+
+async def test_grace_is_measured_in_utc_whatever_the_clock_offset(store):
+    """+09:00 시계의 ISO 문자열은 UTC 기록보다 글자로 크다 — 정규화하지 않으면 6.9일에 지운다."""
+    (young,) = seed(store, 1)
+    _deactivate(
+        store,
+        young,
+        by=f"{DECIDED_BY_PREFIX}{REF}",
+        at=NOW - timedelta(days=7) + timedelta(hours=1),
+    )
+    seoul = timezone(timedelta(hours=9))
+
+    await once(
+        store,
+        None,
+        CurationMode.ENFORCE,
+        target(trigger_entries=100),
+        at=lambda: NOW.astimezone(seoul),
+    )
+
+    assert store.get(young) is not None
+    await once(
+        store,
+        None,
+        CurationMode.ENFORCE,
+        target(trigger_entries=100),
+        at=lambda: (NOW + timedelta(hours=2)).astimezone(seoul),
+    )
+    assert store.get(young) is None
+
+
+def test_a_naive_clock_is_refused():
+    with pytest.raises(AaestroError) as exc_info:
+        aware_utc(datetime(2026, 12, 25))  # noqa: DTZ001 — naive 시계를 일부러 만든다
+
+    assert exc_info.value.code == "MEM_002"

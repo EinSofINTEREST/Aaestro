@@ -201,6 +201,7 @@ async def _run(
                 )
         finally:
             try:
+                await _close_decision(deployment)
                 if access is not None:
                     await access.aclose()
             finally:
@@ -210,6 +211,18 @@ async def _run(
                 # 건너뛰지 못한다
                 deployment.worker.submit(_drain_once, deployment.indexer)
                 deployment.worker.shutdown(wait=True)
+
+
+async def _close_decision(deployment: MemoryDeployment) -> None:
+    """정리 provider 의 HTTP 클라이언트를 닫는다 — 실패는 WARN 만, 나머지 정리를 막지 않는다."""
+    decision = deployment.decision
+    close = getattr(decision.provider, "aclose", None) if decision is not None else None
+    if close is None:
+        return
+    try:
+        await close()
+    except Exception as err:  # noqa: BLE001 — 닫기 실패가 access · worker 정리를 막지 않는다
+        log.warning("memory curation decision client close failed", exc_info=err)
 
 
 def _curation_task(

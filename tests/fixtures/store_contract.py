@@ -54,6 +54,7 @@ QUERY_CALLS = {
         "local:researcher:longterm",
         decided_by_prefix="curation:",
         before=datetime.now(UTC),
+        exclude_kinds=[],
         limit=10,
     ),
     "count_space": lambda store: store.count_space("local:researcher:longterm"),
@@ -712,9 +713,9 @@ def _record(store, entry_id: str, op: TombstoneOp, *, by: str, at: datetime) -> 
     store.tombstone(SPACE_LOCAL, entry_id, op=op, reason="test", decided_by=by, at=at)
 
 
-def _purgeable(store, before: datetime, limit: int = 10) -> tuple[str, ...]:
+def _purgeable(store, before: datetime, limit: int = 10, keep=()) -> tuple[str, ...]:
     return store.curation_purgeable(
-        SPACE_LOCAL, decided_by_prefix="curation:", before=before, limit=limit
+        SPACE_LOCAL, decided_by_prefix="curation:", before=before, exclude_kinds=keep, limit=limit
     )
 
 
@@ -759,6 +760,19 @@ def test_purgeable_leaves_out_an_entry_still_replacing_a_stored_one(store):
     store.purge([original.entry_id])
     # 가리던 항목이 지워진 뒤에는 정정도 지울 수 있다
     assert _purgeable(store, before) == (correction.entry_id,)
+
+
+def test_purgeable_leaves_out_kinds_now_kept(store):
+    """비활성화 뒤 ``keep_kinds`` 에 든 kind 는 지우지 않는다 — pending_rejects 와 같은 재확인."""
+    fact = store.append(make_entry(kind=MemoryKind.FACT))
+    note = store.append(make_entry(kind=MemoryKind.OBSERVATION))
+    for entry in (fact, note):
+        _record(store, entry.entry_id, TombstoneOp.DEACTIVATE, by=CURATOR, at=DAY0)
+
+    before = DAY0 + timedelta(days=1)
+    assert _purgeable(store, before, keep=[MemoryKind.FACT]) == (note.entry_id,)
+    assert _purgeable(store, before, keep=[MemoryKind.FACT, MemoryKind.OBSERVATION]) == ()
+    assert _purgeable(store, before) == (fact.entry_id, note.entry_id)
 
 
 def test_purgeable_stays_inside_the_space(store):

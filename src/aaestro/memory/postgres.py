@@ -345,12 +345,21 @@ class PostgresMemoryStore:
         return tuple(str(row["entry_id"]) for row in rows)
 
     def curation_purgeable(
-        self, space: str, *, decided_by_prefix: str, before: datetime, limit: int
+        self,
+        space: str,
+        *,
+        decided_by_prefix: str,
+        before: datetime,
+        exclude_kinds: Sequence[MemoryKind],
+        limit: int,
     ) -> tuple[str, ...]:
         """유예가 지난 정리 비활성화 항목 id — 쿼리 한 번."""
-        params = (space, like_prefix(decided_by_prefix), before.isoformat(), limit)
+        # 빈 배열의 <> ALL 은 참이라 exclude_kinds=[] 가 그대로 "제외 없음" 이다
+        query = PURGEABLE_SQL.format(param="%s", kinds=" AND e.kind <> ALL(%s)")
+        kinds = [str(k) for k in exclude_kinds]
+        params = (space, like_prefix(decided_by_prefix), before.isoformat(), kinds, limit)
         with self._conn.cursor() as cursor:
-            cursor.execute(PURGEABLE_SQL.format(param="%s"), params)
+            cursor.execute(query, params)
             rows = cursor.fetchall()
         return tuple(str(row["entry_id"]) for row in rows)
 

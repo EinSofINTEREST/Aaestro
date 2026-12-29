@@ -471,14 +471,16 @@ agentd 가 태스크 프롬프트를 구성할 때:
    > `key_env` (provider 키를 담은 env 의 **이름** — 값은 설정 · 로그 · 에러에 싣지 않는다). 모르는 키는 `CFG_001`. `off` 면 루프 태스크가 없다.
    > 대상은 영구 스코프 부착 (manifest · group · global) 중 memoryset 이 `curation` 을 선언한 space 이고 (space id 는 토큰과 같은 규칙), run scope 는
    > 대상이 아니다. 대상 · 질문은 기동 때 한 번 조립한다 — 선언 · 설정을 바꾸면 Memory Service 를 재시작한다. 질문 해석은 배포 검증과 같은 코드
-   > (`MOD_001` · `MOD_003`) 로 기동을 거절한다. provider 는 이그레스 프록시를 거치지 않고 Memory Service 가 직접 부른다 (agent 라벨 `memory-service`).
+   > (`MOD_001` · `MOD_003`) 로 기동을 거절한다. provider 는 이그레스 프록시를 거치지 않고 Memory Service 가 직접 부른다 (agent 라벨 `memory-service`) — 프록시의 사설 목적지 강제가 없으므로
+   > 평문 (`http`) `base_url` 은 `allow_plaintext` 와 무관하게 기동 `CFG_001` 이다 (provider 이름만 싣는다). provider 가 있으면 대상마다 정리 질문의 decisionset
+   > `locale` 이 provider `locales` 에 있어야 한다 (없으면 기동 `MOD_003`, 배포 검증과 같은 거절). provider 의 HTTP 클라이언트는 종료에서 닫는다 (실패는 WARN).
    > provider 가 없으면 기동 때 WARN 한 번 뒤 결정 모델 없이 돌고 (판정 없음 · 저장된 reject 만 적용), `key_env` 의 env 가 비면 env 이름만 실은
    > WARN 한 번 뒤 키 없이 부른다. 키 형식 오류는 기동 `CFG_001` 이다. 한 주기는 `interval_s` 를 잔 뒤 대상 space 를 하나씩 직렬로 돈다 — 저장소 호출은
    > 저장소 worker (Write Path 5) 에서, 결정 호출은 worker 를 쥐지 않고 이벤트 루프에서 기다린다. 한 space 의 실패는 WARN
    > `memory curation space skipped after failure` (`memory_space` · `error_code`) 뒤 다음 space 로 간다. `enforce` 만 유예 뒤 삭제를 한다 —
    > 마지막 기록이 정리 (`decided_by` 가 `curation:` 으로 시작) 의 `deactivate` 이고 그 시각이 `grace_days` 보다 오랜 항목을 회차 상한까지
    > `purge` 하고 색인에서도 뺀다 (운영자 delete 와 같은 길). 운영자의 비활성화 · 복원된 항목 · 유예 안의 항목 · 같은 space 의 저장된 항목을 대체하고
-   > 있는 항목은 지우지 않는다 (Entry Rules 1). 종료는 진행 중인 회차를 끊는다 — 판정 기록 전에 끊기면 아무것도 남지 않는다
+   > 있는 항목 · 지금의 `keep_kinds` kind 항목은 지우지 않는다 (Entry Rules 1). 비활성화 기록과 유예 비교의 시계는 UTC 로 정규화하고 naive 시계는 `MEM_002` 다. 종료는 진행 중인 회차를 끊는다 — 판정 기록 전에 끊기면 아무것도 남지 않는다
    > 요약 (summarize) 압축과 요약 유지보수 그래프는 제거됐다 (#1217).
 3. **Service run 필수**: 상주 그래프의 run scope 는 정리 없이는 무한 성장 —
    service 그래프가 부착하는 run scope memoryset 은 `curation` 선언 필수 (배포 검증, `MOD_003`)
