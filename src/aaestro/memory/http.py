@@ -41,6 +41,7 @@ from aaestro.http_errors import (
     unroutable_problem,
 )
 from aaestro.memory.client import MEMORY_RUN_HEADER, MEMORY_TOKEN_ENV, MEMORY_URL_ENV
+from aaestro.memory.curation import preview_curation_pass
 from aaestro.memory.entry import MemoryDraft, MemoryFilter
 from aaestro.memory.gate import Gate, TokenGate, unauthorized
 from aaestro.memory.service import OP_DELETE, OP_REINDEX
@@ -48,6 +49,10 @@ from aaestro.memory.store import TombstoneOp
 from aaestro.modules.memoryset import MAX_SEARCH_K, ChunkSpec, MemoryKind
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from aaestro.decision.client import DecisionClient
+    from aaestro.memory.curation import CurationTarget
     from aaestro.memory.entry import MemoryEntry
     from aaestro.memory.index import IndexRegistry
     from aaestro.memory.recall import Recall, ScoredEntry
@@ -220,6 +225,9 @@ class ReindexRequest(BaseModel):
     space: str
 
 
+OP_CURATION_PREVIEW = "curation_preview"
+"""운영자 정리 미리보기의 감사 ``op`` — 거절만 서비스 감사 줄로 남는다 (성공은 control plane)."""
+
 RECORDED_OPS = frozenset({"append", "read", "latest", "search"})
 """감사 · 메트릭을 남기는 경로의 끝 조각 — 09 의 ``op`` 어휘 (``recall`` 은 경로가 아니다)."""
 
@@ -265,6 +273,8 @@ def create_app(
     gate: Gate | None = None,
     admin_token: str | None = None,
     worker: ThreadPoolExecutor | None = None,
+    curation_targets: Sequence[CurationTarget] = (),
+    decision: DecisionClient | None = None,
 ) -> FastAPI:
     """Build the Memory Service HTTP app.
 
@@ -283,6 +293,9 @@ def create_app(
         worker: 저장소 · 색인 호출을 돌릴 단일 스레드 (``store_worker``). 없으면 앱이 하나 만든다 —
             어느 쪽이든 ``app.state.memory_worker`` 에 실려 색인 루프가 같은 것을 쓴다. 앱이 만든
             worker 는 앱이 닫지 않는다 (``_run`` 밖의 테스트용 앱은 유휴 스레드 하나가 남는다).
+        curation_targets: 정리 대상 space — 운영자 미리보기 (``/v1/admin/curation/preview``) 가
+            이 밖의 space 를 ``NF_001`` 로 답한다.
+        decision: 정리 질문을 묻는 결정 클라이언트 — 없으면 미리보기는 ``unavailable`` 이다.
 
     Returns:
         The FastAPI application.
@@ -438,6 +451,35 @@ def create_app(
         """Rebuild one space's index from every stored entry with the current embedder."""
         entries = await on_worker(pool, reindex, request.space)
         return {"space": request.space, "entries": entries}
+
+    curated = {t.space: t for t in curation_targets}
+
+    async def on_pool[T](fn: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
+        return await on_worker(pool, fn, *args, **kwargs)
+
+    @app.post("/v1/admin/curation/preview")
+    async def curation_preview(request: ReindexRequest) -> dict[str, Any]:
+        """Show what one curation pass would judge and deactivate — records nothing (#1238)."""
+        target = curated.get(request.space)
+        if target is None:
+            refused = (
+                AaestroError(
+                    category=ErrorCategory.VALIDATION,
+                    code=ErrorCode.VAL_002,
+                    message="space id is not a valid identifier",
+                    details={"field": "space"},
+                )
+                if not target_is_valid(request.space)
+                else AaestroError(
+                    category=ErrorCategory.NOT_FOUND,
+                    code=ErrorCode.NF_001,
+                    message="memory space is not curated",
+                    details={"field": "space"},
+                )
+            )
+            service.refuse_operator(op=OP_CURATION_PREVIEW, error=refused)
+            raise refused
+        return await preview_curation_pass(service.store, decision, target, run=on_pool)
 
     class AdmitFirstRoute(APIRoute):
         """본문을 읽기 전에 신원부터 확인하는 라우트 (#450).

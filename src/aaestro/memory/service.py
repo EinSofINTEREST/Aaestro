@@ -51,6 +51,8 @@ OPERATOR_DECIDED_BY: Final = "operator"
 
 OP_DELETE: Final = "delete"
 """운영자 delete 의 감사 ``op`` — 비활성화 · 복원은 ``TombstoneOp`` 값을 그대로 쓴다."""
+SUPERSEDES_STORED_ENTRY: Final = "supersedes_stored_entry"
+"""운영자 delete 거절 사유 — 저장된 항목을 대체하는 항목 (09 Entry Rules 1). 중계가 옮긴다."""
 
 OP_REINDEX: Final = "reindex"
 """운영자 space 재인덱싱의 감사 ``op`` — 메트릭은 세지 않는다 (운영자 조작은 감사 로그만)."""
@@ -565,7 +567,7 @@ class MemoryService:
                     category=ErrorCategory.VALIDATION,
                     code=ErrorCode.VAL_002,
                     message="entry still replaces a stored entry",
-                    details={"field": "entry_id", "reason": "supersedes_stored_entry"},
+                    details={"field": "entry_id", "reason": SUPERSEDES_STORED_ENTRY},
                 )
             self.store.purge([entry_id])
             if forget is not None:
@@ -764,6 +766,7 @@ __all__ = [
     "aware_utc",
     "OPERATOR_DECIDED_BY",
     "OP_DELETE",
+    "SUPERSEDES_STORED_ENTRY",
     "OP_REINDEX",
     "SCOPE_PRECEDENCE",
     "TOKEN_DECISION_SOURCE",

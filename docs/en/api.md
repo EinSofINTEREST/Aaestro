@@ -1662,8 +1662,17 @@ task has a caller, `direct` when the run id starts with `direct-`, otherwise `gr
 `a2a_caller`, `run_id`, `node_id`, `graph`, `started_at`, `turn` (0-based, the same number a
 `steer` event carries), `max_turns`, `phase` (`waiting`, `model`, `tools` or `null`),
 `last_tool` (the name only, never the arguments), `steerable`, `unsteerable` (why not:
-`executor_unsupported`, `decision_task`, `turn_limit`, `queue_full` or `not_started`) and
-`pending_steers`.
+`executor_unsupported`, `decision_task`, `turn_limit`, `queue_full` or `not_started`),
+`pending_steers`, `compactions` (integer, default 0 — the conversation-compaction steps applied to the
+conversation in this execution, `clear` and `summarize` counted separately, failed steps not counted —
+the same basis as the `compaction` stream event) and `last_compaction` (`null` if none — `{stage, trigger,
+turn, tokens_before, tokens_after}`, tokens are estimates). Numbers and closed vocabulary only — no
+conversation text, summary or error message. They exist for running tasks only: a finished task's
+compaction is not kept in the run timeline or `TaskResult` (logs and the metric keep it). Callers that
+do not read the stream (graph nodes, the CLI, the Web UI) see compaction here. Upgrade order: no
+constraint — an old control plane drops the two fields (compaction is simply not shown), and an old agentd's
+answer is accepted by a new control plane with the defaults (0 · `null`). To see compaction, upgrade the
+control plane and the agentd (rebuild custom images on the new base).
 
 `ref` is an opaque value the agent issues for each execution. It is not an authorization
 boundary — it is only reachable behind the runtime token. A task received from a peer cannot be
@@ -1881,7 +1890,7 @@ passed the identifier rule).
 
 A `tool_result` event carries the tool's result converted to JSON the same way the model reads it (a string stays a string; other values go through one JSON serialization, with anything that is not a JSON type written as its `str()`). An MCP result keeps its `{"content", "is_error"}` shape so a consumer can see a tool-reported error. Numbers JSON cannot carry (`NaN`, `±inf`) are `null` in the event while the model's text keeps them. A result over `MAX_TOOL_RESULT_CHARS` (20000 characters) is cut: its event value is then the neutralized, cut string (with the `(truncated: …)` suffix), not the original object; an MCP result keeps `{"content": <that string>, "is_error"}`. Results under the limit keep their original value. If an event still cannot be serialized, the stream does not break: the event is replaced by kind: a `tool_result` is sent with no `result` and an `error` (`MCP_003` for an MCP tool, otherwise `SKILL_001`; `tool result not serializable: <tool>`); a `tool_call` is sent with empty `arguments`; a `done` or `error` is replaced by one `error` event (`INTERNAL_001`) that ends the stream; any other event (such as `token` or `steer`) is skipped with a `WARN`. Only the terminal replacement reports a failure, so a stream never says the task failed and then keeps going.
 
-A `compaction` event reports a conversation-compaction step that the default loop applied ([Conversation compaction](modules.md#conversation-compaction-context)): `stage` (`clear` or `summarize`), `trigger` (`threshold` or `overflow`), `turn`, `tokens_before` and `tokens_after` (estimates), `cleared` (tool results cleared) and `folded_messages`. It carries no conversation text, summary or error message. Only a step that succeeded is reported — failed or skipped steps appear in logs and the metric only. A threshold step is reported at the turn boundary before that turn's model call (where `steer` events appear); an overflow recovery step after that turn's call succeeded, before its output. None follows the terminal event. Only a direct stream (`POST /v1/agents/{name}/stream`, agentd `/v1/stream`) shows it: graph node tasks, A2A-received tasks, `agent-invoke` (synchronous) and the Web UI Run tab (polls `GET /v1/tasks`) do not use the stream.
+A `compaction` event reports a conversation-compaction step that the default loop applied ([Conversation compaction](modules.md#conversation-compaction-context)): `stage` (`clear` or `summarize`), `trigger` (`threshold` or `overflow`), `turn`, `tokens_before` and `tokens_after` (estimates), `cleared` (tool results cleared) and `folded_messages`. It carries no conversation text, summary or error message. Only a step that succeeded is reported — failed or skipped steps appear in logs and the metric only. A threshold step is reported at the turn boundary before that turn's model call (where `steer` events appear); an overflow recovery step after that turn's call succeeded, before its output. None follows the terminal event. Only a direct stream (`POST /v1/agents/{name}/stream`, agentd `/v1/stream`) shows it: graph node tasks, A2A-received tasks, `agent-invoke` (synchronous) and the Web UI Run tab (polls `GET /v1/tasks`) do not use the stream — they see it in the running-task table (`compactions` · `last_compaction` of `TaskProgress`, running tasks only).
 
 ## Direct requests
 
@@ -2644,7 +2653,59 @@ credential is checked before the body is read.
   `op`, `entry_id` and `decided_by`; a refused `entry_id` logs the failure with an empty
   `memory_space` and no `entry_id`. A `reason` refused by body validation is answered before the
   service and is not logged. Operator actions are not counted in the memory metrics.
-- There is no CLI for these three routes yet.
+- The CLI for these three routes goes through the control plane (below).
+
+#### Through the control plane (#1238)
+
+The operator CLI reaches the same actions through the control plane, so it needs the control plane
+token and never the Memory Service credential. The routes exist on the operator router only — an
+operator token or an operator session; an agent identity, a channel token or a user session is `401`.
+
+| Control plane route | Body | Relays to |
+|---|---|---|
+| `POST /v1/memory/entries/{entry_id}/deactivate` · `/restore` | `{"reason": "…"}` | the same-named `/v1/admin/entries/…` route |
+| `DELETE /v1/memory/entries/{entry_id}` | — | `DELETE /v1/admin/entries/{entry_id}` |
+| `POST /v1/memory/curation/preview` | `{"space": "<space id>"}` | `POST /v1/admin/curation/preview` |
+
+CLI: `aaestro memory-deactivate <entry_id> --reason …`, `memory-restore <entry_id> --reason …`,
+`memory-delete <entry_id>`, `memory-curate <space> --dry-run` (without `--dry-run` it exits `2` and
+calls nothing). They take `--control-url` and `--control-token` (else `$AAESTRO_CONTROL_TOKEN`) like
+the other operator commands; `memory-reindex` is unchanged and still calls the Memory Service itself.
+
+- The control plane reads the Memory Service address and operator credential from its own process
+  environment, `AAESTRO_MEMORY_URL` and `AAESTRO_MEMORY_ADMIN_TOKEN`. When either is missing the relay
+  answers `503` `CFG_001` with `details.settings` naming the missing variable; a Memory Service that
+  refuses the credential is also `CFG_001`. An admin token that is not printable ASCII (no spaces or
+  control characters) is `503` `CFG_001` too, with `details.setting` holding the variable name only.
+- Only a closed set of Memory Service refusals is carried over — `VAL_001`, `VAL_002`, `NF_001`,
+  `MEM_002`, `MEM_004` — with the control plane's fixed wording. A `VAL_002` carries its
+  `details.reason` over only when it is in a closed set (today delete's `supersedes_stored_entry`);
+  otherwise there are no details. Not reachable, an answer that cannot
+  be read, or a code outside the set is a fixed `MEM_004` with `details.reason` `unreachable`
+  (retryable) or `unreadable`. A `2xx` answer is checked too: an entry action must echo the
+  requested `entry_id` with the matching `state` (`deactivate`, `restore`, `deleted`) and the preview
+  must echo the requested `space` with its fields in shape — otherwise it is `MEM_004` `unreadable`,
+  not a success.
+- The path `entry_id` must be one path segment and pass the identifier rule before anything is sent
+  (`VAL_002`); it is then percent-encoded when sent to the Memory Service.
+- Each relayed action logs `memory operator action relayed` with `op`, `status`, `error_code` and
+  `entry_id` or `memory_space` — never the reason, a response value or a secret.
+
+#### Previewing a curation pass
+
+`POST /v1/admin/curation/preview` (operator credential, body `{"space": "<space id>"}`) runs one
+curation pass over a space without writing judgments, deactivating or deleting anything, and without
+the pass metrics (the decision calls still count in the decision metrics). A space that is not a
+curation target is `404` `NF_001`; a malformed body is `400` `VAL_002`. The judgments run whether or not the space
+is past `trigger_entries`, but at or below it nothing would be applied. The answer has no memory content: `space`, `question`, `status`
+(`below_trigger` | `unavailable` | `halted` | `completed`, in that priority), `trigger_entries`, `stored_entries`,
+`max_tombstones_per_pass`, `reject_ratio_limit`, `min_ratio_sample`, `judgments` (`entry_id`, `kind`,
+`age_days`, `band`, `probability`), `would_deactivate` and `deferred`. When `below_trigger` (stored entries ≤ `trigger_entries`) or `halted`, `would_deactivate`
+is empty and `deferred` is 0; when `unavailable`, only the already stored pending rejects show. A new reject
+for an entry the operator has already deactivated or restored is left out of `would_deactivate`,
+because the real enforce pass would not apply it either. The same goes for an entry that is deleted,
+or judged by a real pass on the same question, while the preview waits on the decision model — a
+reject recorded that way shows once, as a stored pending reject.
 
 #### Rebuilding a space's index
 

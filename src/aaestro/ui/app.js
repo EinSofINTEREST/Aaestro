@@ -1,5 +1,5 @@
 // 페이지 글루 — DOM 만 다룬다. REST 는 client.js 가, 선언 문서의 모양도 client.js 가 안다.
-import { agentsOfGraph, ApiError, bumpPatch, shownNames, createClient, decisionBody, formatPairs,
+import { agentsOfGraph, ApiError, bumpPatch, compactionSummary, shownNames, createClient, decisionBody, formatPairs,
   hiddenDeclarations, materialPathProblem, steerState, modelChangeNotices, moduleRef, normalizeGraph, pairsEditable, patchAgent, patchGraph, revocationsFor, ruleState, suggestInputMap,
   unbuiltAgents, UNLISTED_SUFFIX, UNSTEERABLE_REASONS, unsteerableReason, withSelected } from "./client.js";
 
@@ -1258,6 +1258,7 @@ async function loadTasks() {
     el("td", { textContent: `${t.run_id}${t.node_id ? ` · ${t.node_id}` : ""}` }),
     el("td", { textContent: `${t.turn} / ${t.max_turns}` }),
     el("td", { textContent: `${t.phase || ""}${t.last_tool ? ` (${t.last_tool})` : ""}` }),
+    el("td", { textContent: compactionSummary(t) }),
     el("td", { textContent: steerReason(t) || `가능${t.pending_steers ? ` · 대기 ${t.pending_steers}` : ""}` }),
   ])));
   fillSteerTargets(view.tasks);

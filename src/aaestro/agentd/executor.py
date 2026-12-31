@@ -59,6 +59,7 @@ from aaestro.core.agent import (
     ModelUsage,
     SteerDropReason,
     SteerProblem,
+    TaskCompaction,
     TaskKey,
     TaskPhase,
     TaskRequest,
@@ -232,6 +233,8 @@ class LoopProgress:
     last_tool: str | None
     pending: int
     max_pending: int = MAX_PENDING_STEERS
+    compactions: int = 0
+    last_compaction: TaskCompaction | None = None
 
 
 @dataclass
@@ -244,6 +247,22 @@ class _SteerQueue:
     max_turns: int | None = None
     phase: TaskPhase = TaskPhase.WAITING
     last_tool: str | None = None
+    compactions: int = 0
+    last_compaction: TaskCompaction | None = None
+
+    def note_compactions(self, records: Iterable[Compaction]) -> None:
+        """대화에 반영된 단계만 센다 — 실패한 단계는 스트림 이벤트와 같이 제외."""
+        for record in records:
+            if record.status != "completed":
+                continue
+            self.compactions += 1
+            self.last_compaction = TaskCompaction(
+                stage=record.stage,
+                trigger=record.trigger,
+                turn=record.turn,
+                tokens_before=record.tokens_before,
+                tokens_after=record.tokens_after,
+            )
 
 
 class Model(Protocol):
@@ -530,6 +549,8 @@ class Executor:
             phase=queue.phase,
             last_tool=queue.last_tool,
             pending=len(queue.pending),
+            compactions=queue.compactions,
+            last_compaction=queue.last_compaction,
         )
 
     async def steer(
@@ -1907,6 +1928,7 @@ class Executor:
                     records = await self._compact_if_full(
                         task, turn, messages, binding, chain, tally, budget
                     )
+                    queue.note_compactions(records)
                     for compaction_event in _compaction_events(task, records):
                         yield compaction_event
                 recovered: list[Compaction] = []
@@ -1920,6 +1942,7 @@ class Executor:
                         task, turn, messages, binding, chain, tally, budget, forced=True
                     )
                     recovered.extend(records)
+                    queue.note_compactions(records)
                     return any(r.status == "completed" for r in records)
 
                 response = await self._model_turn(

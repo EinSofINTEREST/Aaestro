@@ -211,6 +211,14 @@ class MemoryStore(Protocol):
         """
         ...
 
+    def tombstoned(self, space: str, entry_ids: Sequence[str]) -> set[str]:
+        """``space`` 안에서 비활성화 · 복원 기록이 **하나라도** 있는 id — 운영자가 손댄 항목이다.
+
+        ``pending_rejects`` 가 빼는 항목과 같은 조건이다 — 정리 미리보기 (#1238) 가 새 reject 를
+        실제 회차처럼 거르는 데 쓴다. 쿼리 한 번 (sqlite 는 묶음마다), 빈 입력은 빈 set.
+        """
+        ...
+
     def tombstone(
         self,
         space: str,
@@ -659,6 +667,21 @@ class SqliteMemoryStore:
         result: set[str] = set()
         for batch in batched(entry_ids, SQLITE_BATCH_SIZE):
             rows = self._conn.execute(deactivated_sql(len(batch)), [space, *batch]).fetchall()
+            result.update(str(row["entry_id"]) for row in rows)
+        return result
+
+    def tombstoned(self, space: str, entry_ids: Sequence[str]) -> set[str]:
+        """같은 space 안에서 비활성화 · 복원 기록이 있는 id — 묶음마다 쿼리 한 번."""
+        if not entry_ids:
+            return set()
+        result: set[str] = set()
+        for batch in batched(entry_ids, SQLITE_BATCH_SIZE):
+            placeholders = ", ".join("?" for _ in batch)
+            rows = self._conn.execute(
+                "SELECT DISTINCT entry_id FROM memory_tombstones "  # noqa: S608
+                f"WHERE space = ? AND entry_id IN ({placeholders})",
+                [space, *batch],
+            ).fetchall()
             result.update(str(row["entry_id"]) for row in rows)
         return result
 

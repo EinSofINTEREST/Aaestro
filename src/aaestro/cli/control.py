@@ -20,6 +20,7 @@ from aaestro.core.errors import (
     raise_detached,
     require_encodable,
 )
+from aaestro.memory.client import DEFAULT_TIMEOUT_S as MEMORY_RELAY_WAIT_S
 from aaestro.runtime.control import NOT_A_SEGMENT, is_path_segment
 
 if TYPE_CHECKING:
@@ -28,13 +29,16 @@ if TYPE_CHECKING:
 DEFAULT_CONTROL_URL = "http://127.0.0.1:8700"
 CONTROL_TOKEN_ENV = "AAESTRO_CONTROL_TOKEN"  # noqa: S105 — 키 이름이지 값이 아니다
 DEFAULT_TIMEOUT_S = 10.0
+MEMORY_TIMEOUT_S = MEMORY_RELAY_WAIT_S + DEFAULT_TIMEOUT_S
+"""메모리 중계 요청의 대기 — 중계의 Memory Service 대기 상한에 control plane 몫을 더한다 (#1238).
+기본값으로 끊으면 중계가 받아 낸 성공을 CLI 가 연결 실패로 본다."""
 
 
 def _checked_base(base: str) -> str:
     """주소가 평범한 http(s) URL 인지 — 아니면 ``CFG_001`` (받은 값은 싣지 않는다).
 
     userinfo 는 BasicAuth 로 운영자 Bearer 를 덮고 에러로도 새며, query · fragment 는 뒤에 붙인
-    경로를 삼킨다. 경로 접두만 받는다 (memory/client.py `_reindex_url` 과 같은 결).
+    경로를 삼킨다. 경로 접두만 받는다 (memory/client.py `admin_url` 과 같은 결).
     """
     try:
         parsed = httpx.URL(base)
@@ -524,6 +528,40 @@ class ControlClient:
             f"/v1/accounts/{_segment(name, field='name')}/{action}",
             run_scoped=False,
             server_details=True,
+        )
+        return result
+
+    def tombstone_memory(self, entry_id: str, action: str, *, reason: str) -> dict[str, Any]:
+        """메모리 항목 하나를 비활성화 · 복원한다 (#1238) — ``action`` 은 deactivate | restore."""
+        result: dict[str, Any] = self._request(
+            "POST",
+            f"/v1/memory/entries/{_segment(entry_id, field='entry_id')}/{action}",
+            run_scoped=False,
+            body={"reason": reason},
+            server_details=True,
+            timeout_s=MEMORY_TIMEOUT_S,
+        )
+        return result
+
+    def delete_memory(self, entry_id: str) -> dict[str, Any]:
+        result: dict[str, Any] = self._request(
+            "DELETE",
+            f"/v1/memory/entries/{_segment(entry_id, field='entry_id')}",
+            run_scoped=False,
+            server_details=True,
+            timeout_s=MEMORY_TIMEOUT_S,
+        )
+        return result
+
+    def preview_curation(self, space: str) -> dict[str, Any]:
+        """space 하나의 정리 회차를 기록 없이 미리 본다 (#1238)."""
+        result: dict[str, Any] = self._request(
+            "POST",
+            "/v1/memory/curation/preview",
+            run_scoped=False,
+            body={"space": space},
+            server_details=True,
+            timeout_s=MEMORY_TIMEOUT_S,
         )
         return result
 

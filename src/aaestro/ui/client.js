@@ -153,6 +153,18 @@ export function unsteerableReason(task) {
   return UNSTEERABLE_REASONS[task.unsteerable] || task.unsteerable || "개입할 수 없음";
 }
 
+const COMPACTION_STAGES = { clear: "도구 결과 비우기", summarize: "요약" };
+const COMPACTION_TRIGGERS = { threshold: "임계", overflow: "한도 초과 복구" };
+
+// TaskProgress 의 컴팩션 필드 → 한 줄. 옛 agentd 답에는 필드가 없다 — 없으면 빈 글 (모르는 값은 그대로 보인다)
+export function compactionSummary(task) {
+  const last = task.last_compaction;
+  if (!task.compactions || !last) return "";
+  const stage = COMPACTION_STAGES[last.stage] || last.stage;
+  const trigger = COMPACTION_TRIGGERS[last.trigger] || last.trigger;
+  return `${task.compactions}회 · ${stage} (${trigger}) t${last.turn} · ${last.tokens_before.toLocaleString("en-US")}→${last.tokens_after.toLocaleString("en-US")}`;
+}
+
 // SteerRecord → 한 줄. record 가 null 이면 일부 레플리카가 답하지 않아 모른다 — 계속 묻는다
 export function steerState(record) {
   // null 은 일부 레플리카가 답하지 않아 모른다는 뜻이다 — 없음이 아니다 (#937)

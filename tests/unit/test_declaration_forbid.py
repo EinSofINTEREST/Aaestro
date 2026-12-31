@@ -66,6 +66,7 @@ NOT_FORBIDDEN = {
     "ComponentHealth": "health 응답",
     "HealthStatus": "health 응답",
     "TaskProgress": "agentd 응답 (GET /v1/tasks)",
+    "TaskCompaction": "agentd 응답 (GET /v1/tasks 의 last_compaction)",
     "TaskList": "agentd 응답 (GET /v1/tasks)",
     "_TaskList": "runtime 이 읽는 agentd 응답 (GET /v1/tasks)",
     "SteerRecord": "agentd 응답 (GET /v1/steers/{id})",

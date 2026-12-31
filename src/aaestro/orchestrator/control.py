@@ -86,6 +86,7 @@ from aaestro.orchestrator.login import (
     Logins,
     Role,
 )
+from aaestro.orchestrator.memory_admin import MemoryAdmin, mount_memory_admin
 from aaestro.orchestrator.owners import (
     OPERATOR,
     UserScope,
@@ -358,6 +359,7 @@ def create_app(
     logins: Logins | None = None,
     agent_base_image: str | None = None,
     sessions: SessionService | None = None,
+    memory_admin: MemoryAdmin | None = None,
 ) -> FastAPI:
     """Build the Control Plane app.
 
@@ -396,6 +398,9 @@ def create_app(
             운영자 라우터에만 붙는다.
         agent_base_image: The configured agent base image (#1108) — 사용자 에이전트가 선언할 수 있는
             ``runtime.image`` 는 이것 · 자기 빌드 태그 · 미선언뿐이다.
+        memory_admin: Where the memory operator relay reaches the Memory Service (#1238). 없으면
+            프로세스 env (``AAESTRO_MEMORY_URL`` · ``AAESTRO_MEMORY_ADMIN_TOKEN``) 에서 읽는다 —
+            라우트는 늘 운영자 라우터에 붙고, 설정이 없으면 ``CFG_001`` (503) 로 답한다.
 
     Returns:
         The FastAPI application.
@@ -733,6 +738,7 @@ def create_app(
         _mount_sessions(api, channel_api, channel_sessions, sessions)
     if tasks is not None:
         _mount_agent_tasks(api, tasks)
+    mount_memory_admin(api, memory_admin or MemoryAdmin.from_env())
     if logins is not None and logins.accounts is not None:
         _mount_account_admin(api, logins, logins.accounts)
         if catalog is not None:

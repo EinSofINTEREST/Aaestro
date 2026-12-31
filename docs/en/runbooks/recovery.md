@@ -86,6 +86,21 @@ never merged.
 4. Changing the **embedding model** is not this command's job: the embedder is one per service, taken
    from the first declared memoryset. Bump the memoryset version, redeploy, and restart the service —
    the warm-up below re-embeds every stored entry with the new embedder.
+5. Hide, restore or delete one entry, or preview a curation pass, through the control plane (needs
+   only the control plane token; the control plane must have `AAESTRO_MEMORY_URL` and
+   `AAESTRO_MEMORY_ADMIN_TOKEN` in its own environment, else `CFG_001`):
+
+   ```bash
+   aaestro memory-curate local:researcher:longterm --dry-run          # judgments only, nothing recorded
+   aaestro memory-deactivate <entry_id> --reason "duplicate fact"
+   aaestro memory-restore <entry_id> --reason "kept after review"
+   aaestro memory-delete <entry_id>                                   # permanent
+   ```
+
+   `memory-curate` refuses to run without `--dry-run`. Look at `status` first: `below_trigger` (the space is not past `trigger_entries`) or `halted` means
+   `would_deactivate` is empty and nothing would be applied. A service that cannot be reached is `MEM_004`
+   (`details.reason: unreachable`, retryable); an answer that does not match the request is `MEM_004`
+   (`details.reason: unreadable`) — the action is not reported as done. Details: [API](../api.md) "Operator actions on memory entries".
 
 ### After a Memory Service restart
 

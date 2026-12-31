@@ -275,3 +275,24 @@ def test_steer_timeout_covers_the_runtime_budget():
     from aaestro.runtime.tasks import REPLICA_QUERY_TIMEOUT_S
 
     assert STEER_REQUEST_TIMEOUT_S >= 2 * REPLICA_QUERY_TIMEOUT_S + DEFAULT_STEER_TIMEOUT_S
+
+
+def test_agent_tasks_prints_the_compaction_of_a_task(url, plane, capsys):
+    last = {
+        "stage": "clear",
+        "trigger": "threshold",
+        "turn": 5,
+        "tokens_before": 9,
+        "tokens_after": 3,
+    }
+    plane.replies["/v1/tasks"] = (
+        200,
+        {"tasks": [{"ref": "r1", "compactions": 1, "last_compaction": last}], "unreachable": []},
+    )
+
+    assert main(["agent-tasks", "--control-url", url]) == 0
+
+    out = capsys.readouterr().out
+    assert "'compactions': 1" in out
+    assert "'stage': 'clear'" in out
+    assert "'tokens_after': 3" in out
