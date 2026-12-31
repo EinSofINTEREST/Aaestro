@@ -204,6 +204,31 @@ async def test_receive_topics_are_separate_sessions(bot, adapter):
     assert keys == ["-5:3", "-5:4", "-5:3"]
 
 
+@pytest.mark.parametrize(
+    ("extra", "replied_to"),
+    [
+        ({}, None),
+        ({"reply_to_message": {"message_id": 777}}, "777"),
+        (
+            {
+                "reply_to_message": {"message_id": 777},
+                "message_thread_id": 3,
+                "is_topic_message": True,
+            },
+            "777",
+        ),
+        ({"reply_to_message": {"message_id": "777"}}, None),
+        ({"reply_to_message": {"message_id": True}}, None),
+        ({"reply_to_message": 777}, None),
+    ],
+    ids=["none", "reply", "topic-reply", "string-id", "bool-id", "not-an-object"],
+)
+async def test_receive_reply_names_the_message_as_send_does(bot, adapter, extra, replied_to):
+    bot.batches = [[update(7, message_id=9, **extra)]]
+
+    assert (await adapter.receive()).replied_to == replied_to
+
+
 # --- offset / acknowledgement ------------------------------------------------------------------
 
 

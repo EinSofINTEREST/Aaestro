@@ -388,8 +388,9 @@ def create_app(
             태스크 라우트 넷을 열지 않는다 — 운영자 토큰만 닿는다.
         enforcer_token: 강제 지점이 판정·변경 알림 라우트에 내미는 토큰 — control plane 토큰과
             따로 둔다. 강제 지점이 운영자 권한을 덤으로 갖지 않게.
-        channel_token: 채널 게이트웨이의 범위 토큰 (#366) — 채널 라우터의 셋 (run 제출 ·
-            배포 목록 · direct invoke) 만 닿고, 그 밖은 자격이 없을 때와 같은 401 이다.
+        channel_token: 채널 게이트웨이의 범위 토큰 (#366) — 세션 만들기 · 인증 확인과 채널이
+            만든 세션 · 제출한 run 의 라우트 (조회 · 결정 · steer · 평가) 에만 닿고, 그 밖은 자격이
+            없을 때와 같은 401 이다.
         token: Bearer token every request must present (#241). None 이면 검사하지
             않는다 — 그것이 안전한지(loopback 인지)는 진입점이 판단한다.
             ``/v1/health`` 만 예외다 (02 API Rules 4 와 같은 이유).

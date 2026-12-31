@@ -26,7 +26,11 @@ class FakeAdapter:
     platform = "fake"
 
     def __init__(
-        self, messages: Iterable[InboundMessage] = (), *, max_chars: int | None = None
+        self,
+        messages: Iterable[InboundMessage] = (),
+        *,
+        max_chars: int | None = None,
+        replies_nest: bool = True,
     ) -> None:
         self._inbox: asyncio.Queue[InboundMessage] = asyncio.Queue()
         for message in messages:
@@ -38,6 +42,7 @@ class FakeAdapter:
         self.closed = False
         self.fail_send: Exception | None = None
         self.max_chars = max_chars
+        self.replies_nest = replies_nest
 
     def push(self, message: InboundMessage) -> None:
         """Queue one more inbound message. 메시지를 하나 더 밀어 넣는다."""

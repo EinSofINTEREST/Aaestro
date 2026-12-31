@@ -745,7 +745,7 @@ async def test_prune_store_logs_counts_only_when_something_was_deleted(
     assert [e for e in logs if e["event"] == "channel store pruned"] == []
 
     async def deleted(channel, retention):
-        return 2, 3, 4, 5, 6
+        return 2, 3, 4, 5, 6, 7
 
     store.prune = deleted  # type: ignore[method-assign]
     with capture_logs() as logs:
@@ -753,6 +753,7 @@ async def test_prune_store_logs_counts_only_when_something_was_deleted(
     (info,) = [e for e in logs if e["event"] == "channel store pruned"]
     assert (info["inbox"], info["run_deliveries"], info["gate_notices"]) == (2, 3, 4)
     assert (info["turn_watches"], info["session_map"]) == (5, 6)
+    assert info["rating_prompts"] == 7
 
 
 async def test_prune_keeps_the_delivery_of_a_still_pending_message_so_restart_does_not_resend(

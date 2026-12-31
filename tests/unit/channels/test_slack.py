@@ -192,6 +192,33 @@ async def test_receive_channel_top_level_message_roots_its_own_session(server, a
     assert (first.session_key, second.session_key) == ("C1:3.3", "C1:4.4")
 
 
+@pytest.mark.parametrize(
+    ("overrides", "replied_to"),
+    [
+        ({}, None),
+        ({"ts": "1.1", "thread_ts": "1.1"}, None),  # thread 뿌리 자신
+        ({"thread_ts": "0.5"}, "0.5"),
+        ({"channel": "D9", "channel_type": "im", "thread_ts": "0.5"}, "0.5"),
+        ({"thread_ts": 5}, None),
+    ],
+    ids=["top-level", "root", "thread-reply", "dm-thread-reply", "malformed"],
+)
+async def test_receive_reply_names_the_thread_root(server, adapter, overrides, replied_to):
+    server.scripts.append([envelope("e1", event(**overrides))])
+    await adapter.connect()
+
+    assert (await adapter.receive()).replied_to == replied_to
+
+
+async def test_receive_press_in_a_thread_is_not_a_reply(server, adapter):
+    server.scripts.append([press(message={"ts": "5.5", "thread_ts": "0.5"})])
+    await adapter.connect()
+
+    message = await adapter.receive()
+
+    assert message.reply_to == "0.5" and message.replied_to is None
+
+
 # 2. 확인 시점
 
 

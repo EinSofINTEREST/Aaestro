@@ -77,6 +77,7 @@ class SlackAdapter:
     """
 
     platform = "slack"
+    replies_nest = False
 
     def __init__(
         self,
@@ -375,6 +376,8 @@ def _message(frame: dict[str, Any]) -> tuple[InboundMessage | None, str]:
         is_direct=direct,
         text=text,
         reply_to=_reply_anchor(thread, anchor, direct=direct),
+        # thread 뿌리 자신도 thread_ts 를 실을 수 있다 (자기 ts) — 답글이 아니다
+        replied_to=thread if isinstance(thread, str) and thread != ts else None,
     ), ""
 
 

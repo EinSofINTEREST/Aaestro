@@ -784,6 +784,14 @@ class FailingStore(ChannelStore):
         self._maybe_fail("mark_done")
         return await super().mark_done(channel, delivery_key)
 
+    async def rating_prompt(self, channel, chat, message_id):
+        self._maybe_fail("rating_prompt")
+        return await super().rating_prompt(channel, chat, message_id)
+
+    async def add_rating_prompt(self, channel, chat, message_id, prompt):
+        self._maybe_fail("add_rating_prompt")
+        await super().add_rating_prompt(channel, chat, message_id, prompt)
+
 
 @pytest.mark.parametrize("fail", ["session_for", "claim_session"])
 async def test_run_session_map_failure_leaves_message_pending_without_posting(

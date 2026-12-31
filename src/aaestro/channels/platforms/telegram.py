@@ -74,6 +74,7 @@ class TelegramAdapter:
     """
 
     platform = "telegram"
+    replies_nest = True
 
     def __init__(
         self,
@@ -271,6 +272,8 @@ def _parse(update: Any) -> InboundMessage | str:
     chat_id, message_id = str(chat["id"]), str(message["message_id"])
     thread = message.get("message_thread_id")
     topic = message.get("is_topic_message") is True and _is_int(thread)
+    replied = message.get("reply_to_message")
+    replied_id = replied.get("message_id") if isinstance(replied, dict) else None
     return InboundMessage(
         platform="telegram",
         # chat 안에서 message_id 는 유일하다 — update_id 는 재시작돼 영구 키가 아니다 (클래스 설명)
@@ -282,6 +285,7 @@ def _parse(update: Any) -> InboundMessage | str:
         is_direct=chat.get("type") == "private",
         text=text,
         reply_to=f"{thread}:{message_id}" if topic else message_id,
+        replied_to=str(replied_id) if _is_int(replied_id) else None,
     )
 
 

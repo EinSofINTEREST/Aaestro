@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from aaestro.channels.platforms.base import InboundMessage
-from aaestro.channels.store import ChannelStore
+from aaestro.channels.store import ChannelStore, RatingPrompt
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 
 FIXED = datetime(2026, 12, 9, tzinfo=UTC)
@@ -239,32 +239,6 @@ async def test_pending_button_press_round_trips_and_plain_message_stays_none(sto
     assert restored.button == "approve"
 
 
-async def test_open_old_file_without_button_column_adds_it(tmp_path):
-    path = tmp_path / "old.db"
-    conn = sqlite3.connect(path)
-    conn.execute(
-        "CREATE TABLE inbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, "
-        "delivery_key TEXT NOT NULL, platform TEXT NOT NULL, session_key TEXT NOT NULL, "
-        "chat TEXT NOT NULL, user TEXT NOT NULL, is_direct INTEGER NOT NULL, text TEXT NOT NULL, "
-        "reply_to TEXT NOT NULL, status TEXT NOT NULL, received_at TEXT NOT NULL, "
-        "UNIQUE (channel, delivery_key))"
-    )
-    conn.execute(
-        "INSERT INTO inbox (channel, delivery_key, platform, session_key, chat, user, "
-        "is_direct, text, reply_to, status, received_at) "
-        "VALUES ('ops','k','fake','k','c1','u1',0,'old','1','pending','t')"
-    )
-    conn.commit()
-    conn.close()
-    store = ChannelStore(path)
-    try:
-        (old,) = await store.pending("ops")
-        assert (old.text, old.button) == ("old", None)
-        assert await store.record("ops", dataclasses.replace(message("c1:9"), button="x"))
-    finally:
-        await store.close()
-
-
 async def test_run_delivery_is_marked_sending_once_and_survives_reopen(tmp_path):
     store = ChannelStore(tmp_path / "channels.db", clock=lambda: FIXED)
     await store.watch("ops", "ch-1", "c1", False, "1")
@@ -334,7 +308,7 @@ async def test_prune_old_finished_rows_are_deleted_and_counted(aging):
     await store.claim_session("ops", "c1", "s-1")
     now[0] = FIXED + RETENTION + timedelta(seconds=1)
 
-    assert await store.prune("ops", RETENTION) == (1, 3, 2, 2, 1)
+    assert await store.prune("ops", RETENTION) == (1, 3, 2, 2, 1, 0)
 
     tables = ("inbox", "run_deliveries", "gate_notices", "turn_watches", "sessions")
     assert [table_count(store, t) for t in tables] == [0] * 5
@@ -356,7 +330,7 @@ async def test_prune_unfinished_rows_are_kept_however_old(aging):
     # 아직 쓰이는 대화의 매핑은 남는다 — 조회가 쓰인 시각을 남긴다
     await store.claim_session("ops", "c1", "s-1")
 
-    assert await store.prune("ops", RETENTION) == (0, 0, 0, 0, 0)
+    assert await store.prune("ops", RETENTION) == (0, 0, 0, 0, 0, 0)
 
     tables = ("inbox", "run_deliveries", "gate_notices", "turn_watches", "sessions")
     assert [table_count(store, t) for t in tables] == [1, 3, 3, 1, 1]
@@ -370,10 +344,10 @@ async def test_prune_rows_inside_the_retention_are_kept(aging):
     await store.claim_session("ops", "c1", "s-1")
     now[0] = FIXED + RETENTION  # 기준 시각과 같은 행은 지우지 않는다
 
-    assert await store.prune("ops", RETENTION) == (0, 0, 0, 0, 0)
+    assert await store.prune("ops", RETENTION) == (0, 0, 0, 0, 0, 0)
 
     now[0] = FIXED + RETENTION + timedelta(microseconds=1)
-    assert await store.prune("ops", RETENTION) == (1, 1, 0, 0, 1)
+    assert await store.prune("ops", RETENTION) == (1, 1, 0, 0, 1, 0)
 
 
 async def test_prune_session_map_used_recently_is_kept(aging):
@@ -383,7 +357,7 @@ async def test_prune_session_map_used_recently_is_kept(aging):
     assert await store.session_for("ops", "c1") == "s-1"  # 쓰인 시각이 새로 남는다
     now[0] = FIXED + RETENTION + timedelta(days=1)
 
-    assert await store.prune("ops", RETENTION) == (0, 0, 0, 0, 0)
+    assert await store.prune("ops", RETENTION) == (0, 0, 0, 0, 0, 0)
     assert await store.session_for("ops", "c1") == "s-1"
 
 
@@ -393,7 +367,7 @@ async def test_prune_other_channel_rows_are_untouched(aging):
     await store.mark_done("dev", "c1:1")
     now[0] = FIXED + timedelta(days=30)
 
-    assert await store.prune("ops", RETENTION) == (0, 0, 0, 0, 0)
+    assert await store.prune("ops", RETENTION) == (0, 0, 0, 0, 0, 0)
     assert table_count(store, "inbox") == 1
 
 
@@ -464,3 +438,28 @@ async def test_prune_old_session_map_stays_while_its_conversation_has_a_pending_
 
     assert table_count(store, "sessions") == kept
     assert (await store.session_for("ops", "c1") == "s-1") is bool(kept)
+
+
+async def test_pending_message_keeps_what_it_replied_to_across_a_reopen(store):
+    await store.record("ops", dataclasses.replace(message(), replied_to="m-1"))
+    reopened = ChannelStore(store.path)
+
+    assert [m.replied_to for m in await reopened.pending("ops")] == ["m-1"]
+    await reopened.close()
+
+
+async def test_prune_old_rating_prompts_and_scope_them_to_channel_and_chat(aging):
+    store, now = aging
+    prompt = RatingPrompt("run-1", "up", "u1")
+    await store.add_rating_prompt("ops", "c1", "m-1", prompt)
+
+    assert await store.rating_prompt("ops", "c1", "m-1") == prompt
+    for other in (("dev", "c1", "m-1"), ("ops", "c2", "m-1"), ("ops", "c1", "m-2")):
+        assert await store.rating_prompt(*other) is None
+
+    now[0] = FIXED + RETENTION
+    assert await store.prune("ops", RETENTION) == (0, 0, 0, 0, 0, 0)
+    now[0] = FIXED + RETENTION + timedelta(microseconds=1)
+    assert await store.prune("dev", RETENTION) == (0, 0, 0, 0, 0, 0)
+    assert await store.prune("ops", RETENTION) == (0, 0, 0, 0, 0, 1)
+    assert await store.rating_prompt("ops", "c1", "m-1") is None

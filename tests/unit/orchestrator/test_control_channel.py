@@ -24,6 +24,7 @@ from structlog.testing import capture_logs
 from aaestro.access.registry import AccessRegistry
 from aaestro.access.store import InMemoryAccessStore
 from aaestro.catalog import Catalog
+from aaestro.channels.control_client import ControlClient
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.http_auth import admit_first, require_token
 from aaestro.orchestrator.control import OPEN_ROUTES, create_app
@@ -596,6 +597,28 @@ async def test_a_refused_channel_rating_stores_nothing(rated):
 
     assert response.status_code == 401
     assert ratings(feedback, OPERATOR_RUN) == []
+
+
+async def test_the_gateway_client_records_a_comment_through_the_real_route():
+    """`ControlClient.rate` 와 라우트의 본문 계약 — 게이트웨이의 VAL_002 안내가 여기에 기댄다."""
+    store = seeded()
+    runs = Runs(store)
+    app = create_app(store, token=CONTROL, channel_token=CHANNEL, runs=runs)  # type: ignore[arg-type]
+    control = ControlClient("http://cp", CHANNEL, transport=httpx.ASGITransport(app=app))
+    by = "channel:ops:u1"
+    try:
+        await control.rate(CHANNEL_RUN, "up", by)
+        await control.rate(CHANNEL_RUN, "up", by, "x" * 1000)
+        for bad in ("x" * 1001, "a\x00b"):
+            with pytest.raises(AaestroError) as caught:
+                await control.rate(CHANNEL_RUN, "up", by, bad)
+            assert caught.value.code == ErrorCode.VAL_002
+    finally:
+        await control.aclose()
+
+    record = runs.feedback.get(CHANNEL_RUN)
+    assert record is not None
+    assert [r.comment for r in record.ratings] == [None, "x" * 1000]
 
 
 @pytest.mark.parametrize("path", [f"/v1/runs/{CHANNEL_RUN}/feedback", "/v1/feedback"])
