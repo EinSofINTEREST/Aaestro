@@ -336,7 +336,19 @@ async def _forward(
         for name, value in request.headers.items()
         if name.lower() in upstream.request_headers - _HOP_BY_HOP - _IDENTITY_HEADERS
     }
-    base = await _pinned_base(upstream.base_url, resolver, headers)
+    try:
+        base = await _pinned_base(upstream.base_url, resolver, headers)
+    except (OSError, TimeoutError) as err:
+        # 해석 실패는 주소 거절이 아니라 일시 장애일 수 있다 — CONNECT 와 같이 재시도하게
+        log.warning(
+            "provider upstream did not resolve",
+            agent=verdict.agent or "",
+            resource=upstream.resource.value,
+            target=upstream.target,
+            error_code="NET_001",
+            exc_info=err,
+        )
+        return _error(refusal(502, ErrorCode.NET_001, "provider did not resolve"))
     if base is None:
         log.error("provider plaintext to a public address refused", agent=verdict.agent or "",
                   resource=upstream.resource.value, target=upstream.target)  # fmt: skip
@@ -414,7 +426,8 @@ async def _forward(
 
 
 async def _pinned_base(base_url: str, resolver: Resolver, headers: dict[str, str]) -> str | None:
-    """요청을 보낼 base URL — 평문이면 **사설로 풀린 주소**로 고정하고, 못 하면 None.
+    """요청을 보낼 base URL — 평문이면 **사설로 풀린 주소**로 고정한다. 사설 주소가 없으면 None,
+    해석 실패 (OSError · TimeoutError) 는 올린다.
 
     기동 검증은 이름이 사설 목록에 있는지만 본다. 그 이름이 공인 주소로 풀리면 키가 평문으로
     나간다 — 보낼 때마다 풀어 사설 주소일 때만 그 주소로 붙는다 (#305 리뷰). https 는 그대로.
@@ -425,10 +438,7 @@ async def _pinned_base(base_url: str, resolver: Resolver, headers: dict[str, str
     if parts.scheme != "http" or not parts.hostname:
         return base_url.rstrip("/")
     port = parts.port or 80
-    try:
-        addresses = await asyncio.wait_for(resolver(parts.hostname, port), RESOLVE_TIMEOUT_S)
-    except (OSError, TimeoutError):
-        return None
+    addresses = await asyncio.wait_for(resolver(parts.hostname, port), RESOLVE_TIMEOUT_S)
     private = [address for address in addresses if not is_public(address)]
     if not private:
         return None

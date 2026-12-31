@@ -79,6 +79,8 @@ if TYPE_CHECKING:
 log = structlog.get_logger(__name__)
 
 _ITERATION_KEY = "_iterations"
+ITERATION_KEY = _ITERATION_KEY
+"""노드별 통과 수 채널의 공개 이름 — 피드백 신호가 읽는다 (#1090)."""
 APPROVAL_PENDING_KEY = "_approval_pending"
 """``approval: after`` 노드가 결정까지 보류한 갱신 — checkpoint 에 남아 재개가 읽는다 (#1002)."""
 FEEDBACK_KEY = "_feedback"

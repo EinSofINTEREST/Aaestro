@@ -15,10 +15,13 @@ from collections.abc import Collection, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.sqlite import sqlite_transient
+
+if TYPE_CHECKING:
+    from aaestro.core.topology import GraphTopology
 
 # 클래스의 ``list`` 메서드가 타입 이름을 가리므로 별칭을 미리 둔다
 _Records = list["FeedbackRecord"]
@@ -29,6 +32,7 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS run_feedback (
     run_id     TEXT PRIMARY KEY,
     graph      TEXT NOT NULL,
+    declared   TEXT NOT NULL,
     signals    TEXT NOT NULL DEFAULT '{}',
     created_at REAL NOT NULL,
     expires_at REAL NOT NULL,
@@ -67,6 +71,8 @@ class FeedbackRecord:
     """Feedback of one run. ``seq`` moves to a new store-wide value on every change.
 
     run 하나의 피드백. 바뀔 때마다 ``seq`` 가 저장소 전체에서 단조 증가하는 새 값이 된다.
+    ``declared`` 는 run 을 시작할 때 그래프가 선언한 신호 이름이다 — 그래프가 나중에 바뀌어도 이
+    run 의 평가 · 조회 판정은 이것만 본다.
     """
 
     run_id: str
@@ -74,6 +80,7 @@ class FeedbackRecord:
     created_at: float
     expires_at: float
     seq: int
+    declared: tuple[str, ...]
     signals: dict[str, Any] = field(default_factory=dict)
     ratings: tuple[Rating, ...] = ()
 
@@ -81,7 +88,9 @@ class FeedbackRecord:
 class FeedbackStore(Protocol):
     """Feedback storage contract (same file as the run store, separate tables)."""
 
-    def create(self, run_id: str, graph: str, expires_at: float, now: float) -> bool:
+    def create(
+        self, run_id: str, graph: str, expires_at: float, now: float, declared: Collection[str]
+    ) -> bool:
         """Create the record only if absent. Returns False if it already exists."""
         ...
 
@@ -89,8 +98,8 @@ class FeedbackStore(Protocol):
         """Replace signals of an existing record. False if there is no record."""
         ...
 
-    def add_rating(self, run_id: str, rating: Rating) -> bool:
-        """Append a rating to an existing record. False if there is no record."""
+    def add_rating(self, run_id: str, rating: Rating) -> int | None:
+        """Append a rating and return the record's new ``seq`` — None if there is no record."""
         ...
 
     def get(self, run_id: str) -> FeedbackRecord | None: ...
@@ -111,6 +120,59 @@ class FeedbackStore(Protocol):
         ...
 
 
+def run_signals(
+    topology: GraphTopology,
+    *,
+    error_code: str | None,
+    nodes: dict[str, dict[str, Any]],
+    passes: dict[str, int],
+) -> dict[str, Any]:
+    """The stored signals of an ended run — only the names the graph declared.
+
+    끝난 run 의 신호 — 그래프가 선언한 이름만 싣는다. ``nodes`` 는 checkpoint 의 ``_feedback``,
+    ``passes`` 는 ``_iterations`` 다. ``decisions`` (run 저장소의 결정 이력) · ``human_rating``
+    (평가 — 선언한 그래프만 받는다) 은 저장하지 않고, 선언했을 때만 조회 응답에 합친다.
+    값은 코드 · 식별자 · 수뿐이다.
+    """
+    spec = topology.spec.feedback
+    declared = () if spec is None else spec.signals
+    signals: dict[str, Any] = {}
+    if "retries" in declared:
+        signals["retries"] = {
+            node: {"attempts": entry["attempts"], "error_codes": list(entry["error_codes"])}
+            for node, entry in nodes.items()
+        }
+    if "revision_count" in declared:
+        # 상한은 edge 의 source 통과 수로 강제된다 (builder ``_check_iterations``)
+        limits: dict[str, int] = {}
+        for edge in topology.spec.edges:
+            if edge.max_iterations is not None:
+                limits[edge.source] = min(
+                    limits.get(edge.source, edge.max_iterations), edge.max_iterations
+                )
+        signals["revision_count"] = {
+            node: {
+                "passes": passes.get(node, 0),
+                "max_iterations": limit,
+                "reached": passes.get(node, 0) >= limit,
+            }
+            for node, limit in limits.items()
+        }
+    if "errors" in declared:
+        signals["errors"] = {
+            "run": error_code,
+            "nodes": {
+                node: {
+                    "tool_failures": dict(entry.get("tool_failures", {})),
+                    "model_switches": list(entry.get("model_switches", [])),
+                }
+                for node, entry in nodes.items()
+                if entry.get("tool_failures") or entry.get("model_switches")
+            },
+        }
+    return signals
+
+
 def _copy(record: FeedbackRecord) -> FeedbackRecord:
     # signals 는 가변 dict 라 밖으로 내줄 때 복사해야 호출자 변경이 저장값을 바꾸지 못한다
     return replace(record, signals=copy.deepcopy(record.signals))
@@ -128,11 +190,15 @@ class InMemoryFeedbackStore:
         self._seq += 1
         return self._seq
 
-    def create(self, run_id: str, graph: str, expires_at: float, now: float) -> bool:
+    def create(
+        self, run_id: str, graph: str, expires_at: float, now: float, declared: Collection[str]
+    ) -> bool:
         with self._lock:
             if run_id in self._records:
                 return False
-            self._records[run_id] = FeedbackRecord(run_id, graph, now, expires_at, self._bump())
+            self._records[run_id] = FeedbackRecord(
+                run_id, graph, now, expires_at, self._bump(), tuple(declared)
+            )
             return True
 
     def set_signals(self, run_id: str, signals: dict[str, Any]) -> bool:
@@ -145,15 +211,14 @@ class InMemoryFeedbackStore:
             )
             return True
 
-    def add_rating(self, run_id: str, rating: Rating) -> bool:
+    def add_rating(self, run_id: str, rating: Rating) -> int | None:
         with self._lock:
             current = self._records.get(run_id)
             if current is None:
-                return False
-            self._records[run_id] = replace(
-                current, ratings=(*current.ratings, rating), seq=self._bump()
-            )
-            return True
+                return None
+            seq = self._bump()
+            self._records[run_id] = replace(current, ratings=(*current.ratings, rating), seq=seq)
+            return seq
 
     def get(self, run_id: str) -> FeedbackRecord | None:
         with self._lock:
@@ -203,20 +268,34 @@ def _storage_error(message: str, err: sqlite3.Error) -> AaestroError:
     )
 
 
-def _decode_signals(raw: str) -> dict[str, Any]:
+def _undecodable(column: str) -> AaestroError:
     # 손상된 행은 날 JSONDecodeError 대신 영구 STOR_003 으로 올린다 (원본 값은 싣지 않는다)
+    return AaestroError(
+        category=ErrorCategory.STORAGE,
+        code=ErrorCode.STOR_003,
+        message=f"feedback {column} could not be decoded",
+        retryable=False,
+    )
+
+
+def _decode_signals(raw: str) -> dict[str, Any]:
     try:
         value = json.loads(raw)
         if not isinstance(value, dict):
             raise ValueError("signals is not an object")
     except ValueError as err:
-        raise AaestroError(
-            category=ErrorCategory.STORAGE,
-            code=ErrorCode.STOR_003,
-            message="feedback signals could not be decoded",
-            retryable=False,
-        ) from err
+        raise _undecodable("signals") from err
     return value
+
+
+def _decode_declared(raw: str) -> tuple[str, ...]:
+    try:
+        value = json.loads(raw)
+        if not isinstance(value, list) or not all(isinstance(name, str) for name in value):
+            raise ValueError("declared is not a list of names")
+    except ValueError as err:
+        raise _undecodable("declared signals") from err
+    return tuple(value)
 
 
 @dataclass
@@ -266,14 +345,16 @@ class SqliteFeedbackStore:
         row = self._conn.execute("SELECT value FROM feedback_seq").fetchone()
         return int(row["value"])
 
-    def create(self, run_id: str, graph: str, expires_at: float, now: float) -> bool:
+    def create(
+        self, run_id: str, graph: str, expires_at: float, now: float, declared: Collection[str]
+    ) -> bool:
         with self._tx() as conn:
             if conn.execute("SELECT 1 FROM run_feedback WHERE run_id = ?", (run_id,)).fetchone():
                 return False
             conn.execute(
-                "INSERT INTO run_feedback (run_id, graph, created_at, expires_at, seq)"
-                " VALUES (?, ?, ?, ?, ?)",
-                (run_id, graph, now, expires_at, self._next_seq()),
+                "INSERT INTO run_feedback (run_id, graph, declared, created_at, expires_at, seq)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (run_id, graph, json.dumps(list(declared)), now, expires_at, self._next_seq()),
             )
             return True
 
@@ -289,20 +370,19 @@ class SqliteFeedbackStore:
             )
             return True
 
-    def add_rating(self, run_id: str, rating: Rating) -> bool:
+    def add_rating(self, run_id: str, rating: Rating) -> int | None:
         with self._tx() as conn:
             if not conn.execute(
                 "SELECT 1 FROM run_feedback WHERE run_id = ?", (run_id,)
             ).fetchone():
-                return False
-            conn.execute(
-                "UPDATE run_feedback SET seq = ? WHERE run_id = ?", (self._next_seq(), run_id)
-            )
+                return None
+            seq = self._next_seq()
+            conn.execute("UPDATE run_feedback SET seq = ? WHERE run_id = ?", (seq, run_id))
             conn.execute(
                 "INSERT INTO run_ratings (run_id, rating, comment, by, at) VALUES (?, ?, ?, ?, ?)",
                 (run_id, rating.rating, rating.comment, rating.by, rating.at),
             )
-            return True
+            return seq
 
     def get(self, run_id: str) -> FeedbackRecord | None:
         with self._tx(write=False) as conn:
@@ -348,6 +428,7 @@ class SqliteFeedbackStore:
                 created_at=row["created_at"],
                 expires_at=row["expires_at"],
                 seq=row["seq"],
+                declared=_decode_declared(row["declared"]),
                 signals=_decode_signals(row["signals"]),
                 ratings=tuple(ratings[row["run_id"]]),
             )

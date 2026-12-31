@@ -891,7 +891,8 @@ spec:
   필드 이름은 예약이다).
 - **반복 상한.** `GRAPH_004` 로 끝난 run 은 노드별 통과 수를 이미 checkpoint 의 `_iterations` 에 남긴다 — 순환 edge
   노드의 통과 수가 그 edge 의 `max_iterations` 와 같다.
-- checkpoint 밖의 피드백 저장 · 조회 API · `retention_days` 에 따른 정리는 아직 이 선언에 없다.
+- **저장 · API** (#1090). run 이 끝나면 신호를 (run 을 시작할 때의 선언대로) checkpoint 밖에도 저장하고 [피드백 라우트](api.md#post-v1runsrun_idfeedback-get-v1runsrun_idfeedback-get-v1feedback)
+  로 읽고 평가한다. `retention_days` 에 따른 정리는 후속 #1091, 채널 평가는 #1092 다.
 
 ## 표시 이름
 

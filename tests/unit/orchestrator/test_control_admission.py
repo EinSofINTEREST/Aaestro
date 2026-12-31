@@ -156,7 +156,7 @@ def test_only_the_allowlisted_routes_skip_the_credential_check(registry):
         author=SimpleNamespace(),  # type: ignore[arg-type]
         builder=SimpleNamespace(),  # type: ignore[arg-type]
         deployments=SimpleNamespace(sidecar_hosts=lambda d, a: {}),  # type: ignore[arg-type]
-        runs=SimpleNamespace(),  # type: ignore[arg-type]
+        runs=SimpleNamespace(feedback=None),  # type: ignore[arg-type]
         access=registry,
         enforcer_token=ENFORCER,
     )

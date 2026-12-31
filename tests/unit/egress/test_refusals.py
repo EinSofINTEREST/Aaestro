@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
 
 import httpx
 import pytest
@@ -72,9 +73,16 @@ def unreachable(request: httpx.Request) -> httpx.Response:
 
 
 async def ask_provider(
-    registry: Registry, path: str, *, key: str = CREDENTIAL, base_url: str = "https://api.example"
+    registry: Registry,
+    path: str,
+    *,
+    key: str = CREDENTIAL,
+    base_url: str = "https://api.example",
+    failure: Exception | None = None,
 ) -> httpx.Response:
     async def resolver(host, port):
+        if failure is not None:
+            raise failure
         return [PUBLIC]
 
     app = create_provider_app(
@@ -133,6 +141,23 @@ async def test_provider_refusal_is_typed_and_only_decisions_carry_the_header(
     # 어댑터는 이 헤더만으로 권한 거절을 가른다 — 401 · 404 · 502 에 실리면 회수로 읽힌다
     code = expected[1] if expected[0] in (403, 503) else None
     assert response.headers.get(EGRESS_ERROR_CODE_HEADER) == code
+
+
+UNRESOLVED = [socket.gaierror("no such name"), TimeoutError()]
+
+
+@pytest.mark.parametrize("failure", UNRESOLVED)
+async def test_an_unresolved_plaintext_provider_is_a_network_failure(failure):
+    registry = Registry()
+    registry.allowed.add("anthropic")
+    response = await ask_provider(
+        registry, MESSAGES, base_url="http://plain.example", failure=failure
+    )
+
+    assert_refused(
+        response.status_code, response.text, (502, "NET_001", "provider did not resolve")
+    )
+    assert EGRESS_ERROR_CODE_HEADER not in response.headers
 
 
 async def test_wrong_method_is_typed_but_an_unknown_route_keeps_the_default_404():
@@ -240,6 +265,35 @@ async def test_mcp_http_refusal_is_typed_without_the_header(
         response = await post(client, **sent)
 
     assert_refused(response.status_code, response.text, expected)
+    assert EGRESS_ERROR_CODE_HEADER not in response.headers
+
+
+@pytest.mark.parametrize("failure", UNRESOLVED)
+@pytest.mark.parametrize(
+    ("options", "sent"),
+    [
+        ({}, {}),
+        (
+            {"allow_plaintext": True, "private_destinations": ("lab.internal:9000",)},
+            {"server": "lab", "body": LIST},
+        ),
+    ],
+    ids=["https", "plaintext"],
+)
+async def test_an_unresolved_mcp_server_is_a_network_failure(tmp_path, options, sent, failure):
+    async def broken(host, port):
+        raise failure
+
+    target = termination(tmp_path, Identities(), Server(), **options)
+    target.resolver = broken
+    async with client_for(target) as client:
+        response = await post(client, **sent)
+
+    assert_refused(
+        response.status_code,
+        response.text,
+        (502, "NET_001", "remote mcp server did not resolve"),
+    )
     assert EGRESS_ERROR_CODE_HEADER not in response.headers
 
 
