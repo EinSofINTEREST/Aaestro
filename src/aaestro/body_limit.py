@@ -2,10 +2,9 @@
 
 본문을 읽기 **전에** 상한을 본다 — 선언된 ``Content-Length`` 가 넘으면 한 바이트도 읽지 않고,
 chunked 는 누적이 상한을 넘기는 청크에서 멈춘다. 이 모듈은 판정 (``declared_over`` ·
-``collect_capped``) 만 공용으로 두고 응답은 각자 정한다: control plane · agentd · Memory Service ·
-이그레스 프록시는 ``read_capped``
-가 413 (typed ``VAL_002`` 로 옮겨지는 ``StarletteHTTPException``) 을, A2A 포트는 HTTP 200 +
-JSON-RPC -32600 을 낸다.
+``collect_capped``) 만 공용으로 두고 응답은 각자 정한다: control plane · agentd · Memory Service 는
+``read_capped`` 가 413 (typed ``VAL_002`` 로 옮겨지는 ``StarletteHTTPException``) 을, 이그레스
+프록시는 남은 본문을 버린 뒤 같은 413 을, A2A 포트는 HTTP 200 + JSON-RPC -32600 을 낸다.
 """
 
 from __future__ import annotations
@@ -17,6 +16,13 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import ClientDisconnect
 
 from aaestro.http_errors import FRAMEWORK_BODY_PARSE_DETAIL
+
+EGRESS_PROVIDER_BODY_MAX_BYTES = 16 * 1024 * 1024
+"""이그레스 프록시의 모델 · 결정 provider 중계 본문 상한 (#1243) — 긴 대화 · 첨부를 싣는다.
+
+agentd 가 보내기 전에 같은 값으로 잰다. agentd 이미지에는 ``egress`` 가 없어 여기 둔다."""
+EGRESS_MCP_BODY_MAX_BYTES = 4 * 1024 * 1024
+"""이그레스 프록시의 원격 MCP 본문 상한 (#1243) — agentd Control API 본문 상한과 같은 크기."""
 
 
 def declared_over(declared: str, limit: int) -> bool:
