@@ -656,6 +656,11 @@ aaestro_egress_key_cooldown{provider}                       # Gauge — 429 를 
 aaestro_channel_messages_total{platform, direction, status}  # direction: inbound|outbound, status: completed|denied|failed —
                                                             #   denied 는 허용 목록 밖 사용자 (CHAN_001) · 맞는 바인딩 없음. 조합 전부를 기동 때 0 으로 먼저 노출한다.
                                                             #   run 결과 전달 (#1081) 도 outbound 로 센다
+
+# Web UI login (#1247)
+aaestro_login_store_failures_total{op}                      # op: login|signup — 계정 저장소 장애를 만난 로그인 · 가입 시도. 로그인 응답은 틀린
+                                                            #   비밀번호와 같아 이 값과 WARN `account store failed` 로만 안다. 계정 저장소가
+                                                            #   있으면 두 op 를 기동 때 0 으로 먼저 노출한다
 ```
 
 ### Health Checks

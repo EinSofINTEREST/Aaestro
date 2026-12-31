@@ -416,6 +416,50 @@ async def test_the_served_app_drives_runs_when_deployments_are_configured(tmp_pa
     assert submitted.status_code == 404, submitted.text
 
 
+# --- 웹 로그인 계측 (#1247) -----------------------------------------------------------
+
+
+async def test_the_served_login_counts_store_failures_on_the_exposed_metrics(tmp_path, monkeypatch):
+    """`_logins` 가 노출되는 계측기를 받지 못하면 장애가 어디에도 세지지 않는다."""
+    import sqlite3
+
+    import httpx
+
+    from aaestro.orchestrator.login import hash_password
+
+    users_file = tmp_path / "users"
+    users_file.write_text(f"operator:{hash_password('fake-pass-1247')}\n", encoding="utf-8")
+    users_file.chmod(0o600)
+    database = tmp_path / "accounts.db"
+    captured, _, served_metrics = _serve_with(
+        tmp_path,
+        monkeypatch,
+        {
+            "login_users_file": str(users_file),
+            "account_store": str(database),
+            "control_token": "t",
+        },
+    )
+    body = {"username": "nobody", "password": "wrong-password"}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=captured["app"]),
+        base_url="https://cp",
+        headers={"x-aaestro-request": "1"},
+    ) as api:
+        await api.post("/v1/login", json=body)  # 저장소를 열어 스키마를 만든다
+        with sqlite3.connect(database) as conn:
+            conn.execute("DROP TABLE accounts")
+        response = await api.post("/v1/login", json=body)
+
+    assert response.status_code == 401
+    assert (
+        served_metrics.registry.get_sample_value(
+            "aaestro_login_store_failures_total", {"op": "login"}
+        )
+        == 1
+    )
+
+
 # --- 권한 레지스트리 조립 (#277) -----------------------------------------------------
 
 
@@ -1166,7 +1210,7 @@ def test_the_account_store_tells_the_registry_which_agents_users_own(
             "login_users_file": str(tmp_path / "users"),
             "control_token": "t",
         }
-        monkeypatch.setattr(entrypoint, "_logins", lambda _orchestrator: None)
+        monkeypatch.setattr(entrypoint, "_logins", lambda _orchestrator, **_: None)
         SqliteAccountStore(str(tmp_path / "accounts.db")).record_owner("agent", "u-agent", "alice")
 
     _, deployments, _ = _serve_with(

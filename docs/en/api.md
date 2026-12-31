@@ -124,8 +124,13 @@ routes below do not exist — they answer like any other unknown path — and no
 | `POST /v1/logout` | none (header `X-Aaestro-Request: 1`) | `204`; forgets the session and expires the cookie |
 | `POST /v1/signup` | none (header `X-Aaestro-Request: 1`) | only when signup is on (below); body `{"code", "username", "password"}`; `204` with the same `Set-Cookie` as login, for a `user` session |
 
-- A wrong password and an unknown name get the same `401` `LOGIN_001` (`invalid username or password`),
-  and both pay for one scrypt hash.
+- A wrong password and an unknown name get the same `401` `LOGIN_001` (`invalid username or password`).
+  Every attempt with a wrong password does the same work in the same order, whatever the name: with
+  an account store, a hash, a store read and another hash; without one, a single hash.
+- While the account store cannot be read, a failed login is that same `401` for every name (a
+  signed-up account gets it even with the right password); accounts in the account file still log in
+  with the right password. Operators learn of the failure from the WARN log `account store failed` and the metric
+  `aaestro_login_store_failures_total`.
 - Failures are counted per submitted name, known or not, so the answers never tell an account
   from a non-account. After five failures for a name within 15 minutes, that name gets `429` `LOGIN_002` with
   `Retry-After: 900` until the 15 minutes are over. An attempt is counted as a failure before its
@@ -139,7 +144,7 @@ routes below do not exist — they answer like any other unknown path — and no
   A ledger that stays full after clearing expired names also answers a new name — known or
   unknown — with this busy `429`, and does not record it. The busy answer does not depend on the
   name, so it tells nothing about accounts. Limit left: 4096 different names failing once each
-  (4096 hashes) fill the ledger and keep new names busy for up to 15 minutes; names already in the
+  (4096 attempts) fill the ledger and keep new names busy for up to 15 minutes; names already in the
   ledger, locked accounts included, are not affected.
 - The password is at most 1024 characters and the name at most 256 (`VAL_002` beyond);
   `aaestro login-hash` refuses the same over-long password.

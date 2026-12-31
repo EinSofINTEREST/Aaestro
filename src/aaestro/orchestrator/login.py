@@ -26,6 +26,7 @@ from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import TYPE_CHECKING
 
 import structlog
 
@@ -37,6 +38,10 @@ from aaestro.orchestrator.accounts import (
     SignupOutcome,
     SqliteAccountStore,
 )
+from aaestro.orchestrator.telemetry import LOGIN_OP, LoginTelemetry
+
+if TYPE_CHECKING:
+    from aaestro.observability.metrics import Metrics
 
 SESSION_COOKIE = "aaestro_session"
 LOGIN_PATH = "/v1/login"
@@ -247,19 +252,21 @@ class Logins:
         clock: Callable[[], float] = time.monotonic,
         accounts: SqliteAccountStore | None = None,
         signup_max_accounts: int | None = None,
+        metrics: Metrics | None = None,
     ) -> None:
         self._users = {name: _must_parse(encoded) for name, encoded in users.items()}
         self.ttl_s = ttl_s
         self._clock = clock
         self._accounts = accounts
         self._signup_max_accounts = signup_max_accounts
+        self._telemetry = None if metrics is None or accounts is None else LoginTelemetry(metrics)
         # 토큰의 sha256 → (사용자, 역할, 만료, 세션 세대). 원문 토큰은 쥐지 않는다.
         # 세대는 발급 때 읽은 저장소의 ``session_epoch`` — operator 세션은 0 (보지 않는다)
         self._sessions: dict[bytes, tuple[str, Role, float, int]] = {}
         # 제출된 이름 그대로 한 장부에 센다 — 아는 · 모르는 이름이 같은 규칙이라 응답이
         # 존재를 가르지 않는다. 자리가 없으면 어떤 이름도 밀어내지 않는다 — 실패 횟수가 1이어도
         # 유효한 예산이라, 밀어내면 그 이름을 범람으로 다시 깨끗하게 만들 수 있다 (잠금 우회).
-        # shortcut: 서로 다른 이름 MAX_TRACKED_NAMES 개가 한 번씩 실패하면 (해시 4096번) 장부가
+        # shortcut: 서로 다른 이름 MAX_TRACKED_NAMES 개가 한 번씩 실패하면 (시도 4096번) 장부가
         # 차고 새 이름의 로그인이 창 (최대 15분) 동안 BUSY 다 (기록된 이름은 영향 없음),
         # 막으려면 이름 수와 무관한 공유 저장소로 옮긴다
         self._failures: OrderedDict[str, tuple[float, int]] = OrderedDict()
@@ -274,6 +281,7 @@ class Logins:
     async def login(self, username: str, password: str) -> LoginResult:
         """Check one attempt — the account file first, then the account store, off the loop."""
         parsed = self._users.get(username)
+        from_file = parsed is not None
         role = Role.OPERATOR
         epoch = 0
         shown = username if parsed is not None else UNKNOWN_USER
@@ -291,32 +299,54 @@ class Logins:
             return LoginResult(LoginOutcome.BUSY)
         self._hashing += 1
         try:
-            if parsed is None and self._accounts is not None:
-                stored = await asyncio.to_thread(self._accounts.credentials, username)
-                # 깨진 저장 해시는 모르는 이름과 같다 — 더미 비용을 치르고 실패한다
-                parsed = _parse_hash(stored[0]) if stored is not None else None
-                if stored is not None:
+            matched = await asyncio.to_thread(_verify, parsed or self._dummy, password)
+            if self._accounts is not None and not (from_file and matched):
+                # 읽기는 저장소 잠금에서 줄을 선다 — 이름마다 읽기 · 해시의 순서가 다르면 장애 중
+                # 응답 시간이 갈린다. 그래서 성공하지 않은 시도는 모두 해시 → 읽기 → 해시다
+                stored = await self._credentials(username)
+                row = None
+                if not from_file and stored is not None:
+                    # 깨진 저장 해시는 모르는 이름과 같다 — 더미 비용을 치르고 실패한다
+                    row = _parse_hash(stored[0])
                     role, shown, epoch = Role.USER, username, stored[1]
-            target = parsed if parsed is not None else self._dummy
-            matched = await asyncio.to_thread(_verify, target, password)
+                again = await asyncio.to_thread(_verify, row or self._dummy, password)
+                if row is not None:
+                    parsed, matched = row, again
         finally:
             self._hashing -= 1
         if not matched or parsed is None:
             log.warning("login failed", username=shown)
             return LoginResult(LoginOutcome.FAILED)
         # 검증을 기다리는 사이 비활성화된 계정에는 발급하지 않는다 — 모르는 계정과 같은 실패.
-        # 저장소 오류는 credentials 읽기와 같이 그대로 올라간다
-        if (
-            role is Role.USER
-            and self._accounts is not None
-            and await asyncio.to_thread(self._accounts.session_epoch, username) != epoch
-        ):
-            log.warning("login failed", username=UNKNOWN_USER)
-            return LoginResult(LoginOutcome.FAILED)
+        # 저장소를 읽지 못해도 같다 (credentials 읽기와 같이 fail closed)
+        if role is Role.USER and self._accounts is not None:
+            try:
+                current = await asyncio.to_thread(self._accounts.session_epoch, username)
+            except AaestroError as err:
+                self._store_failed(LOGIN_OP, err)
+                current = None
+            if current != epoch:
+                log.warning("login failed", username=UNKNOWN_USER)
+                return LoginResult(LoginOutcome.FAILED)
         self._failures.pop(username, None)
         session = self._issue(username, role, epoch)
         log.info("login succeeded", username=username, role=str(role))
         return LoginResult(LoginOutcome.SUCCEEDED, session)
+
+    async def _credentials(self, username: str) -> tuple[str, int] | None:
+        """저장소 읽기 — 장애는 계정 없음과 같게 (None), 운영자에게는 로그 · 메트릭으로 알린다."""
+        assert self._accounts is not None  # noqa: S101 — 호출자가 확인한다
+        try:
+            return await asyncio.to_thread(self._accounts.credentials, username)
+        except AaestroError as err:
+            self._store_failed(LOGIN_OP, err)
+            return None
+
+    def _store_failed(self, op: str, err: AaestroError) -> None:
+        # 이름 · 경로는 싣지 않는다 — 원인은 에러 코드로만
+        log.warning("account store failed", op=op, error_code=str(err.code))
+        if self._telemetry is not None:
+            self._telemetry.store_failed(op=op)
 
     async def signup(self, code: str, username: str, password: str) -> SignupResult:
         """Create a ``user`` account with a one-use invite code.
