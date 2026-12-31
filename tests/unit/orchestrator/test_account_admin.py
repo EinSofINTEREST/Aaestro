@@ -22,6 +22,7 @@ from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.login import SESSION_COOKIE, Logins, Role, hash_password
 from aaestro.orchestrator.runstore import InMemoryRunStore
 from tests.unit.cli.test_control import serving
+from tests.unit.orchestrator.test_accounts import MARKER, BadText, damage
 from tests.unit.orchestrator.test_signup import declared_routes, full_app, is_open
 
 if TYPE_CHECKING:
@@ -207,6 +208,70 @@ async def test_revoke_invite_unknown_id_returns_nf_001_and_malformed_id_val_002(
     assert (unknown.status_code, unknown.json()["error"]["code"]) == (404, ErrorCode.NF_001)
     assert (malformed.status_code, malformed.json()["error"]["code"]) == (400, ErrorCode.VAL_002)
     assert "NOT-AN-ID" not in malformed.text
+
+
+def assert_stor_003(response: httpx.Response) -> None:
+    error = response.json()["error"]
+    assert (response.status_code, error["code"], error["retryable"]) == (500, "STOR_003", False)
+    assert MARKER not in response.text
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [
+        ("expires_at", MARKER),
+        ("expires_at", float("inf")),
+        ("used_at", MARKER.encode()),
+        ("used_by", BadText()),
+    ],
+    ids=["expiry-text", "expiry-inf", "used-at-blob", "used-by-bad-utf8"],
+)
+async def test_list_invites_damaged_row_returns_stor_003(logins, accounts, column, value):
+    accounts.issue_invite()
+    damage(accounts, "invites", column, value)
+
+    async with client(plain(logins)) as api:
+        response = await api.get("/v1/invites", headers=OPERATOR)
+
+    assert_stor_003(response)
+
+
+async def test_damaged_invite_expiry_refuses_revoke_and_signup_without_an_account(logins, accounts):
+    invite = accounts.issue_invite()
+    damage(accounts, "invites", "expires_at", MARKER)
+    form = {"code": invite.code, "username": "alice", "password": PASSWORD}
+
+    async with client(plain(logins)) as api:
+        revoked = await api.post(f"/v1/invites/{invite.id}/revoke", headers=OPERATOR)
+        signup = await api.post("/v1/signup", json=form)
+
+    assert_stor_003(revoked)
+    assert_stor_003(signup)
+    assert accounts.count() == 0
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [("limits", f'{{"cpu": "{MARKER}"}}'), ("limits", BadText()), ("operator_key", MARKER)],
+    ids=["bad-cpu", "bad-utf8", "operator-key-text"],
+)
+async def test_get_limits_damaged_row_returns_stor_003_and_put_repairs_it(
+    logins, accounts, column, value
+):
+    async with client(plain(logins)) as api:
+        await sign_up(api, "alice")
+        await api.put("/v1/accounts/alice/limits", json={"agents": 3}, headers=OPERATOR)
+        damage(accounts, "account_limits", column, value)
+        damaged = await api.get("/v1/accounts/alice/limits", headers=OPERATOR)
+        put = await api.put("/v1/accounts/alice/limits", json={"agents": 4}, headers=OPERATOR)
+        repaired = await api.get("/v1/accounts/alice/limits", headers=OPERATOR)
+
+    assert_stor_003(damaged)
+    assert (put.status_code, repaired.status_code, repaired.json()["overrides"]) == (
+        200,
+        200,
+        {"agents": 4},
+    )
 
 
 # --- 계정 목록 · 비활성화 · 세션 폐기 -------------------------------------------------------

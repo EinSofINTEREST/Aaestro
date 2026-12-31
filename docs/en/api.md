@@ -227,6 +227,9 @@ other absent route.
   transitions answer `200` even when the status does not change; a name not in the store — an
   operator in the account file included — is `NF_001`. A row with a damaged session generation
   answers `500` `STOR_003` and nothing changes — fix that row in the account store file.
+- A damaged invite row (a time that is not a finite number, an `id` or `used_by` that is not text) makes
+  the list — and a revoke or signup that reads the damaged column — answer `500` `STOR_003` without the
+  stored value; nothing is written.
 - Deactivating does not drain runs or tear down deployments; what the user submitted stays
   (cleanup is #1115).
 - Logs: `invite issued` and `invite revoked` carry the invite `id`, `account status changed` carries
@@ -338,6 +341,8 @@ direct requests, tasks, steer and `?deployment=` selectors stay operator-only.
 
   A name not in the account store is `NF_001`. The log `account limits changed` carries `username`, the overridden key names
   and `operator_key`.
+  A damaged limits row (not a JSON object of valid limits, or an `operator_key` other than 0 / 1) answers
+  `500` `STOR_003` without the stored value; `PUT` replaces the row.
   A changed limit takes effect from that account's next deployment or the next control plane restart (reattach): the container
   start check uses the limits read then, never the store itself.
 - **Validation scope.** A user's deployment is validated like their saves and drafts (#1108): only their own agents and graphs
