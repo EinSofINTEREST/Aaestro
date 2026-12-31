@@ -28,12 +28,18 @@ from aaestro.memory.client import (
     MEMORY_URL_ENV,
     admin_url,
 )
+from aaestro.memory.curation import (
+    STATUS_BELOW_TRIGGER,
+    STATUS_COMPLETED,
+    STATUS_HALTED,
+    STATUS_UNAVAILABLE,
+)
 from aaestro.memory.service import SUPERSEDES_STORED_ENTRY
 from aaestro.orchestrator.bodies import parsed
 from aaestro.runtime.control import NOT_A_SEGMENT, is_path_segment
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
     from fastapi import APIRouter
 
@@ -52,6 +58,11 @@ RELAYED: Mapping[str, tuple[ErrorCategory, str]] = {
 
 RELAYED_REASONS: frozenset[str] = frozenset({SUPERSEDES_STORED_ENTRY})
 """옮기는 ``details.reason`` — 받은 사유가 이 집합과 정확히 같을 때만."""
+
+PREVIEW_STATUSES = frozenset(
+    {STATUS_BELOW_TRIGGER, STATUS_UNAVAILABLE, STATUS_HALTED, STATUS_COMPLETED}
+)
+"""미리보기 ``status`` 의 닫힌 집합 — Memory Service 의 정의 그대로."""
 
 STATUS_OVERRIDES: Mapping[str, int] = {ErrorCode.CFG_001: 503}
 """설정 문제는 운영자 요청의 잘못이 아니다 — 400 이 아니라 503 으로 답한다."""
@@ -204,10 +215,17 @@ async def _relayed(
     path: str,
     body: dict[str, Any] | None,
     audit: dict[str, str],
+    expect: Callable[[dict[str, Any]], bool],
 ) -> JSONResponse | dict[str, Any]:
-    """요청 하나를 중계하고 감사 줄 하나를 남긴다 — 사유 본문 · 응답 값 · 비밀은 싣지 않는다."""
+    """요청 하나를 중계하고 감사 줄 하나를 남긴다 — 사유 본문 · 응답 값 · 비밀은 싣지 않는다.
+
+    성공 본문도 네트워크 너머의 것이다 — 조작이 기대하는 모양이 아니면 성공으로 내지 않는다
+    (``reindex_space`` 의 성공 검사와 같은 결, 받은 값은 싣지 않는다).
+    """
     try:
         result = await admin.request(method, path, body)
+        if not expect(result):
+            raise _failed(UNREADABLE, retryable=False)
     except AaestroError as err:
         log.warning(AUDIT_EVENT, op=op, status="failed", error_code=str(err.code), **audit)
         return JSONResponse(
@@ -237,6 +255,7 @@ def mount_memory_admin(api: APIRouter, admin: MemoryAdmin) -> None:
             path=f"/v1/admin/entries/{quote(entry_id, safe='')}/{action}",
             body={"reason": form.reason},
             audit={"entry_id": entry_id},
+            expect=_entry_answer(entry_id, action),
         )
 
     @api.post("/v1/memory/entries/{entry_id}/deactivate", response_model=None)
@@ -267,6 +286,7 @@ def mount_memory_admin(api: APIRouter, admin: MemoryAdmin) -> None:
             path=f"/v1/admin/entries/{quote(entry_id, safe='')}",
             body=None,
             audit={"entry_id": entry_id},
+            expect=_entry_answer(entry_id, "deleted"),
         )
 
     @api.post("/v1/memory/curation/preview", response_model=None)
@@ -293,7 +313,33 @@ def mount_memory_admin(api: APIRouter, admin: MemoryAdmin) -> None:
             path="/v1/admin/curation/preview",
             body={"space": form.space},
             audit={"memory_space": form.space},
+            expect=lambda answer: _is_preview(answer, form.space),
         )
+
+
+def _entry_answer(entry_id: str, state: str) -> Callable[[dict[str, Any]], bool]:
+    """항목 조작의 성공 본문 — 요청한 id 와 조작에 맞는 ``state`` (Memory Service 라우트의 응답)."""
+    return lambda answer: (
+        answer.get("entry_id") == entry_id
+        and answer.get("state") == state
+        and isinstance(answer.get("space"), str)
+    )
+
+
+def _is_preview(answer: dict[str, Any], space: str) -> bool:
+    """미리보기의 성공 본문 — 요청한 space 와 필수 필드의 형태."""
+    deferred = answer.get("deferred")
+    would = answer.get("would_deactivate")
+    return (
+        answer.get("space") == space
+        and answer.get("status") in PREVIEW_STATUSES
+        and isinstance(answer.get("judgments"), list)
+        and isinstance(would, list)
+        and all(isinstance(entry_id, str) for entry_id in would)
+        and isinstance(deferred, int)
+        and not isinstance(deferred, bool)
+        and deferred >= 0
+    )
 
 
 def _refused(op: str, err: AaestroError) -> JSONResponse:

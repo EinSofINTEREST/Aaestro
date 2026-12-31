@@ -433,7 +433,7 @@ async def test_path_ids_are_percent_encoded_for_the_service(entry_id):
 
     def handler(request: httpx.Request) -> httpx.Response:
         paths.append(request.url.raw_path)
-        return httpx.Response(200, json={})
+        return httpx.Response(200, json={"entry_id": entry_id, "space": SPACE, "state": "deleted"})
 
     admin = MemoryAdmin(MEMORY_URL, ADMIN, transport=httpx.MockTransport(handler))
     async with plane(admin) as api:
@@ -485,3 +485,67 @@ async def test_a_token_that_is_not_a_header_value_is_cfg_001(token):
     )
     assert "1238" not in response.text
     assert "1238" not in json.dumps(logs, default=str)
+
+
+# --- 2xx 응답 검사 ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("op", "body"),
+    [
+        ("delete", {}),
+        ("delete", {"code": "MEM_002", "message": "x"}),
+        ("delete", {"entry_id": "other", "space": SPACE, "state": "deleted"}),
+        ("delete", {"entry_id": "a1", "space": SPACE, "state": "deactivate"}),
+        ("deactivate", {"entry_id": "a1", "space": SPACE, "state": "restore"}),
+        ("restore", {"entry_id": "a1", "space": SPACE}),
+    ],
+)
+async def test_an_unexpected_success_body_is_a_failure(op, body):
+    with capture_logs() as logs:
+        async with plane(_answering(200, body)) as api:
+            response = await operate(api, op, "a1", headers=OPERATOR)
+
+    error = response.json()["error"]
+    assert (error["code"], error["details"]) == ("MEM_004", {"reason": "unreadable"})
+    assert [line["status"] for line in relayed(logs)] == ["failed"]
+
+
+PREVIEW_OK = {
+    "space": SPACE,
+    "question": REF,
+    "status": "completed",
+    "judgments": [],
+    "would_deactivate": [],
+    "deferred": 0,
+}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {**PREVIEW_OK, "space": "local:researcher:other"},
+        {k: v for k, v in PREVIEW_OK.items() if k != "would_deactivate"},
+        {**PREVIEW_OK, "judgments": "none"},
+        {**PREVIEW_OK, "deferred": True},
+    ],
+)
+async def test_an_unexpected_preview_body_is_a_failure(body):
+    with capture_logs() as logs:
+        async with plane(_answering(200, body)) as api:
+            response = await api.post(
+                "/v1/memory/curation/preview", json={"space": SPACE}, headers=OPERATOR
+            )
+
+    assert response.json()["error"]["code"] == "MEM_004"
+    assert [line["status"] for line in relayed(logs)] == ["failed"]
+
+
+async def test_a_well_formed_preview_body_passes():
+    async with plane(_answering(200, PREVIEW_OK)) as api:
+        response = await api.post(
+            "/v1/memory/curation/preview", json={"space": SPACE}, headers=OPERATOR
+        )
+
+    assert response.status_code == 200, response.text

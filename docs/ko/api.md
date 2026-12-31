@@ -2361,7 +2361,9 @@ CLI: `aaestro memory-deactivate <entry_id> --reason …`, `memory-restore <entry
 - Memory Service 의 거절 중 닫힌 집합 — `VAL_001` · `VAL_002` · `NF_001` · `MEM_002` · `MEM_004` — 만
   옮기고 문구는 control plane 이 고정한다. `VAL_002` 의 `details.reason` 은 닫힌 집합에 있을 때만
   (지금은 delete 의 `supersedes_stored_entry`) 옮기고 아니면 details 가 없다. 닿지 못함 · 알아볼 수 없는 답 · 집합 밖의 코드는 고정
-  `MEM_004` 이고 `details.reason` 이 `unreachable` (retryable) 또는 `unreadable` 이다.
+  `MEM_004` 이고 `details.reason` 이 `unreachable` (retryable) 또는 `unreadable` 이다. `2xx` 답도 검사한다:
+  항목 조작은 요청한 `entry_id` 와 조작에 맞는 `state` (`deactivate` · `restore` · `deleted`) 를, 미리보기는
+  요청한 `space` 와 형태가 맞는 필드를 돌려줘야 하고, 아니면 성공이 아니라 `MEM_004` `unreadable` 이다.
 - 경로의 `entry_id` 는 보내기 전에 한 segment 이고 식별자 규칙을 지나야 한다 (`VAL_002`).
   Memory Service 로 보낼 때는 퍼센트 인코딩한다.
 - 중계한 조작마다 감사 로그 `memory operator action relayed` 가 `op` · `status` · `error_code` 와
@@ -2378,6 +2380,8 @@ CLI: `aaestro memory-deactivate <entry_id> --reason …`, `memory-restore <entry
 `probability`) · `would_deactivate` · `deferred`. `below_trigger` (저장된 항목 ≤ `trigger_entries`) 나 `halted` 면 `would_deactivate` 는 비고
 `deferred` 는 0 이며, `unavailable` 이면 이미 저장된 pending reject 만 보인다. 운영자가 이미 비활성화했거나
 복원한 항목의 새 reject 는 실제 enforce 회차도 적용하지 않으므로 `would_deactivate` 에서 뺀다.
+미리보기가 결정 모델을 기다리는 사이 지워진 항목과 같은 질문으로 실제 회차가 판정을 기록한 항목도 같다 —
+그렇게 기록된 reject 는 저장된 pending reject 로 한 번만 보인다.
 
 #### space 색인 재구축
 

@@ -228,6 +228,41 @@ async def test_preview_at_or_under_the_trigger_would_deactivate_nothing(store):
     assert without_model["status"] == "below_trigger"  # unavailable 보다 먼저
 
 
+class Meddling(FakeDecisionModel):
+    """provider 를 기다리는 사이 저장소를 바꾼다 — 실제 회차 · 운영자 삭제의 결정적 재현."""
+
+    def __init__(self, store: SqliteMemoryStore, change: Any) -> None:
+        super().__init__({QUESTION.name: REJECT})
+        self._store, self._change = store, change
+
+    async def decide(self, state, questions):  # type: ignore[no-untyped-def]
+        self._change(self._store)
+        return await super().decide(state, questions)
+
+
+@pytest.mark.parametrize("band", ["act", "reject"])
+async def test_judgments_recorded_while_waiting_are_not_new_rejects(store, band):
+    ids = seed(store, 3)
+
+    def judge_first(s: SqliteMemoryStore) -> None:
+        s.record_judgments(SPACE_LOCAL, REF, [(ids[0], band, 0.5)], at=NOW)
+
+    result = await preview(store, client_of(Meddling(store, judge_first)))
+
+    # act 로 저장됐으면 enforce 가 비활성화하지 않고, reject 면 저장된 pending 으로 한 번만 든다
+    expected = ids[1:] if band == "act" else [ids[0], *ids[1:]]
+    assert result["would_deactivate"] == expected
+
+
+async def test_entries_deleted_while_waiting_are_not_new_rejects(store):
+    ids = seed(store, 3)
+
+    result = await preview(store, client_of(Meddling(store, lambda s: s.purge([ids[0]]))))
+
+    assert ids[0] in [j["entry_id"] for j in result["judgments"]]  # 대조군 — 판정은 받았다
+    assert result["would_deactivate"] == ids[1:]
+
+
 # --- 운영자 라우트 ---------------------------------------------------------------------
 
 

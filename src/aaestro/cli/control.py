@@ -20,6 +20,7 @@ from aaestro.core.errors import (
     raise_detached,
     require_encodable,
 )
+from aaestro.memory.client import DEFAULT_TIMEOUT_S as MEMORY_RELAY_WAIT_S
 from aaestro.runtime.control import NOT_A_SEGMENT, is_path_segment
 
 if TYPE_CHECKING:
@@ -28,6 +29,9 @@ if TYPE_CHECKING:
 DEFAULT_CONTROL_URL = "http://127.0.0.1:8700"
 CONTROL_TOKEN_ENV = "AAESTRO_CONTROL_TOKEN"  # noqa: S105 — 키 이름이지 값이 아니다
 DEFAULT_TIMEOUT_S = 10.0
+MEMORY_TIMEOUT_S = MEMORY_RELAY_WAIT_S + DEFAULT_TIMEOUT_S
+"""메모리 중계 요청의 대기 — 중계의 Memory Service 대기 상한에 control plane 몫을 더한다 (#1238).
+기본값으로 끊으면 중계가 받아 낸 성공을 CLI 가 연결 실패로 본다."""
 
 
 def _checked_base(base: str) -> str:
@@ -535,6 +539,7 @@ class ControlClient:
             run_scoped=False,
             body={"reason": reason},
             server_details=True,
+            timeout_s=MEMORY_TIMEOUT_S,
         )
         return result
 
@@ -544,6 +549,7 @@ class ControlClient:
             f"/v1/memory/entries/{_segment(entry_id, field='entry_id')}",
             run_scoped=False,
             server_details=True,
+            timeout_s=MEMORY_TIMEOUT_S,
         )
         return result
 
@@ -555,6 +561,7 @@ class ControlClient:
             run_scoped=False,
             body={"space": space},
             server_details=True,
+            timeout_s=MEMORY_TIMEOUT_S,
         )
         return result
 

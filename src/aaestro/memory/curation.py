@@ -494,15 +494,12 @@ async def preview_curation_pass(
     new_rejects = [
         e.entry_id for e, d in zip(candidates, decisions, strict=True) if d.band == Band.REJECT
     ]
-    stored, pending, touched = await run(
+    stored, pending, still_new = await run(
         _preview_reads, store, space, ref, policy.keep_kinds, new_rejects
     )
     below_trigger = stored <= policy.trigger_entries
     # 실제 루프는 trigger 이하면 회차를 돌지 않고, 정지하면 저장된 reject 도 적용하지 않는다.
-    # 운영자가 손댄 (비활성화 · 복원 기록이 있는) 항목은 실제 적용 (pending_rejects) 이 뺀다
-    would = (
-        [] if below_trigger or halted else [*pending, *(i for i in new_rejects if i not in touched)]
-    )
+    would = [] if below_trigger or halted else [*pending, *still_new]
     if below_trigger:
         status = STATUS_BELOW_TRIGGER
     elif decision is None or unavailable:
@@ -539,8 +536,14 @@ def _preview_reads(
     question_ref: str,
     keep_kinds: Sequence[MemoryKind],
     new_rejects: Sequence[str],
-) -> tuple[int, tuple[str, ...], set[str]]:
-    """저장 항목 수 · 저장된 pending reject 전부 · 새 reject 중 운영자가 손댄 id — 읽기만 한다."""
+) -> tuple[int, tuple[str, ...], list[str]]:
+    """저장 항목 수 · 저장된 pending reject 전부 · 실제 회차도 적용할 새 reject — 읽기만 한다.
+
+    새 reject 는 provider 를 기다리기 전의 후보다 — 그 사이 바뀐 것을 한 worker 작업 안에서 거른다.
+    운영자가 손댄 (비활성화 · 복원 기록이 있는) 항목과 같은 질문으로 이미 판정이 저장된 항목
+    (같은 대상의 실제 회차가 기록 — reject 면 pending 에 이미 있고 act 면 적용되지 않는다),
+    그 사이 지워진 항목은 실제 적용 (``pending_rejects``) 이 다루지 않으므로 뺀다.
+    """
     stored = store.count_space(space)
     # pending reject 는 저장 항목보다 많을 수 없다 — 항목 수가 곧 전부를 읽는 상한이다
     pending = (
@@ -548,7 +551,11 @@ def _preview_reads(
         if stored
         else ()
     )
-    return stored, pending, store.tombstoned(space, new_rejects)
+    dropped = store.tombstoned(space, new_rejects) | store.judged(space, question_ref, new_rejects)
+    present = {
+        entry_id for entry_id, entry in store.get_many(new_rejects).items() if entry.space == space
+    }
+    return stored, pending, [i for i in new_rejects if i in present and i not in dropped]
 
 
 async def curation_loop(

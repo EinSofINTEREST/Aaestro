@@ -2625,7 +2625,10 @@ the other operator commands; `memory-reindex` is unchanged and still calls the M
   `details.reason` over only when it is in a closed set (today delete's `supersedes_stored_entry`);
   otherwise there are no details. Not reachable, an answer that cannot
   be read, or a code outside the set is a fixed `MEM_004` with `details.reason` `unreachable`
-  (retryable) or `unreadable`.
+  (retryable) or `unreadable`. A `2xx` answer is checked too: an entry action must echo the
+  requested `entry_id` with the matching `state` (`deactivate`, `restore`, `deleted`) and the preview
+  must echo the requested `space` with its fields in shape — otherwise it is `MEM_004` `unreadable`,
+  not a success.
 - The path `entry_id` must be one path segment and pass the identifier rule before anything is sent
   (`VAL_002`); it is then percent-encoded when sent to the Memory Service.
 - Each relayed action logs `memory operator action relayed` with `op`, `status`, `error_code` and
@@ -2643,7 +2646,9 @@ is past `trigger_entries`, but at or below it nothing would be applied. The answ
 `age_days`, `band`, `probability`), `would_deactivate` and `deferred`. When `below_trigger` (stored entries ≤ `trigger_entries`) or `halted`, `would_deactivate`
 is empty and `deferred` is 0; when `unavailable`, only the already stored pending rejects show. A new reject
 for an entry the operator has already deactivated or restored is left out of `would_deactivate`,
-because the real enforce pass would not apply it either.
+because the real enforce pass would not apply it either. The same goes for an entry that is deleted,
+or judged by a real pass on the same question, while the preview waits on the decision model — a
+reject recorded that way shows once, as a stored pending reject.
 
 #### Rebuilding a space's index
 

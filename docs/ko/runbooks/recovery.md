@@ -90,7 +90,8 @@ iteration checkpoint 를 남기지 않은 run 은 재개할 수 없다 (`STOR_00
 
    `memory-curate` 는 `--dry-run` 없이는 실행을 거절한다. 먼저 `status` 를 본다: `below_trigger` (space 가 `trigger_entries` 를 넘지 않음) 나 `halted` 면
    `would_deactivate` 는 비어 있고 적용될 것은 없다. 서비스에 닿지 못하면 `MEM_004` (`details.reason: unreachable`,
-   retryable) 다. 자세한 것은 [API](../api.md) "메모리 항목의 운영자 조작".
+   retryable) 이고, 요청과 맞지 않는 답은 `MEM_004` (`details.reason: unreadable`) 다 — 조작이 끝난 것으로
+   보고하지 않는다. 자세한 것은 [API](../api.md) "메모리 항목의 운영자 조작".
 
 ### Memory Service 재시작 뒤
 

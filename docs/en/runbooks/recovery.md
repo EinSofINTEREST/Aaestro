@@ -99,7 +99,8 @@ never merged.
 
    `memory-curate` refuses to run without `--dry-run`. Look at `status` first: `below_trigger` (the space is not past `trigger_entries`) or `halted` means
    `would_deactivate` is empty and nothing would be applied. A service that cannot be reached is `MEM_004`
-   (`details.reason: unreachable`, retryable). Details: [API](../api.md) "Operator actions on memory entries".
+   (`details.reason: unreachable`, retryable); an answer that does not match the request is `MEM_004`
+   (`details.reason: unreadable`) — the action is not reported as done. Details: [API](../api.md) "Operator actions on memory entries".
 
 ### After a Memory Service restart
 
