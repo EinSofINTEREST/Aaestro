@@ -8,6 +8,7 @@ control plane 프로세스 env 에서만 읽고, 비밀은 Authorization 헤더�
 
 from __future__ import annotations
 
+import asyncio
 import os
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Annotated, Any
@@ -129,13 +130,17 @@ class MemoryAdmin:
         if body is not None:
             require_encodable(body, message="request body cannot be sent as json")
         try:
-            async with httpx.AsyncClient(
-                transport=self.transport, timeout=DEFAULT_TIMEOUT_S
-            ) as client:
+            # httpx 의 timeout 은 단계별 상한이다 — 요청 전체를 묶어야 CLI 의 대기
+            # (중계 상한 + 여유) 안에서 답한다. asyncio.timeout 은 자기 마감만 TimeoutError 로
+            # 바꾸고 바깥 취소는 그대로 전파한다
+            async with (
+                asyncio.timeout(DEFAULT_TIMEOUT_S),
+                httpx.AsyncClient(transport=self.transport, timeout=DEFAULT_TIMEOUT_S) as client,
+            ):
                 response = await client.request(
                     method, url, json=body, headers={"authorization": f"Bearer {self.token}"}
                 )
-        except httpx.HTTPError as err:
+        except (httpx.HTTPError, TimeoutError) as err:
             raise _failed(UNREACHABLE, retryable=True) from err
         try:
             payload = response.json()

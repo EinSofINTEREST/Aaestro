@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
@@ -499,6 +500,8 @@ async def test_a_token_that_is_not_a_header_value_is_cfg_001(token):
         ("delete", {"entry_id": "a1", "space": SPACE, "state": "deactivate"}),
         ("deactivate", {"entry_id": "a1", "space": SPACE, "state": "restore"}),
         ("restore", {"entry_id": "a1", "space": SPACE}),
+        ("delete", {"entry_id": "a1", "state": "deleted"}),
+        ("deactivate", {"entry_id": "a1", "space": 7, "state": "deactivate"}),
     ],
 )
 async def test_an_unexpected_success_body_is_a_failure(op, body):
@@ -529,6 +532,8 @@ PREVIEW_OK = {
         {k: v for k, v in PREVIEW_OK.items() if k != "would_deactivate"},
         {**PREVIEW_OK, "judgments": "none"},
         {**PREVIEW_OK, "deferred": True},
+        {**PREVIEW_OK, "would_deactivate": [1]},
+        {**PREVIEW_OK, "deferred": -1},
     ],
 )
 async def test_an_unexpected_preview_body_is_a_failure(body):
@@ -549,3 +554,40 @@ async def test_a_well_formed_preview_body_passes():
         )
 
     assert response.status_code == 200, response.text
+
+
+async def test_the_whole_relay_wait_is_bounded(monkeypatch):
+    """단계별 timeout 이 아니라 요청 전체가 중계 상한 안이다 — CLI 의 대기가 그보다 길다."""
+    monkeypatch.setattr(relay_module, "DEFAULT_TIMEOUT_S", 0.05)
+
+    async def slow(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(1)
+        return httpx.Response(200, json={"entry_id": "a1", "space": SPACE, "state": "deleted"})
+
+    admin = MemoryAdmin(MEMORY_URL, ADMIN, transport=httpx.MockTransport(slow))
+    async with plane(admin) as api:
+        response = await operate(api, "delete", "a1", headers=OPERATOR)
+
+    error = response.json()["error"]
+    assert (error["code"], error["retryable"], error["details"]) == (
+        "MEM_004",
+        True,
+        {"reason": "unreachable"},
+    )
+
+
+async def test_outer_cancellation_is_not_turned_into_a_timeout():
+    entered = asyncio.Event()
+
+    async def hang(request: httpx.Request) -> httpx.Response:
+        entered.set()
+        await asyncio.sleep(60)
+        raise AssertionError("not reached")
+
+    admin = MemoryAdmin(MEMORY_URL, ADMIN, transport=httpx.MockTransport(hang))
+    pending = asyncio.create_task(admin.request("DELETE", "/v1/admin/entries/a1", None))
+    await entered.wait()
+    pending.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await pending
