@@ -1353,6 +1353,96 @@ def test_prune_succeeds_when_a_delivered_mount_was_never_written(tmp_path, capsy
     assert json.loads(capsys.readouterr().out)["delivered"]["failed"] == 0
 
 
+# --- feedback-prune (#1091) ----------------------------------------------------------
+
+
+def _feedback_setup(tmp_path: Path, *, status: str | None = "completed"):
+    """만료된 기록 r-old (평가 1건) 와 만료 전 기록 r-new — r-old 의 run 상태는 ``status``."""
+    from aaestro.orchestrator.feedback import Rating, SqliteFeedbackStore
+    from aaestro.orchestrator.runstore import RunRecord, SqliteRunStore
+
+    runs = tmp_path / "runs.db"
+    run_store = SqliteRunStore(path=str(runs))
+    if status is not None:
+        run_store.upsert(RunRecord(run_id="r-old", graph="g", mode="mission", status=status))
+    feedback = SqliteFeedbackStore(path=runs)
+    feedback.create("r-old", "g", 2.0, 1.0, ("human_rating",))  # 1970 에 만료
+    feedback.add_rating("r-old", Rating("up", "op", 1.0))
+    feedback.create("r-new", "g", 4e9, 1.0, ())
+    config_dir = _config_dir(tmp_path, f"orchestrator:\n  run_store: {runs}\n")
+    return config_dir, runs
+
+
+def _feedback_rows(runs: Path) -> tuple[list[str], int]:
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(runs)) as conn:
+        ids = [r[0] for r in conn.execute("SELECT run_id FROM run_feedback ORDER BY run_id")]
+        return ids, conn.execute("SELECT COUNT(*) FROM run_ratings").fetchone()[0]
+
+
+def test_feedback_prune_deletes_expired_records_and_their_ratings(tmp_path, capsys):
+    import json
+
+    config_dir, runs = _feedback_setup(tmp_path)
+
+    code = main(["--json", "feedback-prune", "--config-dir", config_dir])
+
+    assert code == EXIT_OK
+    assert json.loads(capsys.readouterr().out) == {"deleted": 1}
+    assert _feedback_rows(runs) == (["r-new"], 0)
+
+
+@pytest.mark.parametrize("status", ["running", "draining", "waiting_human"])
+def test_feedback_prune_keeps_records_of_unfinished_runs(tmp_path, status):
+    config_dir, runs = _feedback_setup(tmp_path, status=status)
+
+    assert main(["feedback-prune", "--config-dir", config_dir]) == EXIT_OK
+
+    assert _feedback_rows(runs) == (["r-new", "r-old"], 1)
+
+
+def test_feedback_prune_deletes_expired_records_without_a_run(tmp_path):
+    config_dir, runs = _feedback_setup(tmp_path, status=None)
+
+    assert main(["feedback-prune", "--config-dir", config_dir]) == EXIT_OK
+
+    assert _feedback_rows(runs) == (["r-new"], 0)
+
+
+def test_feedback_prune_refuses_without_a_configured_run_store(tmp_path, capsys):
+    config_dir = _config_dir(tmp_path, "orchestrator:\n  max_service_runs: 5\n")
+
+    assert main(["feedback-prune", "--config-dir", config_dir]) == EXIT_FAILED
+    assert "orchestrator.run_store" in capsys.readouterr().err
+
+
+def test_feedback_prune_does_not_create_a_missing_run_store(tmp_path):
+    config_dir, runs = _feedback_setup(tmp_path)
+    runs.unlink()
+
+    assert main(["feedback-prune", "--config-dir", config_dir]) == EXIT_FAILED
+    assert not runs.exists()
+
+
+@pytest.mark.parametrize(
+    "damage",
+    ["ALTER TABLE runs RENAME TO runs_gone", "UPDATE runs SET model_overrides = 'x'"],
+)
+def test_feedback_prune_deletes_nothing_when_the_run_store_read_fails(tmp_path, capsys, damage):
+    import sqlite3
+    from contextlib import closing
+
+    config_dir, runs = _feedback_setup(tmp_path)
+    with closing(sqlite3.connect(runs)) as conn, conn:
+        conn.execute(damage)
+
+    assert main(["feedback-prune", "--config-dir", config_dir]) == EXIT_FAILED
+    assert "STOR_003" in capsys.readouterr().err
+    assert _feedback_rows(runs) == (["r-new", "r-old"], 1)
+
+
 # --- decision providers (#593) ------------------------------------------------------
 
 DECISION_CONFIG = (
