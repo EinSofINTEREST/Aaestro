@@ -16,15 +16,19 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from structlog.testing import capture_logs
 
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.orchestrator import run as run_module
 from aaestro.orchestrator import runs as runs_module
+from aaestro.orchestrator import submit as submit_module
 from aaestro.orchestrator.runs import RunService
 from tests.fixtures.keys import RESEARCH_PIPELINE
 from tests.fixtures.waiting import spin, until
 from tests.unit.orchestrator import test_approval_gate as mission
 from tests.unit.orchestrator import test_run_fork as forking
 from tests.unit.orchestrator import test_service_approval as service
+from tests.unit.orchestrator import test_service_skip_iteration as skipping
 from tests.unit.orchestrator.test_approval_timeout import (
     TIMEOUT_S,
     Clock,
@@ -139,7 +143,7 @@ class Held:
         return self.real(*args, **kwargs)
 
 
-async def cancel_while_held(held: Held, call: Awaitable[Any]) -> None:
+async def cancel_while_held(held: Held, call: Awaitable[Any]) -> asyncio.CancelledError:
     running = asyncio.ensure_future(call)
     try:
         await until(held.entered.is_set)
@@ -148,8 +152,9 @@ async def cancel_while_held(held: Held, call: Awaitable[Any]) -> None:
         assert not running.done(), "쓰기가 끝나기 전에 취소가 올라왔다"
     finally:
         held.release.set()  # 단언이 실패해도 막힌 worker 를 30초 붙잡지 않는다
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(asyncio.CancelledError) as caught:
         await running
+    return caught.value
 
 
 def ungated(tmp_path) -> RunService:
@@ -240,6 +245,7 @@ async def test_a_canceled_service_decision_still_continues_the_iteration(tmp_pat
     runtime = service.FeedRuntime()
     runs, run_id = await service.parked(tmp_path, runtime, service.metrics())
     gate_id = runs.store.get(run_id).gate.gate_id
+    taken = reservations_of(runs)
     held = Held(runs.store.decide)
     runs.store.decide = held  # type: ignore[method-assign]
 
@@ -248,6 +254,101 @@ async def test_a_canceled_service_decision_still_continues_the_iteration(tmp_pat
 
     assert runtime.calls == ["watcher", "notifier", "watcher"]
     assert runs.store.get(run_id).gate.gate_id != gate_id
+    assert [reservation.held for reservation in taken] == [False]
+
+
+def hold(runs: RunService, write: str) -> Held:
+    """결정 쓰기 (``decide``) 나 배포 채우기 (``_pin``) 를 스레드에서 세운다."""
+    target = runs.store if write == "decide" else runs
+    held = Held(getattr(target, write))
+    setattr(target, write, held)
+    return held
+
+
+def settling(runs: RunService, run_id: str, act: str) -> Awaitable[Any]:
+    """대기 중인 게이트를 닫는 두 길 — 만료 훑기와 사람의 결정."""
+    if act == "expiry":
+        return runs.expire_gates()
+    return runs.decide(run_id, runs.store.get(run_id).gate.gate_id, act, by="alice")
+
+
+@pytest.mark.parametrize("act", ["reject", "expiry"])
+async def test_a_canceled_skip_still_starts_the_next_iteration(tmp_path, monkeypatch, act):
+    async def no_wait(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(run_module, "_no_sleep", no_wait)  # 건너뛰기의 backoff 를 기다리지 않는다
+    runtime = service.FeedRuntime()
+    runs, run_id = await skipping.expired(tmp_path, runtime, service.metrics())
+    taken = reservations_of(runs)
+
+    await cancel_while_held(hold(runs, "decide"), settling(runs, run_id, act))
+    await service.settle(runs)
+
+    record = runs.store.get(run_id)
+    assert (record.status, record.iteration) == ("waiting_human", 1)
+    assert runtime.calls == ["watcher", "watcher"]
+    assert [reservation.held for reservation in taken] == [False]
+
+
+# 결정이 기록된 뒤 이어가기가 실패해도 그 앞에서 미룬 취소는 올라온다 (#1250) — 잃으면 sweeper 가
+# 실패를 삼키고 다음 주기로 가 종료가 끝나지 않는다.
+
+
+def not_started(logs: list[Any]) -> list[tuple[str, Exception]]:
+    event = "approval gate expired, next iteration not started"
+    return [(e["error_code"], e["exc_info"]) for e in logs if e["event"] == event]
+
+
+@pytest.mark.parametrize("typed", [True, False])
+@pytest.mark.parametrize("write", ["decide", "_pin"])
+@pytest.mark.parametrize("act", ["approve", "expiry"])
+async def test_a_deferred_cancel_survives_a_failed_continuation(
+    tmp_path, monkeypatch, act, write, typed
+):
+    # 이 service 기록에는 배포가 없다 — 이어가기 앞에서 `_pin` 도 돈다
+    runs, run_id = await skipping.expired(tmp_path, service.FeedRuntime(), service.metrics())
+    taken = reservations_of(runs)
+    failure = (
+        AaestroError(category=ErrorCategory.STORAGE, code=ErrorCode.STOR_002, message="gone")
+        if typed
+        else RuntimeError("continuation failed")
+    )
+
+    async def broken(*_args: Any) -> Any:
+        raise failure
+
+    monkeypatch.setattr(submit_module, "_iteration_input", broken)
+    with capture_logs() as logs:
+        canceled = await cancel_while_held(hold(runs, write), settling(runs, run_id, act))
+
+    assert canceled.__cause__ is failure
+    assert [reservation.held for reservation in taken] == [False]
+    record = runs.store.get(run_id)
+    assert (record.status, record.lease_until) == ("running", 0.0)
+    code = ErrorCode.STOR_002 if typed else ErrorCode.INTERNAL_001
+    assert not_started(logs) == ([(code, failure)] if act == "expiry" else [])
+
+
+@pytest.mark.parametrize("write", ["decide", "_pin"])
+@pytest.mark.parametrize("act", ["approve", "expiry"])
+async def test_a_deferred_cancel_survives_a_failed_pin(tmp_path, act, write):
+    runs, run_id = await skipping.expired(tmp_path, service.FeedRuntime(), service.metrics())
+    taken = reservations_of(runs)
+    failure = AaestroError(
+        category=ErrorCategory.STORAGE, code=ErrorCode.STOR_003, message="store down"
+    )
+
+    def broken_pin(*_args: Any, **_kwargs: Any) -> None:
+        raise failure
+
+    runs._pin = broken_pin  # type: ignore[method-assign]  # noqa: SLF001
+    with capture_logs() as logs:
+        canceled = await cancel_while_held(hold(runs, write), settling(runs, run_id, act))
+
+    assert canceled.__cause__ is failure
+    assert [reservation.held for reservation in taken] == [False]
+    assert not_started(logs) == ([(ErrorCode.STOR_003, failure)] if act == "expiry" else [])
 
 
 async def test_a_second_cancel_waits_for_the_fork_record_to_close():

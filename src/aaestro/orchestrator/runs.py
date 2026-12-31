@@ -501,7 +501,7 @@ class RunService:
                 canceled = canceled or late
             if reservation is not None:
                 answer = {"verdict": verdict, "patch": patch}
-                late = await self._carry_on(
+                canceled = await self._carry_on(
                     record,
                     topology,
                     until=until,
@@ -509,8 +509,8 @@ class RunService:
                     deployment_id=deployment_id,
                     reservation=reservation,
                     command=None if skipped else Command(resume=answer),
+                    canceled=canceled,
                 )
-                canceled = canceled or late
         except BaseException:
             if reservation is not None:
                 reservation.release()
@@ -530,41 +530,49 @@ class RunService:
         deployment_id: str,
         reservation: SlotReservation,
         command: Command[Any] | None,
+        canceled: bool,
     ) -> bool:
         """이긴 결정 뒤의 구동 — 사람의 결정과 만료의 건너뛰기가 같이 쓴다.
 
         ``command`` 가 없으면 대기한 service 회차를 건너뛰고 다음 회차를 띄운다 (#998). 슬롯은
-        핸들이 이어받는다. 배포를 채우는 사이 온 취소는 True 로 돌려준다 — 부른 쪽이 올린다.
+        핸들이 이어받는다. ``canceled`` 는 부른 쪽이 앞에서 미룬 취소다 — 배포를 채우는 사이 온
+        취소와 합쳐 돌려주고 부른 쪽이 올린다. 실패하면 그 실패를 원인으로 단 취소를 올린다 —
+        원래 예외만 올리면 미룬 취소를 잃는다 (#1250).
         """
         run_id = record.run_id
-        canceled = False
-        if not record.deployment_id:
-            _, canceled = await outlast_thread(
-                self._pin, run_id, topology, {}, deployment_id, attempt=attempt
-            )
-        self.results.pop(run_id, None)
-        if topology.spec.mode is GraphMode.SERVICE:
-            # service 는 대기한 iteration 을 잇거나 건너뛰고 루프로 돌아간다
-            await self.submitter.continue_service(
-                topology,
-                run_id,
-                lease_until=until,
-                command=command,
-                reservation=reservation,
-            )
-        else:
-            self._drive(
-                run_id,
-                lambda: self.submitter.resume(
+        try:
+            if not record.deployment_id:
+                _, late = await outlast_thread(
+                    self._pin, run_id, topology, {}, deployment_id, attempt=attempt
+                )
+                canceled = canceled or late
+            self.results.pop(run_id, None)
+            if topology.spec.mode is GraphMode.SERVICE:
+                # service 는 대기한 iteration 을 잇거나 건너뛰고 루프로 돌아간다
+                await self.submitter.continue_service(
                     topology,
                     run_id,
                     lease_until=until,
                     command=command,
                     reservation=reservation,
-                ),
-                attempt,
-            )
-            self.drivers[run_id].add_done_callback(lambda _: reservation.release())
+                )
+            else:
+                self._drive(
+                    run_id,
+                    lambda: self.submitter.resume(
+                        topology,
+                        run_id,
+                        lease_until=until,
+                        command=command,
+                        reservation=reservation,
+                    ),
+                    attempt,
+                )
+                self.drivers[run_id].add_done_callback(lambda _: reservation.release())
+        except Exception as err:
+            if canceled:
+                raise asyncio.CancelledError from err
+            raise
         return canceled
 
     async def drain(self, run_id: str) -> RunRecord:
@@ -682,7 +690,7 @@ class RunService:
                         canceled = canceled or late
                     if skipping is not None and reservation is not None:
                         try:
-                            late = await self._carry_on(
+                            canceled = await self._carry_on(
                                 record,
                                 skipping[0],
                                 until=until,
@@ -690,19 +698,28 @@ class RunService:
                                 deployment_id=skipping[1],
                                 reservation=reservation,
                                 command=None,
+                                canceled=canceled,
                             )
-                        except AaestroError as err:
-                            # 결정은 이미 기록됐다 — 닫히지 않았다고 읽히지 않게 따로 남긴다
-                            log.warning(
-                                "approval gate expired, next iteration not started",
-                                graph=record.graph,
-                                run_id=record.run_id,
-                                node_id=gate.node_id,
-                                gate_id=gate.gate_id,
-                                error_code=err.code,
-                            )
-                            late = False
-                        canceled = canceled or late
+                        except (AaestroError, asyncio.CancelledError) as err:
+                            # 미룬 취소가 있으면 실패는 그 원인으로 온다
+                            failure = err if isinstance(err, AaestroError) else err.__cause__
+                            if isinstance(failure, Exception):
+                                # 결정은 이미 기록됐다 — 닫히지 않았다고 읽히지 않게 따로 남긴다
+                                log.warning(
+                                    "approval gate expired, next iteration not started",
+                                    graph=record.graph,
+                                    run_id=record.run_id,
+                                    node_id=gate.node_id,
+                                    gate_id=gate.gate_id,
+                                    error_code=(
+                                        failure.code
+                                        if isinstance(failure, AaestroError)
+                                        else ErrorCode.INTERNAL_001
+                                    ),
+                                    exc_info=failure,
+                                )
+                            if isinstance(err, asyncio.CancelledError):
+                                raise
             except AaestroError as err:
                 log.warning(
                     "approval gate expiry not recorded",
