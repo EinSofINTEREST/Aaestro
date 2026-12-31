@@ -1071,8 +1071,7 @@ def _mount_account_admin(api: APIRouter, logins: Logins, accounts: SqliteAccount
     @api.get("/v1/accounts/{name}/limits")
     async def get_account_limits(name: str) -> dict[str, Any]:
         """가입 계정 하나의 상한 (#1109) — 조정 값, 운영자 키 허용, 기본값을 입힌 실제 상한."""
-        listed = await asyncio.to_thread(accounts.list_accounts)
-        if not any(account["name"] == name for account in listed):
+        if not await asyncio.to_thread(accounts.exists, name):
             raise _unknown_account()
         return limits_view(name, *await asyncio.to_thread(accounts.limit_overrides, name))
 

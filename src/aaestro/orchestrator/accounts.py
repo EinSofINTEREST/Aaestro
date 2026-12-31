@@ -194,8 +194,8 @@ class SqliteAccountStore:
 
     def _timestamp(self, value: object) -> float:
         """초대 행의 시각 — 유한한 실수만. ``inf`` 는 영원히 만료되지 않는다."""
-        seconds = self._column(value, float, _INVITE_ROW)
-        if not math.isfinite(seconds):
+        seconds = _finite(value)
+        if seconds is None:
             raise self._undecodable(_INVITE_ROW)
         return seconds
 
@@ -218,15 +218,21 @@ class SqliteAccountStore:
         return state
 
     def list_accounts(self) -> list[dict[str, Any]]:
-        """Every signed-up account — never the password hash."""
+        """Every signed-up account — never the password hash.
+
+        읽을 수 없는 열은 None 이고 그 행만 ``damaged`` 다 — 한 행이 목록을 막지 않는다 (#1259).
+        """
         with self._reading() as conn:
             rows = conn.execute(
                 "SELECT name, status, created_at FROM accounts ORDER BY created_at"
             ).fetchall()
-        return [
-            {"name": self._column(n, str), "status": self._column(s, str), "created_at": c}
-            for n, s, c in rows
-        ]
+        return [_account_view(*row) for row in rows]
+
+    def exists(self, name: str) -> bool:
+        """Whether an account of this name is stored — reads no other column."""
+        with self._reading() as conn:
+            row = conn.execute("SELECT 1 FROM accounts WHERE name = ?", (name,)).fetchone()
+        return row is not None
 
     def set_status(self, name: str, status: str) -> int | None:
         """Set an account active or inactive; the session generation after it, None when missing.
@@ -563,6 +569,19 @@ class SqliteAccountStore:
             retryable=sqlite_transient(err),
             details={"path": str(self.path)},
         )
+
+
+def _finite(value: object) -> float | None:
+    return value if isinstance(value, float) and math.isfinite(value) else None
+
+
+def _account_view(name: object, status: object, created_at: object) -> dict[str, Any]:
+    view = {
+        "name": name if isinstance(name, str) else None,
+        "status": status if status in (ACTIVE, INACTIVE) else None,
+        "created_at": _finite(created_at),
+    }
+    return {**view, "damaged": None in view.values()}
 
 
 def _check_owner_kind(kind: str) -> None:

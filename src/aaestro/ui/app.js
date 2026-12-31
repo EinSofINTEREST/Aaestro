@@ -1766,12 +1766,17 @@ async function loadAccounts() {
   ])));
   $("#accounts tbody").replaceChildren(...accounts.map((account) => {
     const active = account.status === "active";
+    const toggle = (activate) => el("button", { type: "button", className: activate ? "" : "danger", textContent: activate ? "활성화" : "비활성화",
+      onclick: () => accountAction((client) => client.setAccountActive(account.name, activate), (r) => `계정 ${r.name}: ${r.status}`) });
+    // 이름이 깨진 행은 가리킬 수 없고, 상태가 깨진 행은 어느 쪽으로든 덮어써 고친다
+    const buttons = account.name === null ? []
+      : account.status === null ? [toggle(false), toggle(true)] : [toggle(!active)];
     return el("tr", {}, [
-      el("td", { textContent: account.name }),
-      el("td", { textContent: account.status, className: active ? "rule-active" : "rule-lifted" }),
+      el("td", { textContent: account.name ?? "(이름 없음)" }),
+      el("td", { textContent: [account.status, account.damaged && "손상됨"].filter(Boolean).join(" · "),
+        className: account.damaged ? "status-failed" : active ? "rule-active" : "rule-lifted" }),
       el("td", { textContent: when(account.created_at) }),
-      el("td", {}, [el("button", { type: "button", className: active ? "danger" : "", textContent: active ? "비활성화" : "활성화",
-        onclick: () => accountAction((client) => client.setAccountActive(account.name, !active), (r) => `계정 ${r.name}: ${r.status}`) })]),
+      el("td", {}, buttons),
     ]);
   }));
 }

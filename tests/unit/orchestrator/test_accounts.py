@@ -474,6 +474,44 @@ def test_damaged_invite_raises_and_writes_nothing(store, column, value):
     assert store.count() == 0
 
 
+DAMAGED_LISTING = [
+    pytest.param("name", MARKER.encode(), id="name-blob"),
+    pytest.param("name", b"alice", id="name-utf8-blob"),
+    pytest.param("name", BadText(), id="name-bad-utf8"),
+    pytest.param("name", None, id="name-null"),
+    pytest.param("status", MARKER, id="status-unknown"),
+    pytest.param("status", b"active", id="status-utf8-blob"),
+    pytest.param("status", BadText(), id="status-bad-utf8"),
+    pytest.param("status", None, id="status-null"),
+    pytest.param("created_at", MARKER, id="created_at-text"),
+    pytest.param("created_at", MARKER.encode(), id="created_at-blob"),
+    pytest.param("created_at", BadText(), id="created_at-bad-utf8"),
+    pytest.param("created_at", None, id="created_at-null"),
+    pytest.param("created_at", float("inf"), id="created_at-inf"),
+]
+
+
+@pytest.mark.parametrize(("column", "value"), DAMAGED_LISTING)
+def test_list_accounts_marks_only_the_damaged_row(store, clock, column, value):
+    store.create("alice", HASH, store.issue_invite().code, max_accounts=10)
+    damage(store, "accounts", column, value)  # 모든 행을 덮으므로 bob 은 뒤에 만든다
+    store.create("bob", HASH, store.issue_invite().code, max_accounts=10)
+
+    rows = store.list_accounts()
+
+    healthy = {"name": "bob", "status": "active", "created_at": clock.now, "damaged": False}
+    assert healthy in rows
+    rows.remove(healthy)
+    whole = {"name": "alice", "status": "active", "created_at": clock.now}
+    assert rows == [{**whole, column: None, "damaged": True}]
+
+
+def test_exists_matches_only_the_stored_name(store):
+    store.create("alice", HASH, store.issue_invite().code, max_accounts=10)
+
+    assert (store.exists("alice"), store.exists("bob")) == (True, False)
+
+
 @pytest.mark.parametrize("value", [MARKER.encode(), BadText()], ids=["blob", "bad-utf8"])
 @pytest.mark.parametrize(
     ("table", "column", "read"),
@@ -482,10 +520,8 @@ def test_damaged_invite_raises_and_writes_nothing(store, column, value):
         ("owners", "key", lambda s: s.owned_keys("agent", "alice")),
         ("group_members", "group_key", lambda s: s.member_groups("alice")),
         ("external_approvals", "fingerprint", lambda s: s.external_approval("01a")),
-        ("accounts", "name", lambda s: s.list_accounts()),
-        ("accounts", "status", lambda s: s.list_accounts()),
     ],
-    ids=["owner", "owned-key", "group", "fingerprint", "account-name", "account-status"],
+    ids=["owner", "owned-key", "group", "fingerprint"],
 )
 def test_damaged_text_column_raises_stor_003(store, table, column, read, value):
     store.create("alice", HASH, store.issue_invite().code, max_accounts=10)

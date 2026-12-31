@@ -184,7 +184,7 @@ authoring 라우트 (#1108), "사용자 배포와 상한" 의 배포 라우트 (
 | `POST /v1/invites` | `{ttl_s?}` → `201` `{id, code, expires_at}`. `ttl_s` 는 정수, 기본 7일, 최대 30일이고 어기면 `VAL_002`. |
 | `GET /v1/invites` | → `{invites: [{id, created_at, expires_at, state, used_by, used_at}]}`. `state` 는 `unused` · `used` · `expired` · `revoked` 이고 코드와 해시는 나오지 않는다. |
 | `POST /v1/invites/{id}/revoke` | → `200` `{id, state}`. |
-| `GET /v1/accounts` | → `{accounts: [{name, status, created_at}]}`. |
+| `GET /v1/accounts` | → `{accounts: [{name, status, created_at, damaged}]}`. 읽을 수 없는 열은 `null` 이고 그 행만 `damaged: true` 다. |
 | `POST /v1/accounts/{name}/deactivate` · `/activate` | → `200` `{name, status}`. |
 
 - 코드 원문은 `POST /v1/invites` 의 답에만 나오고 서버는 해시만 저장한다. `id` (16 hex) 로 다른 라우트가
@@ -199,6 +199,9 @@ authoring 라우트 (#1108), "사용자 배포와 상한" 의 배포 라우트 (
 - 비활성 계정도 `signup_max_accounts` 에 계속 세고 이름도 계속 점유한다. 두 전환 모두 상태가 같아도 `200` 이고,
   저장소에 없는 이름은 — 계정 파일의 운영자 이름도 — `NF_001` 이다. 세션 세대가 손상된 행은 `500` `STOR_003`
   이고 아무것도 바뀌지 않는다 — 계정 저장소 파일에서 그 행을 직접 고친다.
+- 손상된 계정 행 (글이 아닌 이름, `active` · `inactive` 가 아닌 상태, 유한한 수가 아닌 가입 시각) 은 목록도 다른
+  계정의 상한 조회도 실패시키지 않는다. 이름이 깨진 행은 이름 없는 손상 행으로만 보이며 계정 저장소 파일에서 고쳐야
+  하고, 상태만 깨진 행은 활성화 · 비활성화로 고쳐진다.
 - 손상된 초대 행 (유한한 수가 아닌 시각, 글이 아닌 `id` · `used_by`) 이 있으면 목록 — 그리고 손상된 열을 읽는
   폐기 · 가입 — 은 저장된 값 없이 `500` `STOR_003` 이고 아무것도 쓰지 않는다.
 - 비활성화는 run 을 drain 하거나 배포를 해체하지 않는다 — 그 사용자가 제출한 것은 남는다 (정리는 #1115).
