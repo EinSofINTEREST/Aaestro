@@ -542,10 +542,16 @@ class RunService:
         run_id = record.run_id
         try:
             if not record.deployment_id:
-                _, late = await outlast_thread(
-                    self._pin, run_id, topology, {}, deployment_id, attempt=attempt
-                )
-                canceled = canceled or late
+                try:
+                    _, late = await outlast_thread(
+                        self._pin, run_id, topology, {}, deployment_id, attempt=attempt
+                    )
+                    canceled = canceled or late
+                except BaseException:
+                    # 결정이 가져온 임대다 — 쥔 채 남으면 임대 만료까지 재개되지 않는다 (#1254)
+                    _, late = await outlast_thread(self.submitter._let_go, topology, run_id, until)
+                    canceled = canceled or late
+                    raise
             self.results.pop(run_id, None)
             if topology.spec.mode is GraphMode.SERVICE:
                 # service 는 대기한 iteration 을 잇거나 건너뛰고 루프로 돌아간다
@@ -654,6 +660,7 @@ class RunService:
                 continue
             attempt = self._attempts.get(record.run_id, 0)  # 닫기 전에 잰다 (`_close_local`)
             reservation = None
+            won = False
             try:
                 # 건너뛰지 않는 게이트는 카탈로그를 읽지 않고 닫는다 (#1004) — 건너뛸 게이트만
                 # 이어갈 토폴로지 · 배포가 필요하고, 읽지 못하면 닫지 않는다
@@ -720,15 +727,22 @@ class RunService:
                                 )
                             if isinstance(err, asyncio.CancelledError):
                                 raise
-            except AaestroError as err:
-                log.warning(
-                    "approval gate expiry not recorded",
-                    graph=record.graph,
-                    run_id=record.run_id,
-                    node_id=gate.node_id,
-                    gate_id=gate.gate_id,
-                    error_code=err.code,
-                )
+            except (AaestroError, asyncio.CancelledError) as err:
+                unrecorded: BaseException | None = err
+                if isinstance(err, asyncio.CancelledError):
+                    # 미룬 취소의 원인이 쓰기 실패다 — 기록된 뒤 (`won`) 의 실패는 위에서 남겼다
+                    unrecorded = None if won else err.__cause__
+                if isinstance(unrecorded, AaestroError):
+                    log.warning(
+                        "approval gate expiry not recorded",
+                        graph=record.graph,
+                        run_id=record.run_id,
+                        node_id=gate.node_id,
+                        gate_id=gate.gate_id,
+                        error_code=unrecorded.code,
+                    )
+                if isinstance(err, asyncio.CancelledError):
+                    raise
                 continue
             finally:
                 # 진 닫기 · 실패한 구동의 예약 — 핸들로 넘어갔으면 아무것도 하지 않는다

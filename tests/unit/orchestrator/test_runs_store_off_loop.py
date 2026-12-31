@@ -349,6 +349,161 @@ async def test_a_deferred_cancel_survives_a_failed_pin(tmp_path, act, write):
     assert canceled.__cause__ is failure
     assert [reservation.held for reservation in taken] == [False]
     assert not_started(logs) == ([(ErrorCode.STOR_003, failure)] if act == "expiry" else [])
+    assert not_recorded(logs) == []  # 결정은 기록됐다
+
+
+# 배포 채우기가 실패해도 결정이 가져온 임대를 놓는다 (#1254) — 쥔 채 남으면 구동기 없는 run 이 임대
+# 만료까지 GRAPH_006 으로 재개되지 않는다.
+
+
+def store_down() -> AaestroError:
+    return AaestroError(
+        category=ErrorCategory.STORAGE, code=ErrorCode.STOR_003, message="store down"
+    )
+
+
+async def pin_fails(runs: RunService, run_id: str, act: str, *, canceled: bool) -> None:
+    """`_pin` 만 실패시켜 게이트를 닫고, 임대가 놓였는지 본 뒤 `_pin` 을 되돌린다."""
+    real = runs._pin  # noqa: SLF001
+
+    def broken_pin(*_args: Any, **_kwargs: Any) -> None:
+        raise store_down()
+
+    runs._pin = held = Held(broken_pin)  # type: ignore[method-assign]  # noqa: SLF001
+    if canceled:
+        await cancel_while_held(held, settling(runs, run_id, act))
+    else:
+        held.release.set()
+        if act == "expiry":
+            assert await runs.expire_gates() == 1
+        else:
+            with pytest.raises(AaestroError, match="store down"):
+                await settling(runs, run_id, act)
+    record = runs.store.get(run_id)
+    assert (record.status, record.lease_until) == ("running", 0.0)
+    runs._pin = real  # type: ignore[method-assign]  # noqa: SLF001
+
+
+@pytest.mark.parametrize("canceled", [False, True])
+@pytest.mark.parametrize("act", ["approve", "reject", "expiry"])
+async def test_a_service_run_whose_pin_failed_resumes_right_away(
+    tmp_path, monkeypatch, act, canceled
+):
+    async def no_wait(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(run_module, "_no_sleep", no_wait)  # 건너뛰기의 backoff 를 기다리지 않는다
+    runs, run_id = await skipping.expired(tmp_path, service.FeedRuntime(), service.metrics())
+
+    await pin_fails(runs, run_id, act, canceled=canceled)
+    await runs.resume(run_id)
+    await service.settle(runs)
+
+    # 승인은 같은 게이트를 다시 묻고, 건너뛴 결정은 다음 회차의 게이트에 닿는다
+    record = runs.store.get(run_id)
+    assert (record.status, record.iteration) == ("waiting_human", 0 if act == "approve" else 1)
+
+
+@pytest.mark.parametrize("canceled", [False, True])
+async def test_a_mission_run_whose_pin_failed_resumes_right_away(tmp_path, canceled):
+    runs, _, run_id = await mission.parked(tmp_path)
+    # 배포를 남기기 전의 기록 — 공개 쓰기는 배포를 지우지 못한다
+    runs.store._conn.execute("UPDATE runs SET deployment_id = ''")  # noqa: SLF001
+
+    await pin_fails(runs, run_id, "approve", canceled=canceled)
+    await runs.resume(run_id)
+    await mission.settle(runs)
+
+    assert runs.store.get(run_id).status == "waiting_human"
+
+
+@pytest.mark.parametrize("act", ["approve", "expiry"])
+async def test_a_cancel_while_the_lease_is_released_is_not_lost(tmp_path, act):
+    runs, run_id = await skipping.expired(tmp_path, service.FeedRuntime(), service.metrics())
+    failure = store_down()
+
+    def broken_pin(*_args: Any, **_kwargs: Any) -> None:
+        raise failure
+
+    runs._pin = broken_pin  # type: ignore[method-assign]  # noqa: SLF001
+    held = Held(runs.store.release)
+    runs.store.release = held  # type: ignore[method-assign]
+
+    canceled = await cancel_while_held(held, settling(runs, run_id, act))
+
+    assert canceled.__cause__ is failure
+    assert runs.store.get(run_id).lease_until == 0.0
+
+
+@pytest.mark.parametrize("canceled", [False, True])
+async def test_a_failing_lease_release_does_not_hide_why_the_pin_failed(tmp_path, canceled):
+    runs, run_id = await skipping.expired(tmp_path, service.FeedRuntime(), service.metrics())
+    failure = store_down()
+
+    def broken_pin(*_args: Any, **_kwargs: Any) -> None:
+        raise failure
+
+    def broken_release(*_args: Any) -> None:
+        raise store_down()
+
+    runs._pin = broken_pin  # type: ignore[method-assign]  # noqa: SLF001
+    held = Held(broken_release)
+    runs.store.release = held  # type: ignore[method-assign]
+    deciding = settling(runs, run_id, "approve")
+
+    if canceled:
+        assert (await cancel_while_held(held, deciding)).__cause__ is failure
+    else:
+        held.release.set()
+        with pytest.raises(AaestroError) as caught:
+            await deciding
+        assert caught.value is failure
+    assert held.entered.is_set()
+
+
+async def test_a_failed_pin_leaves_a_lease_taken_meanwhile_alone(tmp_path):
+    """나중 시도가 가져간 임대를 놓으면 다른 프로세스가 같은 run 을 겹쳐 구동한다."""
+    runs, run_id = await skipping.expired(tmp_path, service.FeedRuntime(), service.metrics())
+    newer = 0.0
+
+    def overtaken_pin(*_args: Any, **_kwargs: Any) -> None:
+        nonlocal newer
+        record = runs.store.get(run_id)
+        newer = record.lease_until + 1
+        assert runs.store.renew(run_id, record.owner, newer)
+        raise store_down()
+
+    runs._pin = overtaken_pin  # type: ignore[method-assign]  # noqa: SLF001
+    with pytest.raises(AaestroError, match="store down"):
+        await settling(runs, run_id, "approve")
+
+    assert newer > 0.0
+    assert runs.store.get(run_id).lease_until == newer
+
+
+def not_recorded(logs: list[Any]) -> list[str]:
+    event = "approval gate expiry not recorded"
+    return [e["error_code"] for e in logs if e["event"] == event]
+
+
+async def test_a_canceled_expiry_whose_write_failed_still_warns(tmp_path):
+    """결정 쓰기의 실패가 취소의 원인으로만 올라오면 닫지 못한 게이트의 WARN 이 빠진다."""
+    runs, run_id = await skipping.expired(tmp_path, service.FeedRuntime(), service.metrics())
+    taken = reservations_of(runs)
+    failure = store_down()
+
+    def broken_decide(*_args: Any, **_kwargs: Any) -> bool:
+        raise failure
+
+    held = Held(broken_decide)
+    runs.store.decide = held  # type: ignore[method-assign]
+    with capture_logs() as logs:
+        canceled = await cancel_while_held(held, runs.expire_gates())
+
+    assert canceled.__cause__ is failure
+    assert not_recorded(logs) == [ErrorCode.STOR_003]
+    assert [reservation.held for reservation in taken] == [False]
+    assert runs.store.get(run_id).status == "waiting_human"
 
 
 async def test_a_second_cancel_waits_for_the_fork_record_to_close():
