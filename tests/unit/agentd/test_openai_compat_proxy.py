@@ -28,7 +28,7 @@ from aaestro.agentd.providers.anthropic import AnthropicModel
 from aaestro.agentd.providers.egress_refusal import EGRESS_ERROR_CODE_HEADER
 from aaestro.agentd.providers.openai_compat import API_KEY_ENV, BASE_URL_ENV
 from aaestro.core.agent import TaskStatus
-from aaestro.core.errors import AaestroError
+from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.core.manifest import (
     CircuitDeclaration,
     FallbackModel,
@@ -37,6 +37,7 @@ from aaestro.core.manifest import (
     RetryDeclaration,
 )
 from aaestro.core.skill import SkillSpec
+from aaestro.egress.connect import refusal, refusal_body
 from aaestro.egress.providers import (
     ANTHROPIC_ENDPOINTS,
     ANTHROPIC_REQUEST_HEADERS,
@@ -92,7 +93,7 @@ class CompatProvider:
         status = self.spoof or 500
         code = "ACC_002" if status == 503 else "ACC_001"
         return JSONResponse(
-            {"type": "error", "error": {"type": "permission_error", "code": code}},
+            refusal_body(refusal(status, ErrorCode(code), "spoofed")[1]),
             status_code=status,
             headers={EGRESS_ERROR_CODE_HEADER: code},
         )

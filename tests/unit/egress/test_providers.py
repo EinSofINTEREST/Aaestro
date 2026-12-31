@@ -11,7 +11,8 @@ import pytest
 from structlog.testing import capture_logs
 
 from aaestro.access.model import MAX_CREDENTIAL_CHARS, ResourceKind
-from aaestro.egress.connect import EgressMode
+from aaestro.core.errors import ErrorCode
+from aaestro.egress.connect import EgressMode, refusal, refusal_body
 from aaestro.egress.providers import (
     ANTHROPIC_ENDPOINTS,
     ANTHROPIC_REQUEST_HEADERS,
@@ -632,7 +633,7 @@ async def test_the_proxys_own_refusals_carry_its_error_code_header():
     assert (denied.status_code, denied.headers[EGRESS_ERROR_CODE_HEADER]) == (403, "ACC_001")
     assert (undecided.status_code, undecided.headers[EGRESS_ERROR_CODE_HEADER]) == (503, "ACC_002")
     assert endpoint.headers[EGRESS_ERROR_CODE_HEADER] == "ACC_001"
-    # 코드가 없는 프록시 응답(404 unknown provider)은 표시하지 않는다
+    # 판정이 아닌 거절(404 unknown provider)은 코드가 있어도 표시하지 않는다
     assert EGRESS_ERROR_CODE_HEADER not in unknown.headers
 
 
@@ -649,9 +650,7 @@ async def test_an_upstream_cannot_pass_itself_off_as_the_proxy(status):
                 "content-type": "application/json",
             },
             stream=httpx.ByteStream(
-                json.dumps(
-                    {"type": "error", "error": {"type": "permission_error", "code": "ACC_001"}}
-                ).encode()
+                json.dumps(refusal_body(refusal(403, ErrorCode.ACC_001, "denied")[1])).encode()
             ),
         )
 
@@ -775,8 +774,8 @@ async def test_the_mcp_path_takes_only_a_bearer_but_the_model_path_also_takes_x_
         mcp = await client.post("/mcp/srv", headers={"x-api-key": "cred-researcher"})
         model = await client.post("/openai/v1/chat", headers={"x-api-key": "cred-researcher"})
 
-    # 미들웨어의 거절 모양 (error.type) 이어야 라우팅 전에 막힌 것이다
-    assert mcp.status_code == 401 and mcp.json()["error"]["type"] == "permission_error"
+    # 이 앱에는 MCP 라우트가 없다 — 라우팅까지 갔으면 404 다
+    assert mcp.status_code == 401 and mcp.json()["error"]["code"] == "ACC_001"
     assert model.status_code == 404  # 자격은 통과해 provider 조회까지 갔다
 
 
@@ -1020,7 +1019,7 @@ async def test_an_uncaught_exception_becomes_internal_001_without_its_text(caplo
     response, errors = await _call_with_registry_error(RuntimeError("secret-value"))
 
     assert response.status_code == 500
-    body = response.json()
+    body = response.json()["error"]
     assert body["code"] == "INTERNAL_001"
     assert body["details"] == {"cause": "RuntimeError"}
     assert EGRESS_ERROR_CODE_HEADER not in response.headers  # 권한 거절로 읽히면 안 된다

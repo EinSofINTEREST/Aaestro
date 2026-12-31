@@ -52,6 +52,9 @@ from aaestro.egress.connect import (
     Refusal,
     hold,
     is_public,
+    refusal,
+    refusal_body,
+    relayed,
     resolve,
 )
 from aaestro.egress.redact import error_body, redact
@@ -68,8 +71,10 @@ MCP_PREFIX = "/mcp"
 SESSION_HEADER = "mcp-session-id"
 SESSION_MAC_CHARS = 32
 TOOLS_CALL = "tools/call"
-CLIENT_GONE: Refusal = (499, "client closed the request while the call was held", None)
-"""보류 중 에이전트가 끊었다 — 받을 쪽이 없는 응답이다."""
+CLIENT_GONE: Refusal = refusal(
+    499, ErrorCode.ACC_001, "client closed the request while the call was held"
+)
+"""보류 중 에이전트가 끊었다 — 받을 쪽이 없는 응답이다. 승인 없이 끝난 보류라 ``ACC_001`` 이다."""
 DENIED_RPC_CODE = -32001
 """JSON-RPC 서버 정의 에러 대역 — 도구 판정 거부. 메시지에 aaestro 코드를 싣는다."""
 
@@ -295,20 +300,22 @@ class McpTermination:
     async def handle(self, server: str, request: Request) -> Response:
         credential = _bearer(request)
         if not credential:
-            return _http_error(401, "agent identity required")
+            return _http_error(refusal(401, ErrorCode.ACC_001, "agent identity required"))
         agent, deployment, sidecars, source = await self.access.identify_placement(credential)
         if agent is None:
             if source is DecisionSource.UNREACHABLE:
-                return _http_error(503, "access registry unreachable", code="ACC_002")
-            return _http_error(401, "agent identity refused")
+                return _http_error(refusal(503, ErrorCode.ACC_002, "access registry unreachable"))
+            return _http_error(refusal(401, ErrorCode.ACC_001, "agent identity refused"))
         try:
             upstream = self.upstreams.resolve(agent, server, deployment, sidecars)
         except AaestroError as err:
             log.error("mcp credential unavailable", agent=agent, mcp_server=server,
                       error_code=err.code)  # fmt: skip
-            return _http_error(502, err.message, code=err.code)
+            return _http_error(relayed(502, err, err.message))
         if upstream is None:
-            return _http_error(404, "no such remote mcp server declared for this agent")
+            return _http_error(
+                refusal(404, ErrorCode.NF_001, "no such remote mcp server declared for this agent")
+            )
         body = await request.body()
         # 본문 형식은 레지스트리에 묻기 전에 전부 본다 — 틀린 요청은 판정을 만들지 않는다 (#790)
         calls = self._tool_calls(agent, server, body)
@@ -323,7 +330,7 @@ class McpTermination:
             if self._held(verdict):
                 held.append((verdict, ResourceKind.EGRESS, upstream.target, upstream.target))
             elif refused is not None:
-                return _http_error(*refused)
+                return _http_error(refused)
         denied = await self._decide_tools(credential, calls, held)
         if denied is not None:
             return denied
@@ -345,7 +352,7 @@ class McpTermination:
         try:
             parsed = json.loads(body)
         except ValueError:
-            return _http_error(400, "mcp request is not JSON")
+            return _http_error(refusal(400, ErrorCode.VAL_002, "mcp request is not JSON"))
         messages = parsed if isinstance(parsed, list) else [parsed]
         calls: list[tuple[Any, str, str]] = []
         for message in messages:
@@ -355,7 +362,9 @@ class McpTermination:
             params = params if isinstance(params, dict) else {}
             tool = params.get("name")
             if not isinstance(tool, str) or not tool:
-                return _http_error(400, "tools/call without a tool name")
+                return _http_error(
+                    refusal(400, ErrorCode.VAL_002, "tools/call without a tool name")
+                )
             target = f"{server}/{tool}"
             if not target_is_valid(target):
                 # 값은 싣지 않는다 — 호출자가 고른 문자열이다
@@ -366,7 +375,9 @@ class McpTermination:
                     resource=ResourceKind.MCP_TOOL.value,
                     error_code="VAL_002",
                 )
-                return _http_error(400, "tools/call tool name is not acceptable", code="VAL_002")
+                return _http_error(
+                    refusal(400, ErrorCode.VAL_002, "tools/call tool name is not acceptable")
+                )
             # 구조 상태에서 가린 사본으로 요약한다 — 보내는 본문은 그대로다
             summary = ask_summary_of(params.get("arguments"))
             calls.append((parsed, target, summary))
@@ -440,7 +451,7 @@ class McpTermination:
             # 스위치 하나로 모든 서버를 열면 운영 설정의 실수가 공인 호스트로의 평문이 된다 (#302)
             log.error("mcp over plaintext refused", agent=agent,
                       resource=ResourceKind.EGRESS.value, target=upstream.target)  # fmt: skip
-            return _http_error(502, "remote mcp server must use https")
+            return _http_error(refusal(502, ErrorCode.CFG_001, "remote mcp server must use https"))
         sealed = request.headers.get(SESSION_HEADER)
         session = (
             self.sessions.open(agent, server, sealed, deployment) if sealed is not None else None
@@ -449,17 +460,25 @@ class McpTermination:
             # MCP 명세는 모르는 세션에 404 로 답하게 한다
             log.warning("mcp session not issued to this agent", agent=agent, mcp_server=server,
                         resource=ResourceKind.MCP_TOOL.value, target=server)  # fmt: skip
-            return _http_error(404, "unknown mcp session")
+            return _http_error(refusal(404, ErrorCode.NF_001, "unknown mcp session"))
         address = await self._address(parts, upstream.target)
         if address is None and parts.scheme == "http":
             log.error("mcp plaintext to a public address refused", agent=agent,
                       resource=ResourceKind.EGRESS.value, target=upstream.target)  # fmt: skip
-            return _http_error(502, "plain http is sent only to a server that resolves privately")
+            return _http_error(
+                refusal(
+                    502,
+                    ErrorCode.CFG_001,
+                    "plain http is sent only to a server that resolves privately",
+                )
+            )
         if address is None:
             log.warning("mcp upstream at a private address refused", agent=agent,
                         resource=ResourceKind.EGRESS.value, target=upstream.target,
                         error_code="ACC_001")  # fmt: skip
-            return _http_error(403, "remote mcp server resolves to a private address", "ACC_001")
+            return _http_error(
+                refusal(403, ErrorCode.ACC_001, "remote mcp server resolves to a private address")
+            )
         outbound = self._outbound(request, parts, address, upstream, body)
         if session is not None:
             outbound.headers[SESSION_HEADER] = session
@@ -469,7 +488,7 @@ class McpTermination:
             log.warning("mcp upstream unreachable", agent=agent,
                         resource=ResourceKind.EGRESS.value, target=upstream.target,
                         exc_info=err)  # fmt: skip
-            return _http_error(502, "remote mcp server unreachable")
+            return _http_error(refusal(502, ErrorCode.NET_001, "remote mcp server unreachable"))
         headers = {k: v for k, v in answer.headers.items() if k.lower() in RETURNED_HEADERS}
         if upstream.token is not None:
             # 프록시가 붙인 자격이 되비치지 않게 — 모델 API 종단과 같은 가림 (#390)
@@ -483,7 +502,9 @@ class McpTermination:
             log.warning("mcp session id carried the proxy credential", agent=agent,
                         mcp_server=server, resource=ResourceKind.MCP_TOOL.value,
                         target=server)  # fmt: skip
-            return _http_error(502, "remote mcp server echoed the proxy credential")
+            return _http_error(
+                refusal(502, ErrorCode.CFG_001, "remote mcp server echoed the proxy credential")
+            )
         if issued is not None:
             headers = {k: v for k, v in headers.items() if k.lower() != SESSION_HEADER}
             headers[SESSION_HEADER] = self.sessions.seal(agent, server, issued, deployment)
@@ -572,15 +593,15 @@ class McpTermination:
             return None
         if verdict.source is DecisionSource.UNREACHABLE:
             log.warning("mcp call undecidable", error_code="ACC_002", **fields)
-            return 503, "access registry unreachable", "ACC_002"
+            return refusal(503, ErrorCode.ACC_002, "access registry unreachable")
         if verdict.agent is None or verdict.decided_by == UNKNOWN_IDENTITY:
             log.warning("mcp call identity refused", **fields)
-            return 401, "agent identity refused", None
+            return refusal(401, ErrorCode.ACC_001, "agent identity refused")
         if self.mode is EgressMode.RECORD:
             log.warning("mcp call denied but recorded only", **fields)
             return None
         log.info("mcp call denied", error_code="ACC_001", **fields)
-        return 403, f"{kind.value} denied: {target}", "ACC_001"
+        return refusal(403, ErrorCode.ACC_001, f"{kind.value} denied: {target}")
 
 
 def _bearer(request: Request) -> str:
@@ -608,21 +629,26 @@ def _refused(parsed: Any, refused: Refusal) -> JSONResponse:
     if isinstance(parsed, dict) and "id" in parsed:
         # 요청 하나에는 JSON-RPC 에러로 답한다 — MCP 클라이언트가 그 호출의 실패로 받는다
         return _rpc_error(parsed["id"], refused)
-    return _http_error(*refused)
+    return _http_error(refused)
 
 
-def _http_error(status: int, message: str, code: str | None = None) -> JSONResponse:
-    return JSONResponse(status_code=status, content={"error": {"code": code, "message": message}})
+def _http_error(refused: Refusal) -> JSONResponse:
+    status, err = refused
+    return JSONResponse(status_code=status, content=refusal_body(err))
 
 
 def _rpc_error(request_id: Any, refused: Refusal) -> JSONResponse:
-    _status, message, code = refused
+    _status, err = refused
     return JSONResponse(
         status_code=200,
         content={
             "jsonrpc": "2.0",
             "id": request_id,
-            "error": {"code": DENIED_RPC_CODE, "message": f"{code}: {message}"},
+            "error": {
+                "code": DENIED_RPC_CODE,
+                "message": f"{err.code}: {err.message}",
+                "data": refusal_body(err)["error"],
+            },
         },
     )
 
