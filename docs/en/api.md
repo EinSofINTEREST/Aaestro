@@ -229,8 +229,10 @@ other absent route.
   answers `500` `STOR_003` and nothing changes — fix that row in the account store file.
 - A damaged account row (a name that is not text, a status other than `active` / `inactive`, or a
   creation time that is not a finite number) does not fail the list or other accounts' limits. A row
-  with a damaged name shows only as a nameless damaged row and has to be fixed in the account store
-  file; a row with only a damaged status is repaired by activating or deactivating it.
+  with a damaged name shows only as a nameless damaged row. It, and a damaged creation time (which
+  activating or deactivating does not repair), have to be fixed in the account store file. A damaged
+  status is repaired by activating or deactivating; deactivating also ends older sessions, while
+  activating alone does not raise the session generation.
 - A damaged invite row (a time that is not a finite number, an `id` or `used_by` that is not text) makes
   the list — and a revoke or signup that reads the damaged column — answer `500` `STOR_003` without the
   stored value; nothing is written.
