@@ -180,6 +180,17 @@ def test_late_account_responses_are_dropped_once_their_connection_ended():
     assert re.search(direct, section) is None
 
 
+def test_damaged_account_rows_are_marked_in_the_table():
+    """손상된 행의 표시 · 버튼 배선 (#1259) — node 없이 소스에서 본다."""
+    source = (UI_ROOT / "app.js").read_text(encoding="utf-8")
+    table = source.split('$("#accounts tbody").replaceChildren(...accounts')[1].split("\n}\n")[0]
+
+    assert 'account.damaged && "손상됨"' in table
+    assert 'account.name ?? "(이름 없음)"' in table
+    assert "account.name === null ? []" in table
+    assert "account.status === null ? [toggle(false), toggle(true)]" in table
+
+
 def test_the_accounts_tab_appears_only_after_an_operator_connection():
     html = (UI_ROOT / "index.html").read_text(encoding="utf-8")
     source = (UI_ROOT / "app.js").read_text(encoding="utf-8")

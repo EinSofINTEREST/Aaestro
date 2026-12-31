@@ -22,6 +22,7 @@ from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.login import SESSION_COOKIE, Logins, Role, hash_password
 from aaestro.orchestrator.runstore import InMemoryRunStore
 from tests.unit.cli.test_control import serving
+from tests.unit.orchestrator.test_accounts import MARKER, BadText, damage
 from tests.unit.orchestrator.test_signup import declared_routes, full_app, is_open
 
 if TYPE_CHECKING:
@@ -209,6 +210,70 @@ async def test_revoke_invite_unknown_id_returns_nf_001_and_malformed_id_val_002(
     assert "NOT-AN-ID" not in malformed.text
 
 
+def assert_stor_003(response: httpx.Response) -> None:
+    error = response.json()["error"]
+    assert (response.status_code, error["code"], error["retryable"]) == (500, "STOR_003", False)
+    assert MARKER not in response.text
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [
+        ("expires_at", MARKER),
+        ("expires_at", float("inf")),
+        ("used_at", MARKER.encode()),
+        ("used_by", BadText()),
+    ],
+    ids=["expiry-text", "expiry-inf", "used-at-blob", "used-by-bad-utf8"],
+)
+async def test_list_invites_damaged_row_returns_stor_003(logins, accounts, column, value):
+    accounts.issue_invite()
+    damage(accounts, "invites", column, value)
+
+    async with client(plain(logins)) as api:
+        response = await api.get("/v1/invites", headers=OPERATOR)
+
+    assert_stor_003(response)
+
+
+async def test_damaged_invite_expiry_refuses_revoke_and_signup_without_an_account(logins, accounts):
+    invite = accounts.issue_invite()
+    damage(accounts, "invites", "expires_at", MARKER)
+    form = {"code": invite.code, "username": "alice", "password": PASSWORD}
+
+    async with client(plain(logins)) as api:
+        revoked = await api.post(f"/v1/invites/{invite.id}/revoke", headers=OPERATOR)
+        signup = await api.post("/v1/signup", json=form)
+
+    assert_stor_003(revoked)
+    assert_stor_003(signup)
+    assert accounts.count() == 0
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [("limits", f'{{"cpu": "{MARKER}"}}'), ("limits", BadText()), ("operator_key", MARKER)],
+    ids=["bad-cpu", "bad-utf8", "operator-key-text"],
+)
+async def test_get_limits_damaged_row_returns_stor_003_and_put_repairs_it(
+    logins, accounts, column, value
+):
+    async with client(plain(logins)) as api:
+        await sign_up(api, "alice")
+        await api.put("/v1/accounts/alice/limits", json={"agents": 3}, headers=OPERATOR)
+        damage(accounts, "account_limits", column, value)
+        damaged = await api.get("/v1/accounts/alice/limits", headers=OPERATOR)
+        put = await api.put("/v1/accounts/alice/limits", json={"agents": 4}, headers=OPERATOR)
+        repaired = await api.get("/v1/accounts/alice/limits", headers=OPERATOR)
+
+    assert_stor_003(damaged)
+    assert (put.status_code, repaired.status_code, repaired.json()["overrides"]) == (
+        200,
+        200,
+        {"agents": 4},
+    )
+
+
 # --- 계정 목록 · 비활성화 · 세션 폐기 -------------------------------------------------------
 
 
@@ -222,9 +287,46 @@ async def test_list_accounts_shows_status_without_hashes(logins, accounts):
     assert (row["name"], row["status"], set(row)) == (
         "alice",
         "inactive",
-        {"name", "status", "created_at"},
+        {"name", "status", "created_at", "damaged"},
     )
     assert "scrypt" not in listed.text
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [
+        ("name", BadText()),
+        ("status", MARKER),
+        ("created_at", float("inf")),
+        ("created_at", MARKER.encode()),
+    ],
+    ids=["name-bad-utf8", "status-unknown", "created-at-inf", "created-at-blob"],
+)
+async def test_damaged_account_row_does_not_break_the_list_or_other_limits(
+    logins, accounts, column, value
+):
+    async with client(plain(logins)) as api:
+        await sign_up(api, "alice")
+        damage(accounts, "accounts", column, value)
+        await sign_up(api, "bob")
+        listed = await api.get("/v1/accounts", headers=OPERATOR)
+        limits = await api.get("/v1/accounts/bob/limits", headers=OPERATOR)
+        unknown = await api.get("/v1/accounts/nobody/limits", headers=OPERATOR)
+
+    assert (listed.status_code, limits.status_code, unknown.status_code) == (200, 200, 404)
+    assert sorted(row["damaged"] for row in listed.json()["accounts"]) == [False, True]
+    assert MARKER not in listed.text
+
+
+async def test_deactivating_a_row_with_a_damaged_status_repairs_it(logins, accounts):
+    async with client(plain(logins)) as api:
+        await sign_up(api, "alice")
+        damage(accounts, "accounts", "status", MARKER)
+        await api.post("/v1/accounts/alice/deactivate", headers=OPERATOR)
+        listed = await api.get("/v1/accounts", headers=OPERATOR)
+
+    (row,) = listed.json()["accounts"]
+    assert (row["status"], row["damaged"]) == ("inactive", False)
 
 
 async def test_deactivate_ends_the_session_refuses_login_like_unknown_and_activate_restores(

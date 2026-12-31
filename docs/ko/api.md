@@ -184,7 +184,7 @@ authoring 라우트 (#1108), "사용자 배포와 상한" 의 배포 라우트 (
 | `POST /v1/invites` | `{ttl_s?}` → `201` `{id, code, expires_at}`. `ttl_s` 는 정수, 기본 7일, 최대 30일이고 어기면 `VAL_002`. |
 | `GET /v1/invites` | → `{invites: [{id, created_at, expires_at, state, used_by, used_at}]}`. `state` 는 `unused` · `used` · `expired` · `revoked` 이고 코드와 해시는 나오지 않는다. |
 | `POST /v1/invites/{id}/revoke` | → `200` `{id, state}`. |
-| `GET /v1/accounts` | → `{accounts: [{name, status, created_at}]}`. |
+| `GET /v1/accounts` | → `{accounts: [{name, status, created_at, damaged}]}`. 읽을 수 없는 열은 `null` 이고 그 행만 `damaged: true` 다. |
 | `POST /v1/accounts/{name}/deactivate` · `/activate` | → `200` `{name, status}`. |
 
 - 코드 원문은 `POST /v1/invites` 의 답에만 나오고 서버는 해시만 저장한다. `id` (16 hex) 로 다른 라우트가
@@ -199,6 +199,12 @@ authoring 라우트 (#1108), "사용자 배포와 상한" 의 배포 라우트 (
 - 비활성 계정도 `signup_max_accounts` 에 계속 세고 이름도 계속 점유한다. 두 전환 모두 상태가 같아도 `200` 이고,
   저장소에 없는 이름은 — 계정 파일의 운영자 이름도 — `NF_001` 이다. 세션 세대가 손상된 행은 `500` `STOR_003`
   이고 아무것도 바뀌지 않는다 — 계정 저장소 파일에서 그 행을 직접 고친다.
+- 손상된 계정 행 (글이 아닌 이름, `active` · `inactive` 가 아닌 상태, 유한한 수가 아닌 가입 시각) 은 목록도 다른
+  계정의 상한 조회도 실패시키지 않는다. 이름이 깨진 행은 이름 없는 손상 행으로만 보인다. 이름이 깨진 행과 가입
+  시각이 깨진 행 (활성화 · 비활성화로 고쳐지지 않는다) 은 계정 저장소 파일에서 고쳐야 한다. 상태가 깨진 것은 활성화 ·
+  비활성화로 고쳐지며, 비활성화하면 옛 세션도 끊기고 활성화만 하면 세션 세대가 오르지 않는다.
+- 손상된 초대 행 (유한한 수가 아닌 시각, 글이 아닌 `id` · `used_by`) 이 있으면 목록 — 그리고 손상된 열을 읽는
+  폐기 · 가입 — 은 저장된 값 없이 `500` `STOR_003` 이고 아무것도 쓰지 않는다.
 - 비활성화는 run 을 drain 하거나 배포를 해체하지 않는다 — 그 사용자가 제출한 것은 남는다 (정리는 #1115).
 - 로그: `invite issued` · `invite revoked` 는 초대 `id`, `account status changed` 는 `username` · `status` 를
   싣는다. 코드 · 해시는 싣지 않는다.
@@ -298,6 +304,8 @@ authoring 라우트 (#1108), "사용자 배포와 상한" 의 배포 라우트 (
   | `PUT /v1/accounts/{name}/limits` | `{deployments?, agents?, graphs?, cpu?, memory?, operator_key?}` → 같은 모양. 본문이 이전 덮어쓰기를 통째로 바꾼다 (생략 · null 인 키는 `orchestrator.user_limits`). `operator_key` 기본은 `false`. 모르는 키 · 음수 · 잘못된 `cpu` / `memory` 는 `VAL_002` |
 
   계정 저장소에 없는 이름은 `NF_001` 이다. 로그 `account limits changed` 는 `username` · 덮어쓴 키 이름 · `operator_key` 를 싣는다.
+  손상된 상한 행 (올바른 상한의 JSON 객체가 아니거나 `operator_key` 가 0 · 1 이 아님) 은 저장된 값 없이
+  `500` `STOR_003` 이고, `PUT` 이 그 행을 바꿔 쓴다.
   바꾼 상한은 그 계정의 다음 배포 또는 다음 control plane 재시작 (재부착) 부터 반영된다 — 컨테이너 기동 검사는 그때 읽어 둔 상한을
   보고 저장소를 직접 읽지 않는다.
 - **검증 범위.** 사용자 배포는 저장 · 초안 검증 (#1108) 과 같은 범위로 검증한다 — 자기 에이전트 · 그래프와 게시된 모듈만 finding 을
