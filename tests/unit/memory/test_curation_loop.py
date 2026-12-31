@@ -617,6 +617,43 @@ def test_curation_questions_follow_the_configured_decisionset_root(tmp_path):
     assert deployment.curation_targets
 
 
+def test_embedding_policy_follows_the_configured_memoryset_root(tmp_path, monkeypatch):
+    """``registry.roots.memorysets`` 를 기본 배치 밖에 두어도 임베딩 정책을 그곳에서 읽는다."""
+    root = tmp_path / "moved-root"
+    (root / "modules").mkdir(parents=True)
+    for name in ("agents", "groups", "configs"):
+        (root / name).symlink_to(REPO_ROOT / name, target_is_directory=True)
+    for kind in ("skillsets", "promptsets", "decisionsets", "skillpacks"):
+        (root / "modules" / kind).symlink_to(REPO_ROOT / "modules" / kind, target_is_directory=True)
+    (root / "elsewhere").mkdir()
+    (root / "elsewhere" / "memorysets").symlink_to(
+        REPO_ROOT / "modules" / "memorysets", target_is_directory=True
+    )
+    (root / "graphs").mkdir()
+    config = _config(mode="off")
+    roots = {**config.registry.roots.model_dump(), "memorysets": "./elsewhere/memorysets"}
+    moved = config.model_copy(
+        update={
+            "registry": config.registry.model_copy(
+                update={"roots": type(config.registry.roots)(**roots)}
+            )
+        }
+    )
+    seen: list[object] = []
+    real = bootstrap._embedding_source
+
+    def spy(manifests, groups, loader):  # type: ignore[no-untyped-def]
+        embedding, chunk = real(manifests, groups, loader)
+        seen.append(embedding)
+        return embedding, chunk
+
+    monkeypatch.setattr(bootstrap, "_embedding_source", spy)
+
+    build_deployment(moved, root=root)
+
+    assert seen and seen[0] is not None
+
+
 async def test_a_cancel_while_closing_the_decision_client_still_closes_access(monkeypatch):
     """provider 닫기를 기다리는 중 취소가 와도 access 정리는 돌고, 취소는 그대로 올라간다."""
     closing = asyncio.Event()
