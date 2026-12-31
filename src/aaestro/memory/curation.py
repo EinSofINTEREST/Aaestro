@@ -448,6 +448,8 @@ def utc_now() -> datetime:
 
 STATUS_UNAVAILABLE: Final = "unavailable"
 """미리보기의 상태 — provider 가 없거나 답하지 못해 새 판정이 없다."""
+STATUS_BELOW_TRIGGER: Final = "below_trigger"
+"""미리보기의 상태 — 저장 항목 수가 trigger 이하라 실제 루프는 회차를 돌지 않는다."""
 
 
 async def preview_curation_pass(
@@ -464,7 +466,8 @@ async def preview_curation_pass(
     쓰되 판정 기록 · 비활성화 · 삭제 · 회차 메트릭을 남기지 않는다 — 결정 호출 자체의 메트릭은
     남는다 (실제 호출이다). ``would_deactivate`` 는 enforce 였다면 비활성화될 항목이다: 저장된
     pending reject 와 이번 새 reject (판정 순) 를 회차 상한까지, 넘는 수는 ``deferred``. 비율 정지
-    조건에 걸리면 ``halted`` 이고 실제 회차처럼 아무것도 넣지 않는다 (저장된 reject 도).
+    조건에 걸리면 ``halted``, 항목 수가 ``trigger_entries`` 이하면 ``below_trigger`` 이고 둘 다
+    실제 루프처럼 아무것도 넣지 않는다 (저장된 reject 도). 운영자가 비활성화 · 복원한 항목은 뺀다.
     응답에 기억 본문은 싣지 않는다.
 
     Raises:
@@ -488,23 +491,24 @@ async def preview_curation_pass(
     )
     rejects = sum(d.band == Band.REJECT for d in decisions)
     halted = len(decisions) >= MIN_RATIO_SAMPLE and rejects / len(decisions) > MAX_REJECT_RATIO
-    stored, pending = await run(_preview_reads, store, space, ref, policy.keep_kinds)
-    new_rejects = (
-        []
-        if halted
-        else [
-            e.entry_id for e, d in zip(candidates, decisions, strict=True) if d.band == Band.REJECT
-        ]
+    new_rejects = [
+        e.entry_id for e, d in zip(candidates, decisions, strict=True) if d.band == Band.REJECT
+    ]
+    stored, pending, touched = await run(
+        _preview_reads, store, space, ref, policy.keep_kinds, new_rejects
     )
-    # 실제 회차는 정지하면 저장된 reject 도 적용하지 않는다 — 미리보기도 비운다
-    would = [] if halted else [*pending, *new_rejects]
-    status = (
-        STATUS_UNAVAILABLE
-        if decision is None or unavailable
-        else STATUS_HALTED
-        if halted
-        else STATUS_COMPLETED
+    below_trigger = stored <= policy.trigger_entries
+    # 실제 루프는 trigger 이하면 회차를 돌지 않고, 정지하면 저장된 reject 도 적용하지 않는다.
+    # 운영자가 손댄 (비활성화 · 복원 기록이 있는) 항목은 실제 적용 (pending_rejects) 이 뺀다
+    would = (
+        [] if below_trigger or halted else [*pending, *(i for i in new_rejects if i not in touched)]
     )
+    if below_trigger:
+        status = STATUS_BELOW_TRIGGER
+    elif decision is None or unavailable:
+        status = STATUS_UNAVAILABLE
+    else:
+        status = STATUS_HALTED if halted else STATUS_COMPLETED
     return {
         "space": space,
         "question": ref,
@@ -530,9 +534,13 @@ async def preview_curation_pass(
 
 
 def _preview_reads(
-    store: MemoryStore, space: str, question_ref: str, keep_kinds: Sequence[MemoryKind]
-) -> tuple[int, tuple[str, ...]]:
-    """저장 항목 수와 저장된 pending reject 전부 — 읽기만 하는 worker 작업 하나."""
+    store: MemoryStore,
+    space: str,
+    question_ref: str,
+    keep_kinds: Sequence[MemoryKind],
+    new_rejects: Sequence[str],
+) -> tuple[int, tuple[str, ...], set[str]]:
+    """저장 항목 수 · 저장된 pending reject 전부 · 새 reject 중 운영자가 손댄 id — 읽기만 한다."""
     stored = store.count_space(space)
     # pending reject 는 저장 항목보다 많을 수 없다 — 항목 수가 곧 전부를 읽는 상한이다
     pending = (
@@ -540,7 +548,7 @@ def _preview_reads(
         if stored
         else ()
     )
-    return stored, pending
+    return stored, pending, store.tombstoned(space, new_rejects)
 
 
 async def curation_loop(

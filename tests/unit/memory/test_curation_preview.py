@@ -16,15 +16,21 @@ import pytest
 from aaestro.core.decision import Question, QuestionKind
 from aaestro.core.errors import AaestroError, ErrorCategory
 from aaestro.decision.client import DecisionClient
-from aaestro.memory.curation import CurationMode, CurationTarget, curate_once, preview_curation_pass
+from aaestro.memory.curation import (
+    CurationMode,
+    CurationTarget,
+    curate_once,
+    preview_curation_pass,
+    run_curation_pass,
+)
 from aaestro.memory.http import TokenRegistry, create_app
 from aaestro.memory.index import IndexRegistry
 from aaestro.memory.recall import Recall
 from aaestro.memory.service import MemoryService, build_token
-from aaestro.memory.store import SqliteMemoryStore
+from aaestro.memory.store import SqliteMemoryStore, TombstoneOp
 from aaestro.modules.memoryset import CurationSpec, MemoryKind
 from tests.fixtures.fake_decision import FakeDecisionModel
-from tests.fixtures.store_contract import SPACE_LOCAL, make_entry
+from tests.fixtures.store_contract import SPACE_LOCAL, make_entry, mark
 
 QUESTION = Question(name="worth_keeping", kind=QuestionKind.PREDICATE, ask="worth keeping")
 REF = "decisionsets/memory-curation@0.1.0#worth_keeping"
@@ -180,6 +186,46 @@ async def test_preview_counts_stored_rejects_and_defers_past_the_cap(store):
     assert result["judgments"] == []
     assert result["would_deactivate"] == ids[:2]
     assert result["deferred"] == 1
+
+
+async def test_preview_leaves_out_restored_entries_like_the_pass(store):
+    """운영자가 복원한 항목은 실제 회차가 다시 비활성화하지 않는다 — 미리보기도 같아야 한다."""
+    ids = seed(store, 3)
+    mark(store, ids[0], TombstoneOp.DEACTIVATE)
+    mark(store, ids[0], TombstoneOp.RESTORE)
+    reject_all = client_of(FakeDecisionModel({QUESTION.name: REJECT}))
+
+    result = await preview(store, reject_all)
+    applied = await run_curation_pass(
+        store,
+        reject_all,
+        space=SPACE_LOCAL,
+        description="researcher long-term memory",
+        question=QUESTION,
+        question_ref=REF,
+        keep_kinds=[MemoryKind.FACT],
+        max_deactivations=50,
+        mode=CurationMode.ENFORCE,
+        clock=clock,
+    )
+
+    assert ids[0] in [j["entry_id"] for j in result["judgments"]]  # 대조군 — 판정은 받았다
+    assert result["would_deactivate"] == ids[1:]
+    assert applied.deactivated == len(result["would_deactivate"])
+
+
+async def test_preview_at_or_under_the_trigger_would_deactivate_nothing(store):
+    """실제 루프는 항목 수가 trigger 이하면 회차를 돌지 않는다 — 판정은 보여 주되 적용은 없다."""
+    seed(store, 2)
+    reject_all = client_of(FakeDecisionModel({QUESTION.name: REJECT}))
+
+    result = await preview(store, reject_all, trigger_entries=2)
+    without_model = await preview(store, None, trigger_entries=2)
+
+    assert result["status"] == "below_trigger"
+    assert [j["band"] for j in result["judgments"]] == ["reject", "reject"]
+    assert (result["would_deactivate"], result["deferred"]) == ([], 0)
+    assert without_model["status"] == "below_trigger"  # unavailable 보다 먼저
 
 
 # --- 운영자 라우트 ---------------------------------------------------------------------

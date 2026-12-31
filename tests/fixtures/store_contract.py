@@ -41,6 +41,7 @@ QUERY_CALLS = {
     "latest_of_chain": lambda store: store.latest_of_chain("local:researcher:longterm", "a"),
     "purge": lambda store: store.purge(["a"]),
     "deactivated": lambda store: store.deactivated("local:researcher:longterm", ["a"]),
+    "tombstoned": lambda store: store.tombstoned("local:researcher:longterm", ["a"]),
     "tombstone": lambda store: mark(store, "a", TombstoneOp.DEACTIVATE),
     "record_judgments": lambda store: judge(store, [("a", "reject")]),
     "judged": lambda store: store.judged("local:researcher:longterm", QUESTION, ["a"]),
@@ -437,6 +438,21 @@ def test_deactivated_stays_inside_the_space(store):
 
 def test_deactivated_of_nothing_is_empty(store):
     assert store.deactivated("local:researcher:longterm", []) == set()
+
+
+def test_tombstoned_reports_any_record_even_after_restore(store):
+    """복원돼 보이는 항목도 기록이 있으면 든다 — ``pending_rejects`` 가 빼는 조건과 같다 (#1238)."""
+    restored = store.append(make_entry(content="복원한 항목"))
+    untouched = store.append(make_entry(content="손대지 않은 항목"))
+    elsewhere = store.append(make_entry(content="다른 space 기록"))
+
+    mark(store, restored.entry_id, TombstoneOp.DEACTIVATE)
+    mark(store, restored.entry_id, TombstoneOp.RESTORE)
+    mark(store, elsewhere.entry_id, TombstoneOp.DEACTIVATE, space="local:writer:longterm")
+
+    ids = [restored.entry_id, untouched.entry_id, elsewhere.entry_id]
+    assert store.tombstoned(restored.space, ids) == {restored.entry_id}
+    assert store.tombstoned(restored.space, []) == set()
 
 
 def test_active_listing_leaves_out_deactivated_entries_and_still_fills_the_limit(store):

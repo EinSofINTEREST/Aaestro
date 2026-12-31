@@ -141,6 +141,7 @@ CODE_BY_METHOD = {
     "spaces": "MEM_004",
     "latest_of_chain": "MEM_004",
     "deactivated": "MEM_004",
+    "tombstoned": "MEM_004",
     "tombstone": "MEM_002",
     "record_judgments": "MEM_002",
     "judged": "MEM_004",

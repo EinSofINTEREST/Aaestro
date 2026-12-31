@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 import httpx
 import pytest
@@ -406,3 +407,81 @@ async def test_path_ids_are_checked_before_sending(entry_id, reason):
     error = response.json()["error"]
     assert (error["code"], error["details"]) == ("VAL_002", {"field": "entry_id", "reason": reason})
     assert sent == []
+
+
+# --- 경로 인코딩 · 사유 옮김 · 토큰 형식 (#1238 리뷰) ----------------------------------
+
+
+@pytest.mark.parametrize("suffix", ["#junk", "?x=1"])
+@pytest.mark.parametrize("op", ["deactivate", "delete"])
+async def test_ids_with_url_delimiters_do_not_touch_another_entry(memory, op, suffix):
+    entry_id = await memory.remember("the port is 9100 for the sidecar")
+    crafted = quote(entry_id + suffix, safe="")
+
+    async with plane(memory.admin()) as api:
+        response = await operate(api, op, crafted, headers=OPERATOR)
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "NF_001"
+    assert memory.store.get(entry_id) is not None
+    assert await memory.visible(entry_id)
+
+
+@pytest.mark.parametrize("entry_id", ["a#b", "a?b", "a%b", "a%2Fb"])
+async def test_path_ids_are_percent_encoded_for_the_service(entry_id):
+    paths: list[bytes] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.raw_path)
+        return httpx.Response(200, json={})
+
+    admin = MemoryAdmin(MEMORY_URL, ADMIN, transport=httpx.MockTransport(handler))
+    async with plane(admin) as api:
+        response = await operate(api, "delete", quote(entry_id, safe=""), headers=OPERATOR)
+
+    assert response.status_code == 200, response.text
+    assert paths == [f"/v1/admin/entries/{quote(entry_id, safe='')}".encode()]
+
+
+async def test_supersedes_stored_entry_reason_is_relayed(memory):
+    old = await memory.remember("the port is 9000 for the sidecar")
+    new = await memory.access.append(
+        "longterm", kind=MemoryKind.FACT, content="the port is 9100", supersedes=old
+    )
+
+    async with plane(memory.admin()) as api:
+        response = await operate(api, "delete", new.entry_id, headers=OPERATOR)
+
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert (error["code"], error["details"]) == ("VAL_002", {"reason": "supersedes_stored_entry"})
+
+
+async def test_unknown_val_002_reasons_are_not_relayed():
+    refusal = {"code": "VAL_002", "message": "m", "details": {"reason": "odd-reason-1238"}}
+    async with plane(_answering(400, refusal)) as api:
+        response = await operate(api, "delete", "a1", headers=OPERATOR)
+
+    error = response.json()["error"]
+    assert (error["code"], error["details"]) == ("VAL_002", {})
+    assert "odd-reason-1238" not in response.text
+
+
+@pytest.mark.parametrize("token", ["tok en-1238", "tök-1238", "tok-1238\n", "tok\x00-1238"])
+async def test_a_token_that_is_not_a_header_value_is_cfg_001(token):
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={})
+
+    admin = MemoryAdmin(MEMORY_URL, token, transport=httpx.MockTransport(handler))
+    async with plane(admin) as api:
+        with capture_logs() as logs:
+            response = await operate(api, "delete", "a1", headers=OPERATOR)
+
+    assert response.status_code == 503
+    error = response.json()["error"]
+    assert (error["code"], error["details"]) == (
+        "CFG_001",
+        {"setting": "AAESTRO_MEMORY_ADMIN_TOKEN"},
+    )
+    assert "1238" not in response.text
+    assert "1238" not in json.dumps(logs, default=str)

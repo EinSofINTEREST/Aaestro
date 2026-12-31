@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Annotated, Any
+from urllib.parse import quote
 
 import httpx
 import structlog
@@ -27,6 +28,7 @@ from aaestro.memory.client import (
     MEMORY_URL_ENV,
     admin_url,
 )
+from aaestro.memory.service import SUPERSEDES_STORED_ENTRY
 from aaestro.orchestrator.bodies import parsed
 from aaestro.runtime.control import NOT_A_SEGMENT, is_path_segment
 
@@ -47,6 +49,9 @@ RELAYED: Mapping[str, tuple[ErrorCategory, str]] = {
     ErrorCode.MEM_004: (ErrorCategory.MEMORY, "memory service failed to read"),
 }
 """옮기는 Memory Service 거절 — 저장소 장애 (``MEM_00x``) 만 retryable 을 보존한다."""
+
+RELAYED_REASONS: frozenset[str] = frozenset({SUPERSEDES_STORED_ENTRY})
+"""옮기는 ``details.reason`` — 받은 사유가 이 집합과 정확히 같을 때만."""
 
 STATUS_OVERRIDES: Mapping[str, int] = {ErrorCode.CFG_001: 503}
 """설정 문제는 운영자 요청의 잘못이 아니다 — 400 이 아니라 503 으로 답한다."""
@@ -101,6 +106,14 @@ class MemoryAdmin:
                 message="memory operator relay is not configured on the control plane",
                 details={"settings": missing},
             )
+        # 헤더에 실을 수 없는 값은 httpx 가 UnicodeEncodeError 로 터뜨린다 — 값 없이 설정 오류로
+        if not _is_header_token(self.token):
+            raise AaestroError(
+                category=ErrorCategory.CONFIG,
+                code=ErrorCode.CFG_001,
+                message="memory operator credential is not a valid bearer token",
+                details={"setting": MEMORY_ADMIN_TOKEN_ENV},
+            )
         url = admin_url(self.url.rstrip("/"), path)
         if body is not None:
             require_encodable(body, message="request body cannot be sent as json")
@@ -124,6 +137,11 @@ class MemoryAdmin:
         raise _refusal(response.status_code, payload)
 
 
+def _is_header_token(token: str | None) -> bool:
+    """출력 가능한 ASCII 만 (공백 · 제어 문자 없음) — Bearer 헤더 값으로 그대로 실린다."""
+    return bool(token) and all("!" <= ch <= "~" for ch in token or "")
+
+
 def _refusal(status_code: int, payload: object) -> AaestroError:
     """Memory Service 의 거절을 닫힌 집합으로 옮긴다 — 받은 message · details 는 버린다."""
     body = payload if isinstance(payload, dict) else {}
@@ -139,10 +157,16 @@ def _refusal(status_code: int, payload: object) -> AaestroError:
     if relayed is None or not isinstance(code, str):
         return _failed(UNREADABLE, retryable=False)
     category, message = relayed
+    details = body.get("details")
+    reason = details.get("reason") if isinstance(details, dict) else None
     return AaestroError(
         category=category,
         code=code,
         message=message,
+        # 운영자가 대응을 바꿔야 하는 사유만 옮긴다 — 닫힌 집합 밖의 글은 버린다
+        details={"reason": reason}
+        if isinstance(reason, str) and reason in RELAYED_REASONS
+        else None,
         # 저장소 장애만 일시 장애일 수 있다 — 검증 · 미존재는 다시 보내도 같다
         retryable=category is ErrorCategory.MEMORY and body.get("retryable") is True,
     )
@@ -210,7 +234,7 @@ def mount_memory_admin(api: APIRouter, admin: MemoryAdmin) -> None:
             admin,
             op=action,
             method="POST",
-            path=f"/v1/admin/entries/{entry_id}/{action}",
+            path=f"/v1/admin/entries/{quote(entry_id, safe='')}/{action}",
             body={"reason": form.reason},
             audit={"entry_id": entry_id},
         )
@@ -240,7 +264,7 @@ def mount_memory_admin(api: APIRouter, admin: MemoryAdmin) -> None:
             admin,
             op="delete",
             method="DELETE",
-            path=f"/v1/admin/entries/{entry_id}",
+            path=f"/v1/admin/entries/{quote(entry_id, safe='')}",
             body=None,
             audit={"entry_id": entry_id},
         )
