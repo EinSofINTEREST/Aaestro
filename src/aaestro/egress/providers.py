@@ -24,25 +24,30 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 import structlog
 from fastapi import APIRouter, FastAPI, Request
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import JSONResponse, Response
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from aaestro.access.client import DecisionSource
 from aaestro.access.model import MAX_CREDENTIAL_CHARS, ResourceKind
-from aaestro.core.errors import AaestroError, ErrorCategory
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.decision import DECISION_PROXY_PREFIX
 from aaestro.decision.providers import jev
 from aaestro.egress.connect import (
     UNKNOWN_IDENTITY,
     Decider,
     EgressMode,
+    Refusal,
     Resolver,
     is_public,
+    refusal,
+    refusal_body,
     resolve,
 )
 from aaestro.egress.mcp import MCP_PREFIX, UpstreamStream
 from aaestro.egress.redact import error_body, redact
 from aaestro.http_auth import AdmitBeforeRouting
-from aaestro.http_errors import ErrorBoundary
+from aaestro.http_errors import ErrorBoundary, unroutable_problem
 from aaestro.observability.metrics import Metrics
 
 log = structlog.get_logger(__name__)
@@ -85,11 +90,13 @@ RETURNED_HEADER_PREFIXES = ("anthropic-ratelimit-", "x-ratelimit-")
 쿠키(upstream 세션)도 여기서 빠진다. 남는 값도 가린다."""
 
 EGRESS_ERROR_CODE_HEADER = "x-aaestro-egress-error-code"
-"""프록시 **자신의** 거절에만 싣는 에러 코드 (``ACC_001`` · ``ACC_002``).
+"""프록시 **자신의** 권한 판정 거절에만 싣는 에러 코드 (``ACC_001`` · ``ACC_002``).
 
 에이전트가 이것으로 프록시의 거절을 provider 실패와 가른다 (#398). 본문의 ``code`` 는 upstream 이
 흉내 낼 수 있지만 이 헤더는 위 허용 목록 밖이라 upstream 에서 오지 않는다. agentd 쪽
 ``EGRESS_ERROR_CODE_HEADER`` 와 같은 이름이어야 한다."""
+_DECISION_REFUSALS = frozenset({(403, ErrorCode.ACC_001), (503, ErrorCode.ACC_002)})
+"""위 헤더를 싣는 거절 (상태, 코드)."""
 
 _BODY_HEADERS = frozenset({"content-type", "content-encoding"})
 """프록시가 다시 쓴 에러 본문에는 맞지 않는 헤더 — JSON 으로 새로 직렬화하고 디코딩한 뒤다."""
@@ -225,7 +232,19 @@ def create_provider_app(
         ErrorBoundary,
         event="unhandled exception in egress provider api",
         message="unhandled error in egress provider api",
+        render=lambda err: _error((500, err)),
     )
+
+    @app.exception_handler(StarletteHTTPException)
+    async def _on_unroutable(request: Request, err: StarletteHTTPException) -> Response:
+        # 틀린 메서드도 typed 로 — 라우트 부재의 404 는 다른 앱과 같이 코드 없는 기본 응답이다
+        problem = unroutable_problem(err)
+        if problem is None:
+            return await http_exception_handler(request, err)
+        return JSONResponse(
+            status_code=err.status_code, content=refusal_body(problem), headers=err.headers
+        )
+
     for router in routers:
         app.include_router(router)
 
@@ -252,7 +271,7 @@ def create_provider_app(
     async def decide(name: str, path: str, request: Request) -> Response:
         upstream = decisions.get(name)
         if upstream is None:
-            return _error(404, "unknown decision provider")
+            return _error(refusal(404, ErrorCode.NF_001, "unknown decision provider"))
         return await _forward(
             upstream, decision_pools[name], path, request,
             access=access, client=client, resolver=resolver, mode=mode,
@@ -262,7 +281,7 @@ def create_provider_app(
     async def forward(provider: str, path: str, request: Request) -> Response:
         upstream = upstreams.get(provider)
         if upstream is None:
-            return _error(404, "unknown provider")
+            return _error(refusal(404, ErrorCode.NF_001, "unknown provider"))
         return await _forward(
             upstream, pools[provider], path, request,
             access=access, client=client, resolver=resolver, mode=mode,
@@ -292,11 +311,11 @@ async def _forward(
     # 같은 401 이라, 응답 차이로 허용 엔드포인트를 열거하지 못한다 (#495)
     credential = _credential(request)
     if not credential:  # 미들웨어 없이 라우터를 쓰는 경우의 다층 방어
-        return _error(401, "agent identity required")
+        return _error(refusal(401, ErrorCode.ACC_001, "agent identity required"))
     verdict = await access.decide(credential, upstream.resource, upstream.target)
-    refusal = _refusal(verdict, upstream, mode)
-    if refusal is not None:
-        return refusal
+    refused = _refusal(verdict, upstream, mode)
+    if refused is not None:
+        return refused
 
     # 판정한 경로를 그대로 보낸다 — 맞춰 본 것과 보내는 것이 다르면 여는 범위를 알 수 없다
     endpoint = path.strip("/")
@@ -308,7 +327,9 @@ async def _forward(
             target=f"{upstream.target}/{path}",
             error_code="ACC_001",
         )
-        return _error(403, "provider endpoint not allowed through the proxy", code="ACC_001")
+        return _error(
+            refusal(403, ErrorCode.ACC_001, "provider endpoint not allowed through the proxy")
+        )
 
     headers = {
         name: value
@@ -319,7 +340,13 @@ async def _forward(
     if base is None:
         log.error("provider plaintext to a public address refused", agent=verdict.agent or "",
                   resource=upstream.resource.value, target=upstream.target)  # fmt: skip
-        return _error(502, "plain http is sent only to an upstream that resolves privately")
+        return _error(
+            refusal(
+                502,
+                ErrorCode.CFG_001,
+                "plain http is sent only to an upstream that resolves privately",
+            )
+        )
     body = await request.body()
     index, resendable = pool.first()
     for attempt in range(2):
@@ -341,7 +368,7 @@ async def _forward(
                 target=upstream.target,
                 exc_info=err,
             )
-            return _error(502, "provider unreachable")
+            return _error(refusal(502, ErrorCode.NET_001, "provider unreachable"))
         if answer.status_code != RATE_LIMITED:
             break
         pool.cool(index, _cooldown_s(answer.headers))
@@ -424,15 +451,15 @@ def _refusal(verdict: Any, upstream: Upstream, mode: EgressMode) -> Response | N
         return None
     if verdict.source is DecisionSource.UNREACHABLE:
         log.warning("provider call undecidable", error_code="ACC_002", **fields)
-        return _error(503, "access registry unreachable", code="ACC_002")
+        return _error(refusal(503, ErrorCode.ACC_002, "access registry unreachable"))
     if verdict.agent is None or verdict.decided_by == UNKNOWN_IDENTITY:
         log.warning("provider call identity refused", **fields)
-        return _error(401, "agent identity refused")
+        return _error(refusal(401, ErrorCode.ACC_001, "agent identity refused"))
     if mode is EgressMode.RECORD:
         log.warning("provider call denied but recorded only", **fields)
         return None
     log.info("provider call denied", error_code="ACC_001", **fields)
-    return _error(403, "provider denied for this agent", code="ACC_001")
+    return _error(refusal(403, ErrorCode.ACC_001, "provider denied for this agent"))
 
 
 def _returned(name: str) -> bool:
@@ -491,19 +518,18 @@ def _require_credential(request: Request) -> None:
 
 
 def _unauthenticated(err: AaestroError) -> Response:
-    # 같은 앱의 다른 무자격 거절과 같은 모양 — 코드 없는 401
-    return _error(401, err.message)
+    # 같은 앱의 다른 무자격 거절과 같은 모양이다
+    return _error((401, err))
 
 
-def _error(status: int, message: str, *, code: str | None = None) -> JSONResponse:
-    # provider SDK 가 읽는 모양({"type":"error","error":{...}})에 aaestro 코드를 더한다
+def _error(refused: Refusal) -> JSONResponse:
+    status, err = refused
+    # 헤더는 권한 판정의 거절에만 — 401 · 404 · 502 에도 실으면 어댑터가 회수로 읽는다 (#1201)
+    decided = (status, err.code) in _DECISION_REFUSALS
     return JSONResponse(
         status_code=status,
-        content={
-            "type": "error",
-            "error": {"type": "permission_error", "message": message, "code": code},
-        },
-        headers={EGRESS_ERROR_CODE_HEADER: code} if code else None,
+        content=refusal_body(err),
+        headers={EGRESS_ERROR_CODE_HEADER: err.code} if decided else None,
     )
 
 

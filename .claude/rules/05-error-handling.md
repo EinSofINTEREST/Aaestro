@@ -152,7 +152,7 @@ async def call_tool(self, name: str, args: dict[str, Any]) -> ToolResult:
 시스템 전반에서 일관된 코드를 사용한다:
 
 ```
-NET_001: Connection refused / DNS 실패
+NET_001: Connection refused / DNS 실패 — 이그레스 프록시의 CONNECT 목적지 해석 · 연결 실패와 provider · 원격 MCP 연결 실패 (HTTP 502, retryable) 포함
 NET_002: Connection timeout
 TO_001:  Task timeout (TaskConfig.timeout_s 초과)
 TO_002:  Tool timeout
@@ -269,6 +269,7 @@ VAL_002: 필드 형식 오류 / 노드 `approval` 선언 위반 (`after` 노드�
          provider) 가 세지 않고 재시도하지 않는다. MCP 는 tool 실패로 모델에 돌아가고 (02 Loop Rules 8),
          결정 쓰임은 unavailable (`reason="error"`) 로 원래 경로로 간다
          사용자의 새 선언 (키 만들기 · 되살리기) 이 선언 수 상한을 넘는 것도 이 코드다 (`details`: `kind` · `count` · `limit`, #1109)
+         이그레스 프록시가 거절한 형식이 틀린 요청 (HTTP 400) · 틀린 메서드 · CONNECT 가 아닌 요청 (405) · 너무 큰 헤더 (431) 도 이 코드다
 
 NF_001: 대상 리소스 미존재 (run, 에이전트 등). 어떤 라우트에도 맞지 않는 경로의 404 는 NF_001 이
         아니다 — 코드 없는 기본 응답 그대로다 ("그 표면이 없다", UI · CLI · runtime 이 이것으로 가른다).
@@ -277,6 +278,7 @@ NF_001: 대상 리소스 미존재 (run, 에이전트 등). 어떤 라우트에�
         (`http_errors.unroutable_problem`, #462). 셋 다 자격이 있는 호출자만 본다 — 자격이 없으면
         라우팅 전에 401 이다. 단 Memory Service 는 예외다 — 라우트 매칭이 신원보다 먼저라 무인증 호출자도
         404 · 405 를 본다 (09 Access Enforcement 7)
+        이그레스 프록시의 모르는 provider · 원격 MCP 서버 · MCP 세션 404 도 이 코드다
 
 ART_001: Artifact 스코프 미선언 / 접근 거부 — `artifact_read` 가 전달 원문 스코프 밖의 ref 나 원문 저장소가 없는 에이전트에서 거절하는 경우 포함
 ART_002: Artifact quota 초과 — 저장 거부
@@ -285,11 +287,12 @@ STOR_001: Checkpoint 저장 실패
 STOR_002: Checkpoint 복원 실패
 STOR_003: Registry 저장소 오류 — sqlite 저장소 (권한 · 재료 · 빌드 · 배포 · run) 는 모든 공개 메서드의 sqlite 오류를 이 코드로 바꾸고 (원인 체인 보존), 잠금류 (busy · locked) 일시 장애만 retryable 로 가른다
 
-CFG_001: 설정 파싱/검증 실패
+CFG_001: 설정 파싱/검증 실패 — 이그레스 프록시의 평문 http 거절 · 원격 MCP 서버의 프록시 자격 되비침 (HTTP 502) 포함
 CFG_002: 그룹 정의 오류 / 스코프 해석 실패 (secrets 미해석 포함)
 
 ACC_001: 권한 판정 거부 — 이그레스 목적지·원격 MCP 도구·모델 provider·결정 provider (category: forbidden, HTTP 403).
          메모리와 A2A 거부는 각 도메인 코드(MEM_001, A2A_004)를 쓴다
+         이그레스 프록시의 신원 없음 · 신원 거절은 HTTP 401 (provider 창구 · 원격 MCP) · 407 (CONNECT) 이다
          배포 검증의 외부 접속 미승인 (`details.kind: external_access_pending` — 사용자 에이전트의 egress 호스트 ·
          원격 MCP · sidecar 대상을 운영자가 지금 지문으로 승인하지 않음, #1108) 도 이 코드다
          운영자 키 자격 없는 사용자 deployer 의 배포 (`details.reason: operator_key_not_allowed` — 최종 모델이
@@ -305,6 +308,13 @@ CHAN_001: 채널 허용 목록 (`spec.users.allow`) 밖 사용자의 메시지, 
 CHAN_002: 메신저 플랫폼 rate limited — Slack · Telegram API 의 HTTP 429 (category: rate_limit, retryable).
           회신 전송 (send) 은 재시도하지 않는다 (05 Retry Rules 5). 채널 run 결과 전달 (#1081) 은 at-most-once 다 —
           보내기 전에 `sending` 을 기록하고, 플랫폼이 받지 않은 것이 확실한 실패 (429 · 연결 전 오류) 만 다음 주기에 재전송한다
+
+LOGIN_001: 로그인의 이름 · 비밀번호 틀림 — 모르는 이름도 같은 응답 (category: forbidden, HTTP 401)
+LOGIN_002: 로그인 · 가입 횟수 제한 — 동시 해시 상한 (`details.kind: busy`) · 이름별 잠금 (`throttled`),
+           `Retry-After` 를 싣는다 (category: rate_limit, retryable, HTTP 429)
+LOGIN_003: 초대 코드 거절 — 없거나 쓰였거나 만료된 코드를 가르지 않는다 (category: forbidden, HTTP 401)
+LOGIN_004: 가입 이름 중복 (category: validation, HTTP 409)
+LOGIN_005: 가입 계정 수 상한 (category: forbidden, HTTP 403)
 
 INTERNAL_001: 예상치 못한 내부 오류 — 최상위 boundary 가 변환 (응답 시작 전만 — 시작 뒤 예외는 이 코드가 아니다)
 ```

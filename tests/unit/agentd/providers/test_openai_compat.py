@@ -742,7 +742,15 @@ async def test_run_context_overflow_raises_llm_002_and_is_not_retryable(error):
         pytest.param(httpx.Response(400, text="bad request"), id="400-not-json"),
         pytest.param(httpx.Response(400, json=["unexpected"]), id="400-not-an-object"),
         pytest.param(failure(401, {"message": "Incorrect API key provided"}), id="401"),
-        pytest.param(failure(403, {"message": "denied", "code": "ACC_001"}), id="403-proxy"),
+        pytest.param(
+            failure(
+                403,
+                AaestroError(ErrorCategory.FORBIDDEN, ErrorCode.ACC_001, "denied")
+                .payload()
+                .model_dump(mode="json"),
+            ),
+            id="403-proxy",
+        ),
         pytest.param(failure(404, {"message": "model not found"}), id="404"),
         pytest.param(
             failure(413, {"code": "context_length_exceeded"}), id="overflow-code-outside-400"

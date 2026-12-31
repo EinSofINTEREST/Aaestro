@@ -358,9 +358,11 @@ def build_deployment(
         _refuse_run_scope(catalog, root)
     manifests = agents.items
     groups = groups_found.items
-    loader = MemorysetLoader(ModuleRegistry.under(root))
+    # 설정 registry.roots 를 따른다 — 임베딩 정책과 정리 대상이 같은 레지스트리 · loader 를 쓴다
+    registry = ModuleRegistry(catalog.roots)
+    memorysets = MemorysetLoader(registry)
 
-    embedding, chunk = _embedding_source(manifests, groups, loader)
+    embedding, chunk = _embedding_source(manifests, groups, memorysets)
     indexer = build_index_registry(embedding, metrics=metrics)
 
     service = MemoryService(store=create_store(config.memory), metrics=metrics)
@@ -372,13 +374,10 @@ def build_deployment(
     targets: tuple[CurationTarget, ...] = ()
     decision: DecisionClient | None = None
     if config.memory.curation.mode != "off":
-        # 설정 registry.roots 를 따른다 — 정리 대상의 memoryset · 질문을 같은 레지스트리에서 읽는다
-        registry = ModuleRegistry(catalog.roots)
         decisionsets = DecisionsetLoader(registry)
         provider = config.memory.curation.provider
         locales = config.decision.providers[provider].locales if provider else None
-        curated = MemorysetLoader(registry)
-        targets = _curation_targets(manifests, groups, curated, decisionsets, locales)
+        targets = _curation_targets(manifests, groups, memorysets, decisionsets, locales)
         decision = _curation_decision(config, metrics, os.environ if environ is None else environ)
 
     if access is not None:

@@ -18,10 +18,10 @@ import ipaddress
 import json
 import socket
 import time
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 import structlog
 
@@ -34,7 +34,7 @@ from aaestro.access.model import (
     ask_summary,
     target_is_valid,
 )
-from aaestro.core.errors import AaestroError
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 
 if TYPE_CHECKING:
     from aaestro.access.client import AskOutcome, Verdict
@@ -85,8 +85,34 @@ class Decider(Protocol):
     async def await_decision(self, pending_id: str) -> AskOutcome: ...
 
 
-Refusal = tuple[int, str, str | None]
-"""거절 응답 — (상태 코드, 메시지, aaestro 코드)."""
+Refusal = tuple[int, AaestroError]
+"""거절 응답 — (상태 코드, typed 에러). 세 창구 (CONNECT · provider · MCP) 가 같은 값을 쓴다."""
+
+_REFUSED_AS: Mapping[ErrorCode, tuple[ErrorCategory, bool]] = {
+    ErrorCode.ACC_001: (ErrorCategory.FORBIDDEN, False),
+    ErrorCode.ACC_002: (ErrorCategory.NETWORK, True),
+    ErrorCode.VAL_002: (ErrorCategory.VALIDATION, False),
+    ErrorCode.NF_001: (ErrorCategory.NOT_FOUND, False),
+    ErrorCode.NET_001: (ErrorCategory.NETWORK, True),
+    ErrorCode.CFG_001: (ErrorCategory.CONFIG, False),
+}
+"""프록시가 스스로 내는 코드 → (카테고리, retryable)."""
+
+
+def refusal(status: int, code: ErrorCode, message: str) -> Refusal:
+    """One of the proxy's own refusals — the code decides category and retryability (#1201)."""
+    category, retryable = _REFUSED_AS[code]
+    return status, AaestroError(category, code, message, retryable=retryable)
+
+
+def relayed(status: int, err: AaestroError, message: str) -> Refusal:
+    """A refusal that keeps another error's code — ``details`` 는 값이 섞일 수 있어 버린다."""
+    return status, AaestroError(err.category, err.code, message, retryable=err.retryable)
+
+
+def refusal_body(err: AaestroError) -> dict[str, Any]:
+    """The body of every refusal the proxy itself answers."""
+    return {"error": err.payload().model_dump(mode="json")}
 
 
 async def hold(
@@ -123,7 +149,7 @@ async def hold(
         )
     except AaestroError as err:
         log.warning("access ask not held", error_code=err.code, **fields)
-        return 503, "access registry could not hold the call", err.code
+        return relayed(503, err, "access registry could not hold the call")
     if status is AskStatus.APPROVED:
         # 승인 기억 — 레지스트리가 감사 기록을 남겼다
         log.info("access ask remembered", pending_id=pending_id, **fields)
@@ -143,7 +169,7 @@ async def hold(
         message = f"{kind.value} denied by an operator: {target}"
     if outcome.reason:
         message += f" (reason: {outcome.reason})"
-    return 403, message, "ACC_001"
+    return refusal(403, ErrorCode.ACC_001, message)
 
 
 Resolver = Callable[[str, int], Awaitable[list[str]]]
@@ -200,27 +226,27 @@ class ConnectProxy:
         try:
             head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), HEADER_TIMEOUT_S)
         except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, TimeoutError):
-            await _respond(writer, 400, "malformed proxy request")
+            await _respond(writer, refusal(400, ErrorCode.VAL_002, "malformed proxy request"))
             return
         if len(head) > MAX_HEADER_BYTES:
-            await _respond(writer, 431, "request headers too large")
+            await _respond(writer, refusal(431, ErrorCode.VAL_002, "request headers too large"))
             return
         method, authority, headers = _parse(head)
         if method != "CONNECT":
             # 평문 HTTP 전달은 하지 않는다 — 판정은 CONNECT 목적지와 종단하는 provider 로만 (D3)
-            await _respond(writer, 405, "only CONNECT is proxied")
+            await _respond(writer, refusal(405, ErrorCode.VAL_002, "only CONNECT is proxied"))
             return
         try:
             host, port = _split_authority(authority)
         except ValueError:
-            await _respond(writer, 400, "invalid CONNECT authority", code="VAL_002")
+            await _respond(writer, refusal(400, ErrorCode.VAL_002, "invalid CONNECT authority"))
             return
         if not target_is_valid(egress_target(host, port)):
             # 레지스트리가 400 으로 거절할 대상 — 묻지 않고 거절한다. 값은 싣지 않는다 (#790)
             log.warning(
                 "egress target malformed", resource=ResourceKind.EGRESS.value, error_code="VAL_002"
             )
-            await _respond(writer, 400, "invalid CONNECT authority", code="VAL_002")
+            await _respond(writer, refusal(400, ErrorCode.VAL_002, "invalid CONNECT authority"))
             return
         if _is_reserved(host):
             log.warning(
@@ -230,11 +256,15 @@ class ConnectProxy:
                 target=egress_target(host, port),
                 error_code="ACC_001",
             )
-            await _respond(writer, 403, "destination is a reserved name", code="ACC_001")
+            await _respond(
+                writer, refusal(403, ErrorCode.ACC_001, "destination is a reserved name")
+            )
             return
         credential = _credential(headers)
         if not credential:
-            await _respond(writer, 407, "proxy identity required", challenge=True)
+            await _respond(
+                writer, refusal(407, ErrorCode.ACC_001, "proxy identity required"), challenge=True
+            )
             return
 
         target = egress_target(host, port)
@@ -286,7 +316,7 @@ class ConnectProxy:
                 task.cancel()
             await asyncio.gather(holding, watching, return_exceptions=True)
         if refused is not None:
-            await _respond(writer, refused[0], refused[1], code=refused[2])
+            await _respond(writer, refused)
             return None
         return bytes(early)
 
@@ -304,17 +334,19 @@ class ConnectProxy:
             return True
         if verdict.source is DecisionSource.UNREACHABLE:
             log.warning("egress undecidable", error_code="ACC_002", **fields)
-            await _respond(writer, 503, "access registry unreachable", code="ACC_002")
+            await _respond(writer, refusal(503, ErrorCode.ACC_002, "access registry unreachable"))
             return False
         if verdict.agent is None or verdict.decided_by == UNKNOWN_IDENTITY:
             log.warning("egress identity refused", **fields)
-            await _respond(writer, 407, "proxy identity refused", challenge=True)
+            await _respond(
+                writer, refusal(407, ErrorCode.ACC_001, "proxy identity refused"), challenge=True
+            )
             return False
         if self.mode is EgressMode.RECORD:
             log.warning("egress denied but recorded only", mode_egress="record", **fields)
             return True
         log.info("egress denied", error_code="ACC_001", **fields)
-        await _respond(writer, 403, "egress destination denied", code="ACC_001")
+        await _respond(writer, refusal(403, ErrorCode.ACC_001, "egress destination denied"))
         return False
 
     async def _tunnel(
@@ -331,7 +363,7 @@ class ConnectProxy:
         try:
             addresses = await asyncio.wait_for(self.resolver(host, port), self.connect_timeout_s)
         except (OSError, TimeoutError):
-            await _respond(writer, 502, "destination did not resolve")
+            await _respond(writer, refusal(502, ErrorCode.NET_001, "destination did not resolve"))
             return
         chosen = self._reachable(addresses, target)
         if chosen is None:
@@ -342,14 +374,16 @@ class ConnectProxy:
                 target=target,
                 error_code="ACC_001",
             )
-            await _respond(writer, 403, "destination resolves to a private address", code="ACC_001")
+            await _respond(
+                writer, refusal(403, ErrorCode.ACC_001, "destination resolves to a private address")
+            )
             return
         try:
             upstream_reader, upstream_writer = await asyncio.wait_for(
                 self.opener(chosen, port), self.connect_timeout_s
             )
         except (OSError, TimeoutError):
-            await _respond(writer, 502, "destination unreachable")
+            await _respond(writer, refusal(502, ErrorCode.NET_001, "destination unreachable"))
             return
         writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         await writer.drain()
@@ -415,14 +449,10 @@ def _presented(headers: dict[str, str]) -> str:
 
 
 async def _respond(
-    writer: asyncio.StreamWriter,
-    status: int,
-    message: str,
-    *,
-    code: str | None = None,
-    challenge: bool = False,
+    writer: asyncio.StreamWriter, refused: Refusal, *, challenge: bool = False
 ) -> None:
-    body = json.dumps({"error": {"code": code, "message": message}}).encode()
+    status, err = refused
+    body = json.dumps(refusal_body(err)).encode()
     reason = {400: "Bad Request", 403: "Forbidden", 405: "Method Not Allowed",
               407: "Proxy Authentication Required", 431: "Request Header Fields Too Large",
               502: "Bad Gateway", 503: "Service Unavailable"}.get(status, "Error")  # fmt: skip
@@ -448,4 +478,15 @@ async def _pipe(source: asyncio.StreamReader, sink: asyncio.StreamWriter) -> Non
                 sink.write_eof()
 
 
-__all__ = ["ConnectProxy", "Decider", "EgressMode", "Refusal", "hold", "is_public", "resolve"]
+__all__ = [
+    "ConnectProxy",
+    "Decider",
+    "EgressMode",
+    "Refusal",
+    "hold",
+    "is_public",
+    "refusal",
+    "refusal_body",
+    "relayed",
+    "resolve",
+]
