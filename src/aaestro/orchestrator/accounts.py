@@ -26,7 +26,7 @@ from typing import Any
 import structlog
 
 from aaestro.config import UserLimits
-from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, raise_detached
 from aaestro.core.sqlite import sqlite_transient
 from aaestro.orchestrator.owners import OPERATOR
 
@@ -470,13 +470,12 @@ class SqliteAccountStore:
 
         한 번 읽은 조정 값에서 실제 상한을 낸다 — 두 번 읽으면 그 사이의 PUT 이 섞인다.
         """
-        limits = None
-        # except 밖에서 올린다 — pydantic 원인은 행의 값을 싣는다
-        with contextlib.suppress(ValueError):
-            limits = UserLimits.model_validate(
+        try:
+            return UserLimits.model_validate(
                 {**self.default_limits.model_dump(), **overrides}, strict=True
             )
-        return self._column(limits, UserLimits, _LIMITS_ROW)
+        except ValueError:
+            raise_detached(self._undecodable(_LIMITS_ROW))
 
     def _limits_row(self, name: str) -> tuple[Any, Any] | None:
         with self._reading() as conn:
@@ -486,11 +485,10 @@ class SqliteAccountStore:
         return row
 
     def _overrides(self, raw: object) -> dict[str, Any]:
-        overrides = None
-        if isinstance(raw, str):
-            # 깊은 중첩은 RecursionError 다
-            with contextlib.suppress(ValueError, RecursionError):
-                overrides = json.loads(raw)
+        try:
+            overrides = json.loads(self._column(raw, str, _LIMITS_ROW))
+        except (ValueError, RecursionError):  # 깊은 중첩은 RecursionError 다
+            raise_detached(self._undecodable(_LIMITS_ROW))
         return self._column(overrides, dict, _LIMITS_ROW)
 
     def operator_key_allowed(self, name: str) -> bool:
