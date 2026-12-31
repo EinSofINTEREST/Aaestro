@@ -453,7 +453,7 @@ def reindex_space(base_url: str, space: str, *, token: str) -> dict[str, Any]:
             details={"field": "space"},
         )
     base = base_url.rstrip("/")
-    url = _reindex_url(base)
+    url = admin_url(base, "/v1/admin/reindex")
     try:
         response = httpx.post(
             url,
@@ -507,8 +507,12 @@ NO_ROUTE = "no_route"
 """
 
 
-def _reindex_url(base: str) -> str:
-    """재인덱싱 라우트 URL — 평범한 http(s) URL 이 아니면 ``CFG_001`` (받은 값은 싣지 않는다)."""
+def admin_url(base: str, path: str) -> str:
+    """Operator route URL under the Memory Service base — ``CFG_001`` unless a plain http(s) URL.
+
+    관리 라우트 URL — 평범한 http(s) URL 이 아니면 ``CFG_001`` (받은 값은 싣지 않는다).
+    운영자 CLI 의 재인덱싱과 control plane 의 중계 (#1238) 가 같은 검사를 쓴다.
+    """
     try:
         parsed = httpx.URL(base)
     # 메시지가 입력 URL 을 되비추므로 체인을 끊는다 (decision provider 의 base_url 과 같은 결)
@@ -524,7 +528,7 @@ def _reindex_url(base: str) -> str:
         or "#" in base
     ):
         raise _bad_memory_url()
-    return f"{base}/v1/admin/reindex"
+    return f"{base}{path}"
 
 
 def _bad_memory_url() -> AaestroError:
@@ -543,6 +547,7 @@ __all__ = [
     "MEMORY_TOKENS_PATH_ENV",
     "MEMORY_TOKEN_ENV",
     "MEMORY_URL_ENV",
+    "admin_url",
     "HttpMemoryAccess",
     "reindex_space",
 ]
