@@ -249,7 +249,7 @@ def _start(metrics: Metrics) -> None:
             channel_token=orchestrator.channel_token,
             direct=direct,
             tasks=None if deployments is None else ReplicaTasks(deployments.launcher),
-            logins=_logins(orchestrator),
+            logins=_logins(orchestrator, metrics=metrics),
             agent_base_image=config.runtime.agent_base_image,
             sessions=sessions,
         ),
@@ -257,7 +257,7 @@ def _start(metrics: Metrics) -> None:
     )
 
 
-def _logins(orchestrator: OrchestratorConfig) -> Logins | None:
+def _logins(orchestrator: OrchestratorConfig, *, metrics: Metrics) -> Logins | None:
     """웹 UI 로그인 계정 (#1101) — 설정이 없으면 끈다. 파일 규칙 위반은 기동 `CFG_001`."""
     if orchestrator.login_users_file is None:
         return None
@@ -273,6 +273,7 @@ def _logins(orchestrator: OrchestratorConfig) -> Logins | None:
         signup_max_accounts=orchestrator.signup_max_accounts
         if orchestrator.signup_enabled
         else None,
+        metrics=metrics,
     )
 
 

@@ -727,6 +727,30 @@ def cmd_state_artifacts_prune(args: argparse.Namespace) -> int:
     return EXIT_FAILED if result.failed or delivered.failed else EXIT_OK
 
 
+def cmd_feedback_prune(args: argparse.Namespace) -> int:
+    """Delete run feedback records (and their ratings) past ``expires_at``.
+
+    보존 기간이 지난 run 피드백과 평가를 지웁니다. 끝나지 않은 run 의 기록은 남기고, run 저장소를
+    읽지 못하면 (끝났는지 모르므로) 아무것도 지우지 않고 실패합니다.
+    """
+    from aaestro.orchestrator.feedback import SqliteFeedbackStore
+    from aaestro.orchestrator.runstore import SqliteRunStore
+
+    orchestrator = orchestrator_config(args)
+    if orchestrator.run_store is None:
+        raise AaestroError(
+            category=ErrorCategory.CONFIG,
+            code=ErrorCode.CFG_001,
+            message="cannot tell which runs are live without orchestrator.run_store",
+        )
+    # 읽기 전용으로 먼저 읽는다 — 피드백 저장소를 먼저 열면 없는 파일을 새로 만든다
+    run_store = SqliteRunStore(path=orchestrator.run_store, read_only=True)
+    keep = {record.run_id for record in run_store.list() if record.unfinished}
+    deleted = SqliteFeedbackStore(path=orchestrator.run_store).purge(time.time(), keep)
+    emit({"deleted": deleted}, as_json=args.json)
+    return EXIT_OK
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     """Submit a mission run and wait for it to finish.
 
@@ -2185,6 +2209,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_state_artifacts(prune, with_config=True)
     prune.set_defaults(handler=cmd_state_artifacts_prune)
+
+    feedback_prune = subcommands.add_parser(
+        "feedback-prune",
+        help="delete run feedback records older than their retention period",
+    )
+    feedback_prune.add_argument("--env", default=None, dest="environment")
+    feedback_prune.add_argument("--config-dir", default=DEFAULT_CONFIG_DIR, dest="config_dir")
+    feedback_prune.set_defaults(handler=cmd_feedback_prune)
 
     memory_reindex = subcommands.add_parser(
         "memory-reindex",

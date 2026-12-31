@@ -203,33 +203,59 @@ class SqliteAccountStore:
             raise ValueError("unknown account status")
         bump = 1 if status == INACTIVE else 0
         with self._transaction() as conn:
-            changed = conn.execute(
-                "UPDATE accounts SET status = ?, session_epoch = session_epoch + ? WHERE name = ?",
-                (status, bump, name),
-            ).rowcount
-            if changed == 0:
-                return None
             row = conn.execute(
                 "SELECT session_epoch FROM accounts WHERE name = ?", (name,)
             ).fetchone()
-        return int(row[0])
+            if row is None:
+                return None
+            # 갱신 전에 본다 — SQLite 의 덧셈은 글 · blob 세대를 정수로 바꿔 손상이 가려진다
+            epoch = self._column(row[0], int)
+            conn.execute(
+                "UPDATE accounts SET status = ?, session_epoch = session_epoch + ? WHERE name = ?",
+                (status, bump, name),
+            )
+        return epoch + bump
 
     def session_epoch(self, name: str) -> int | None:
         """The session generation of an active account, or None when inactive or missing."""
         with self._reading() as conn:
             row = conn.execute(
-                "SELECT session_epoch FROM accounts WHERE name = ? AND status = ?", (name, ACTIVE)
+                "SELECT status, session_epoch FROM accounts WHERE name = ?", (name,)
             ).fetchone()
-        return None if row is None else int(row[0])
+        return self._column(row[1], int) if self._is_active(row) else None
 
     def credentials(self, name: str) -> tuple[str, int] | None:
         """The stored hash and session generation of an active account, or None."""
         with self._reading() as conn:
             row = conn.execute(
-                "SELECT password_hash, session_epoch FROM accounts WHERE name = ? AND status = ?",
-                (name, ACTIVE),
+                "SELECT status, password_hash, session_epoch FROM accounts WHERE name = ?", (name,)
             ).fetchone()
-        return None if row is None else (str(row[0]), int(row[1]))
+        if not self._is_active(row):
+            return None
+        return self._column(row[1], str), self._column(row[2], int)
+
+    def _is_active(self, row: tuple[Any, ...] | None) -> bool:
+        """첫 열이 status — 둘 밖의 값은 비활성이 아니라 손상이다 (SQL 로 거르면 신호가 없다)."""
+        if row is None or row[0] == INACTIVE:
+            return False
+        if row[0] != ACTIVE:
+            raise self._undecodable()
+        return True
+
+    def _column[T](self, value: object, kind: type[T]) -> T:
+        """계정 행의 값 — 타입이 다르면 저장소 읽기 실패다. 변환하지 않는다."""
+        if not isinstance(value, kind):
+            raise self._undecodable()
+        return value
+
+    def _undecodable(self) -> AaestroError:
+        # 행의 값은 싣지 않는다
+        return AaestroError(
+            category=ErrorCategory.STORAGE,
+            code=ErrorCode.STOR_003,
+            message="account row could not be decoded",
+            details={"path": str(self.path)},
+        )
 
     def count(self) -> int:
         with self._reading() as conn:

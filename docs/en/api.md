@@ -124,8 +124,14 @@ routes below do not exist — they answer like any other unknown path — and no
 | `POST /v1/logout` | none (header `X-Aaestro-Request: 1`) | `204`; forgets the session and expires the cookie |
 | `POST /v1/signup` | none (header `X-Aaestro-Request: 1`) | only when signup is on (below); body `{"code", "username", "password"}`; `204` with the same `Set-Cookie` as login, for a `user` session |
 
-- A wrong password and an unknown name get the same `401` `LOGIN_001` (`invalid username or password`),
-  and both pay for one scrypt hash.
+- A wrong password and an unknown name get the same `401` `LOGIN_001` (`invalid username or password`).
+  Every attempt with a wrong password does the same work in the same order, whatever the name: with
+  an account store, a hash, a store read and another hash; without one, a single hash.
+- While the account store cannot be read, a failed login is that same `401` for every name (a
+  signed-up account gets it even with the right password); accounts in the account file still log in
+  with the right password. Operators learn of the failure from the WARN log `account store failed` and the metric
+  `aaestro_login_store_failures_total`. A single damaged account row (session generation or
+  password hash of the wrong type, or an unknown status) does the same for that name only.
 - Failures are counted per submitted name, known or not, so the answers never tell an account
   from a non-account. After five failures for a name within 15 minutes, that name gets `429` `LOGIN_002` with
   `Retry-After: 900` until the 15 minutes are over. An attempt is counted as a failure before its
@@ -139,7 +145,7 @@ routes below do not exist — they answer like any other unknown path — and no
   A ledger that stays full after clearing expired names also answers a new name — known or
   unknown — with this busy `429`, and does not record it. The busy answer does not depend on the
   name, so it tells nothing about accounts. Limit left: 4096 different names failing once each
-  (4096 hashes) fill the ledger and keep new names busy for up to 15 minutes; names already in the
+  (4096 attempts) fill the ledger and keep new names busy for up to 15 minutes; names already in the
   ledger, locked accounts included, are not affected.
 - The password is at most 1024 characters and the name at most 256 (`VAL_002` beyond);
   `aaestro login-hash` refuses the same over-long password.
@@ -182,7 +188,8 @@ paths, `POST /v1/signup` when it is on) stay open to everyone, as before. Login 
   name already taken — in the store or in the account file — is `409` `LOGIN_004`, checked only after the code is valid, so a caller without a code cannot learn operator
   names; more than `orchestrator.signup_max_accounts` (default 100) accounts is `403`
   `LOGIN_005`. A refused signup does not spend the code; of two signups
-  with the same code only one succeeds.
+  with the same code only one succeeds. When the account store fails during signup the answer is
+  `500`, or `503` if the failure is temporary, with `STOR_003`, and it carries no file path.
 - The name follows the account-file rule (`[a-z0-9_.-]{1,64}`) except that `.` and `..` are refused
   (they become a path segment of the account routes), the password is 12 to 1024
   characters, the code at most 128; anything else is `VAL_002`. Signup shares login's guards: the
@@ -218,7 +225,8 @@ other absent route.
   `operator` sessions and the token are not affected.
 - A deactivated account still counts toward `signup_max_accounts` and keeps its name. Both
   transitions answer `200` even when the status does not change; a name not in the store — an
-  operator in the account file included — is `NF_001`.
+  operator in the account file included — is `NF_001`. A row with a damaged session generation
+  answers `500` `STOR_003` and nothing changes — fix that row in the account store file.
 - Deactivating does not drain runs or tear down deployments; what the user submitted stays
   (cleanup is #1115).
 - Logs: `invite issued` and `invite revoked` carry the invite `id`, `account status changed` carries
@@ -1552,11 +1560,12 @@ empty).
 
 | Status | Code | When |
 |---|---|---|
-| `404` | `NF_001` | There is no record: the run is unknown, or its graph did not declare `feedback` when it started (for a rating: or did not declare `human_rating`). |
+| `404` | `NF_001` | There is no record: the run is unknown, the record was pruned by `aaestro feedback-prune`, or its graph did not declare `feedback` when it started (for a rating: or did not declare `human_rating`). |
 | `400` | `VAL_002` | The body is malformed or has an unknown key, `rating` is not `up` or `down`, `by` breaks its rule, or `comment` is too long or has control characters. The received value is not echoed. |
 
-The audit log line `run feedback rating recorded` carries `run_id`, `graph`, `rating` and `comment_chars`. Purging
-records past `retention_days` and channel ratings are not part of this route set yet.
+The audit log line `run feedback rating recorded` carries `run_id`, `graph`, `rating` and `comment_chars`. Records past
+`retention_days` are deleted by [`aaestro feedback-prune`](modules.md#feedback-collection), not by these routes; channel
+ratings are not part of this route set yet.
 
 ### `POST /v1/runs/{run_id}/steer`
 
