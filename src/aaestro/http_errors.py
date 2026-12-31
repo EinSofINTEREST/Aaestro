@@ -51,6 +51,12 @@ CODE_STATUS: Mapping[str, int] = {
     ErrorCode.RT_012: HTTPStatus.CONFLICT,
     # 보류는 이미 결정됐거나 만료됐다 — 운영자가 목록을 다시 보면 해소된다 (#1072)
     ErrorCode.ACC_004: HTTPStatus.CONFLICT,
+    # 로그인 · 가입 거절 (#1201) — 카테고리 기본 (403 · 400 · 503) 과 다르다
+    ErrorCode.LOGIN_001: HTTPStatus.UNAUTHORIZED,
+    ErrorCode.LOGIN_002: HTTPStatus.TOO_MANY_REQUESTS,
+    ErrorCode.LOGIN_003: HTTPStatus.UNAUTHORIZED,
+    ErrorCode.LOGIN_004: HTTPStatus.CONFLICT,
+    ErrorCode.LOGIN_005: HTTPStatus.FORBIDDEN,
 }
 """코드 하나가 카테고리보다 정확한 경우 — 카테고리보다 먼저 본다."""
 

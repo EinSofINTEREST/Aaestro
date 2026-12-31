@@ -132,12 +132,11 @@ const forgetToken = () => {
   clearAccess();
 };
 
-const LOGIN_BUSY = "login busy, retry shortly";
 const loginRefusal = (err) => {
-  const status = err instanceof ApiError ? err.status : null;
-  if (status === 401) return "아이디 또는 비밀번호가 틀렸습니다";
-  // 서버 detail 로 가른다 — 동시 해시 상한 · 장부 가득 참은 곧 풀리고, 이름별 잠금은 15분이다
-  if (status === 429) return err.detail === LOGIN_BUSY ? "로그인 요청이 몰렸습니다 — 잠시 뒤 다시 시도하세요" : "로그인 시도가 너무 많습니다 — 15분 뒤 다시 시도하세요";
+  const code = err instanceof ApiError ? err.code : null;
+  if (code === "LOGIN_001") return "아이디 또는 비밀번호가 틀렸습니다";
+  // 동시 해시 상한 · 장부 가득 참 (busy) 은 곧 풀리고, 이름별 잠금은 15분이다
+  if (code === "LOGIN_002") return err.details.kind === "busy" ? "로그인 요청이 몰렸습니다 — 잠시 뒤 다시 시도하세요" : "로그인 시도가 너무 많습니다 — 15분 뒤 다시 시도하세요";
   // fetch · JSON 해석 실패, 5xx, 400 (요청 헤더 · 본문 거절) — 비밀번호 탓이 아니다
   return "로그인 서버에 연결하지 못했습니다 — 잠시 뒤 다시 시도하세요";
 };
@@ -161,13 +160,13 @@ $("#login").addEventListener("submit", async (event) => {
 });
 
 const signupRefusal = (err) => {
-  const code = err instanceof ApiError ? err.status : null;
+  const code = err instanceof ApiError ? err.code : null;
   // 모르는 · 쓴 · 만료된 코드는 서버가 가르지 않는다 (한 응답)
-  if (code === 401) return "초대 코드가 맞지 않습니다 — 없거나 이미 쓰였거나 만료된 코드입니다";
-  if (code === 409) return "이미 쓰이는 아이디입니다 — 다른 아이디를 고르세요";
-  if (code === 403) return "가입할 수 있는 계정 수가 다 찼습니다 — 운영자에게 문의하세요";
-  if (code === 429) return loginRefusal(err);
-  if (code === 400) return "형식이 맞지 않습니다 — 아이디는 소문자 · 숫자 · _ . - 1~64자 (. · .. 제외), 비밀번호는 12~1024자";
+  if (code === "LOGIN_003") return "초대 코드가 맞지 않습니다 — 없거나 이미 쓰였거나 만료된 코드입니다";
+  if (code === "LOGIN_004") return "이미 쓰이는 아이디입니다 — 다른 아이디를 고르세요";
+  if (code === "LOGIN_005") return "가입할 수 있는 계정 수가 다 찼습니다 — 운영자에게 문의하세요";
+  if (code === "LOGIN_002") return loginRefusal(err);
+  if (code?.startsWith("VAL_")) return "형식이 맞지 않습니다 — 아이디는 소문자 · 숫자 · _ . - 1~64자 (. · .. 제외), 비밀번호는 12~1024자";
   return "가입 서버에 연결하지 못했습니다 — 잠시 뒤 다시 시도하세요";
 };
 

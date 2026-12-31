@@ -30,6 +30,7 @@ from aaestro.orchestrator.login import (
 )
 from aaestro.orchestrator.runstore import InMemoryRunStore
 from tests.fixtures.error_chain import chain_text
+from tests.fixtures.refusals import refusal
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -217,6 +218,8 @@ async def test_wrong_password_and_unknown_name_get_the_same_401(logins):
     assert wrong.content == unknown.content
     assert dict(wrong.headers) == dict(unknown.headers)
     assert SESSION_COOKIE not in wrong.cookies
+    assert wrong.json() == refusal("forbidden", "LOGIN_001", "invalid username or password")
+    assert not any(sent in unknown.text for sent in ("ghost", PASSWORD))
 
 
 async def test_no_cookie_expired_and_logged_out_sessions_are_401(logins, clock):
@@ -362,13 +365,14 @@ async def test_busy_and_locked_answers_differ_over_http(logins, monkeypatch):
 
     assert busy.status_code == locked.status_code == 429
     assert (busy.json(), busy.headers["retry-after"]) == (
-        {"detail": "login busy, retry shortly"},
+        refusal("rate_limit", "LOGIN_002", "login busy, retry shortly", kind="busy"),
         "1",
     )
     assert (locked.json(), locked.headers["retry-after"]) == (
-        {"detail": "too many failed logins"},
+        refusal("rate_limit", "LOGIN_002", "too many failed logins", kind="throttled"),
         str(THROTTLE_WINDOW_S),
     )
+    assert not any(sent in busy.text + locked.text for sent in (OWNER, PASSWORD))
 
 
 async def test_a_busy_refusal_is_not_counted_as_a_failure(users, clock, monkeypatch):

@@ -167,6 +167,13 @@ class ErrorCode(StrEnum):
     CHAN_001 = "CHAN_001"  # 허용 목록 · 승인자 밖 사용자 — 응답 없이 기록만 (forbidden)
     CHAN_002 = "CHAN_002"  # 메신저 플랫폼 rate limited — HTTP 429 (rate_limit, retryable)
 
+    # Web UI 로그인 · 가입 거절 (#1201)
+    LOGIN_001 = "LOGIN_001"  # 이름 · 비밀번호 틀림 — 모르는 이름도 같은 응답 (forbidden)
+    LOGIN_002 = "LOGIN_002"  # 동시 해시 상한 · 이름별 잠금 — 429 (rate_limit, retryable)
+    LOGIN_003 = "LOGIN_003"  # 초대 코드 거절 — 코드 상태를 가르지 않는다 (forbidden)
+    LOGIN_004 = "LOGIN_004"  # 이미 쓰이는 이름 (validation)
+    LOGIN_005 = "LOGIN_005"  # 가입 계정 수 상한 (forbidden)
+
     # Internal — 분류되지 않은 프레임워크 내부 실패 (최상위 핸들러 변환 대상)
     INTERNAL_001 = "INTERNAL_001"
 

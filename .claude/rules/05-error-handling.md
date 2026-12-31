@@ -306,6 +306,13 @@ CHAN_002: 메신저 플랫폼 rate limited — Slack · Telegram API 의 HTTP 42
           회신 전송 (send) 은 재시도하지 않는다 (05 Retry Rules 5). 채널 run 결과 전달 (#1081) 은 at-most-once 다 —
           보내기 전에 `sending` 을 기록하고, 플랫폼이 받지 않은 것이 확실한 실패 (429 · 연결 전 오류) 만 다음 주기에 재전송한다
 
+LOGIN_001: 로그인의 이름 · 비밀번호 틀림 — 모르는 이름도 같은 응답 (category: forbidden, HTTP 401)
+LOGIN_002: 로그인 · 가입 횟수 제한 — 동시 해시 상한 (`details.kind: busy`) · 이름별 잠금 (`throttled`),
+           `Retry-After` 를 싣는다 (category: rate_limit, retryable, HTTP 429)
+LOGIN_003: 초대 코드 거절 — 없거나 쓰였거나 만료된 코드를 가르지 않는다 (category: forbidden, HTTP 401)
+LOGIN_004: 가입 이름 중복 (category: validation, HTTP 409)
+LOGIN_005: 가입 계정 수 상한 (category: forbidden, HTTP 403)
+
 INTERNAL_001: 예상치 못한 내부 오류 — 최상위 boundary 가 변환 (응답 시작 전만 — 시작 뒤 예외는 이 코드가 아니다)
 ```
 

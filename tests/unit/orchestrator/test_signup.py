@@ -30,6 +30,7 @@ from aaestro.orchestrator.control import (
 from aaestro.orchestrator.login import SESSION_COOKIE, Logins, Role, hash_password
 from aaestro.orchestrator.runstore import InMemoryRunStore
 from tests.fixtures.access import STEWARD, access_workspace
+from tests.fixtures.refusals import refusal
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -115,9 +116,12 @@ async def test_signup_used_expired_and_unknown_codes_get_the_same_401(logins, ac
         accounts.clock = lambda: 10**12  # type: ignore[method-assign]
         answers.append(await attempt(api, expired, "c2"))  # 쓰지 않은 코드가 만료만 됨
 
-    assert {(r.status_code, r.content) for r in answers} == {
-        (401, b'{"detail":"invalid invite code"}')
-    }
+    assert len({(r.status_code, r.content) for r in answers}) == 1
+    assert (answers[0].status_code, answers[0].json()) == (
+        401,
+        refusal("forbidden", "LOGIN_003", "invalid invite code"),
+    )
+    assert not any(sent in answers[0].text for sent in (used, "never-issued", expired, PASSWORD))
 
 
 async def test_signup_session_lifetime_counts_from_issue_not_from_the_attempt(
@@ -148,7 +152,11 @@ async def test_signup_name_in_the_account_file_is_refused(logins, accounts):
     async with client(plain(logins)) as api:
         response = await api.post("/v1/signup", json=form)
 
-    assert (response.status_code, response.json()) == (409, {"detail": "username is taken"})
+    assert (response.status_code, response.json()) == (
+        409,
+        refusal("validation", "LOGIN_004", "username is taken"),
+    )
+    assert not any(sent in response.text for sent in form.values())
     assert accounts.credentials(OWNER) is None
 
 
@@ -159,7 +167,25 @@ async def test_signup_over_the_limit_returns_403(users, accounts):
         form = {"code": accounts.issue_invite().code, "username": "bob", "password": PASSWORD}
         response = await api.post("/v1/signup", json=form)
 
-    assert (response.status_code, response.json()) == (403, {"detail": "signup limit reached"})
+    assert (response.status_code, response.json()) == (
+        403,
+        refusal("forbidden", "LOGIN_005", "signup limit reached"),
+    )
+    assert not any(sent in response.text for sent in form.values())
+
+
+async def test_signup_over_the_hash_cap_returns_429_with_retry_after(logins, accounts, monkeypatch):
+    monkeypatch.setattr(login_module, "MAX_CONCURRENT_HASHES", 0)
+    form = {"code": accounts.issue_invite().code, "username": "alice", "password": PASSWORD}
+    async with client(plain(logins)) as api:
+        response = await api.post("/v1/signup", json=form)
+
+    assert (response.status_code, response.headers["retry-after"], response.json()) == (
+        429,
+        "1",
+        refusal("rate_limit", "LOGIN_002", "login busy, retry shortly", kind="busy"),
+    )
+    assert not any(sent in response.text for sent in form.values())
 
 
 @pytest.mark.parametrize(

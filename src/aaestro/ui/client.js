@@ -8,7 +8,7 @@ export class ApiError extends Error {
     this.status = status;
     this.code = error ? error.code : null;
     this.details = error ? error.details || {} : {};
-    // 프레임워크 거절 ({"detail": "..."}) 의 문구 — 401 · 429 를 사유로 가를 때 쓴다
+    // 프레임워크 거절 ({"detail": "..."}) 의 문구 — 코드 없는 실패를 보일 때 쓴다
     this.detail = payload && typeof payload.detail === "string" ? payload.detail : null;
   }
 }
