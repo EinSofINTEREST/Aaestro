@@ -653,6 +653,45 @@ def test_without_an_account_store_the_failure_counter_is_not_exposed(users):
     assert metrics.registry.get_sample_value(FAILURES, {"op": "login"}) is None
 
 
+@pytest.mark.parametrize(("retryable", "status"), [(False, 500), (True, 503)])
+async def test_signup_store_failure_keeps_its_status_without_the_path(
+    users, accounts, monkeypatch, retryable, status
+):
+    metrics = Metrics()
+    logins = Logins(users, accounts=accounts, signup_max_accounts=10, metrics=metrics)
+
+    def failing(*_args: object, **_kwargs: object) -> None:
+        raise AaestroError(
+            category=ErrorCategory.STORAGE,
+            code=ErrorCode.STOR_003,
+            message="account store write failed",
+            retryable=retryable,
+            details={"path": str(accounts.path)},
+        )
+
+    monkeypatch.setattr(accounts, "create", failing)
+    form = {"code": "some-invite-code", "username": "alice", "password": PASSWORD}
+
+    with capture_logs() as logs:
+        async with client(plain(logins)) as api:
+            response = await api.post("/v1/signup", json=form)
+
+    error = response.json()["error"]
+    assert response.status_code == status
+    assert (error["code"], error["retryable"], error["details"]) == ("STOR_003", retryable, {})
+    assert str(accounts.path) not in response.text and "alice" not in response.text
+    assert [e for e in logs if e["event"] == "account store failed"] == [
+        {
+            "event": "account store failed",
+            "log_level": "warning",
+            "op": "signup",
+            "error_code": "STOR_003",
+        }
+    ]
+    assert str(accounts.path) not in repr(logs) and "alice" not in repr(logs)
+    assert metrics.registry.get_sample_value(FAILURES, {"op": "signup"}) == 1
+
+
 # --- 설정 ---------------------------------------------------------------------------
 
 

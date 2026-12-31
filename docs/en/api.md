@@ -187,7 +187,8 @@ paths, `POST /v1/signup` when it is on) stay open to everyone, as before. Login 
   name already taken — in the store or in the account file — is `409` `LOGIN_004`, checked only after the code is valid, so a caller without a code cannot learn operator
   names; more than `orchestrator.signup_max_accounts` (default 100) accounts is `403`
   `LOGIN_005`. A refused signup does not spend the code; of two signups
-  with the same code only one succeeds.
+  with the same code only one succeeds. When the account store fails during signup the answer is
+  `500`, or `503` if the failure is temporary, with `STOR_003`, and it carries no file path.
 - The name follows the account-file rule (`[a-z0-9_.-]{1,64}`) except that `.` and `..` are refused
   (they become a path segment of the account routes), the password is 12 to 1024
   characters, the code at most 128; anything else is `VAL_002`. Signup shares login's guards: the

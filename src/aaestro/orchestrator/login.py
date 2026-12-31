@@ -38,7 +38,7 @@ from aaestro.orchestrator.accounts import (
     SignupOutcome,
     SqliteAccountStore,
 )
-from aaestro.orchestrator.telemetry import LOGIN_OP, LoginTelemetry
+from aaestro.orchestrator.telemetry import LOGIN_OP, SIGNUP_OP, LoginTelemetry
 
 if TYPE_CHECKING:
     from aaestro.observability.metrics import Metrics
@@ -369,14 +369,24 @@ class Logins:
         finally:
             self._hashing -= 1
         # 운영자 이름 충돌은 저장소가 코드 검사 뒤에 본다 — 코드 없이 운영자 이름을 알아내지 못하게
-        outcome = await asyncio.to_thread(
-            self._accounts.create,
-            username,
-            encoded,
-            code,
-            max_accounts=self._signup_max_accounts,
-            reserved=frozenset(self._users),
-        )
+        try:
+            outcome = await asyncio.to_thread(
+                self._accounts.create,
+                username,
+                encoded,
+                code,
+                max_accounts=self._signup_max_accounts,
+                reserved=frozenset(self._users),
+            )
+        except AaestroError as err:
+            self._store_failed(SIGNUP_OP, err)
+            # details 의 DB 경로는 자격 없는 호출자에게 나가지 않는다 — 분류 · 상태는 그대로
+            raise AaestroError(
+                category=err.category,
+                code=err.code,
+                message=err.message,
+                retryable=err.retryable,
+            ) from err
         if outcome is not SignupOutcome.CREATED:
             log.warning("signup refused", reason=str(outcome), username=UNKNOWN_USER)
             return SignupResult(outcome)
