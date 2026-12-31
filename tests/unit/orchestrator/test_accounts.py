@@ -42,6 +42,40 @@ def store(tmp_path: Path, clock: Clock) -> SqliteAccountStore:
     return SqliteAccountStore(tmp_path / "accounts.db", clock=clock)
 
 
+MARKER = "corrupt-marker"
+CORRUPTIONS = [
+    pytest.param("session_epoch", MARKER, id="epoch-text"),
+    pytest.param("session_epoch", 1.5, id="epoch-float"),
+    pytest.param("session_epoch", float("inf"), id="epoch-inf"),
+    pytest.param("session_epoch", b"1", id="epoch-blob"),
+    pytest.param("session_epoch", None, id="epoch-null"),
+    pytest.param("password_hash", MARKER.encode(), id="hash-blob"),
+    pytest.param("status", MARKER, id="status-text"),
+    pytest.param("status", b"active", id="status-blob"),
+    pytest.param("status", None, id="status-null"),
+    pytest.param("session_epoch_text", b"\xff1", id="epoch-bad-utf8"),
+]
+
+
+def corrupt_row(store: SqliteAccountStore, name: str, column: str, value: object) -> None:
+    """저장소가 쓰지 않는 값을 다른 연결로 행에 넣는다 (#1255)."""
+    with contextlib.closing(sqlite3.connect(store.path)) as conn, conn:
+        if value is None:  # NOT NULL 제약이 막으므로 제약 없는 표로 바꾼다
+            conn.executescript(
+                "CREATE TABLE loose AS SELECT * FROM accounts;"
+                "DROP TABLE accounts; ALTER TABLE loose RENAME TO accounts;"
+            )
+        sql = {
+            "session_epoch": "UPDATE accounts SET session_epoch = ? WHERE name = ?",
+            "password_hash": "UPDATE accounts SET password_hash = ? WHERE name = ?",
+            "status": "UPDATE accounts SET status = ? WHERE name = ?",
+            "session_epoch_text": (
+                "UPDATE accounts SET session_epoch = CAST(? AS TEXT) WHERE name = ?"
+            ),
+        }[column]
+        conn.execute(sql, (value, name))
+
+
 def test_create_with_a_fresh_code_returns_created_and_stores_the_account(store):
     code = store.issue_invite().code
 
@@ -249,3 +283,45 @@ def test_group_members_are_per_group_and_adding_twice_is_harmless(store):
 def test_add_group_member_unknown_role_raises_value_error(store):
     with pytest.raises(ValueError, match="role"):
         store.add_group_member("research", "alice", "admin")
+
+
+@pytest.mark.parametrize(("column", "value"), CORRUPTIONS)
+def test_reads_of_a_corrupted_row_raise_stor_003_without_the_value(store, column, value):
+    store.create("alice", HASH, store.issue_invite().code, max_accounts=10)
+    corrupt_row(store, "alice", column, value)
+    reads = [store.credentials]
+    if column != "password_hash":
+        reads.append(store.session_epoch)
+
+    for read in reads:
+        with pytest.raises(AaestroError) as caught:
+            read("alice")
+
+        err = caught.value
+        assert (err.code, err.retryable) == (ErrorCode.STOR_003, False)
+        if column != "session_epoch_text":  # 깨진 UTF-8 은 sqlite 오류 변환이라 원인이 남는다
+            assert (err.__cause__, err.__context__) == (None, None)
+        assert MARKER not in f"{err} {err.details}"
+
+
+@pytest.mark.parametrize("value", [MARKER, 1.5, b"1"], ids=["text", "float", "blob"])
+@pytest.mark.parametrize("status", ["active", "inactive"])
+def test_set_status_on_a_corrupted_row_raises_and_changes_nothing(store, value, status):
+    store.create("alice", HASH, store.issue_invite().code, max_accounts=10)
+    corrupt_row(store, "alice", "session_epoch", value)
+
+    with pytest.raises(AaestroError) as caught:
+        store.set_status("alice", status)
+
+    assert caught.value.code == ErrorCode.STOR_003
+    with contextlib.closing(sqlite3.connect(store.path)) as conn:
+        row = conn.execute("SELECT status, session_epoch FROM accounts").fetchone()
+    assert row == ("active", value)
+
+
+def test_reads_of_an_inactive_account_return_none_without_looking_at_the_row(store):
+    store.create("alice", HASH, store.issue_invite().code, max_accounts=10)
+    store.set_status("alice", "inactive")
+    corrupt_row(store, "alice", "password_hash", b"x")
+
+    assert (store.credentials("alice"), store.session_epoch("alice")) == (None, None)

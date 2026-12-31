@@ -39,6 +39,7 @@ from aaestro.orchestrator.login import (
 from aaestro.orchestrator.runstore import InMemoryRunStore
 from tests.fixtures.access import STEWARD, access_workspace
 from tests.fixtures.refusals import refusal
+from tests.unit.orchestrator.test_accounts import CORRUPTIONS, MARKER, corrupt_row
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -690,6 +691,57 @@ async def test_signup_store_failure_keeps_its_status_without_the_path(
     ]
     assert str(accounts.path) not in repr(logs) and "alice" not in repr(logs)
     assert metrics.registry.get_sample_value(FAILURES, {"op": "signup"}) == 1
+
+
+# --- 손상된 계정 행 (#1255) ---------------------------------------------------------
+
+
+@pytest.mark.parametrize(("column", "value"), CORRUPTIONS)
+async def test_login_corrupted_row_answers_like_an_unknown_name(users, accounts, column, value):
+    metrics = Metrics()
+    logins = Logins(users, accounts=accounts, signup_max_accounts=10, metrics=metrics)
+    await sign_up_alice(logins, accounts)
+    await logins.signup(accounts.issue_invite().code, "bob", PASSWORD)
+    corrupt_row(accounts, "alice", column, value)
+
+    async with client(plain(logins)) as api:
+
+        async def attempt(name: str, password: str) -> tuple[int, bytes, list[tuple[str, str]]]:
+            r = await api.post("/v1/login", json={"username": name, "password": password})
+            return r.status_code, r.content, sorted(r.headers.multi_items())
+
+        unknown = await attempt("nobody", "wrong-password")
+        with capture_logs() as logs:
+            corrupted = [await attempt("alice", p) for p in ("wrong-password", PASSWORD)]
+        healthy_wrong = await attempt("bob", "wrong-password")
+        healthy = await attempt("bob", PASSWORD)
+
+    assert [*corrupted, healthy_wrong] == [unknown] * 3
+    assert unknown[0] == 401 and healthy[0] == 204
+    failed = {"event": "account store failed", "log_level": "warning", "op": "login"}
+    assert [e for e in logs if e["event"] == "account store failed"] == [
+        {**failed, "error_code": "STOR_003"}
+    ] * 2
+    assert metrics.registry.get_sample_value(FAILURES, {"op": "login"}) == 2
+    text = repr(logs)
+    hidden = ("alice", "wrong-password", PASSWORD, MARKER, str(accounts.path))
+    assert all(v not in text for v in hidden)
+
+
+async def test_session_of_a_corrupted_row_is_unknown_until_the_row_is_repaired(
+    tmp_path, logins, accounts
+):
+    async with client(full_app(tmp_path, logins)) as api:
+        await signed_up(api, accounts, "alice")
+        corrupt_row(accounts, "alice", "session_epoch", MARKER)
+        down = (await api.get("/v1/login")).json()
+        refused = await api.get("/v1/agents")
+        corrupt_row(accounts, "alice", "session_epoch", 0)
+        back = (await api.get("/v1/login")).json()
+        served = await api.get("/v1/agents")
+
+    assert (down["user"], down["unavailable"], refused.status_code) == (None, True, 401)
+    assert (back["user"], served.status_code) == ("alice", 200)
 
 
 # --- 설정 ---------------------------------------------------------------------------
