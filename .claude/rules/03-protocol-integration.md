@@ -423,6 +423,11 @@ CONNECT 목적지는 거절하지 않고 **보류** 한다 — 프록시가 레�
    circuit breaker 를 움직이지 않는다 (다른 모델도 같은 프록시가 막는다). `ACC_002` 는 agentd 의 network
    재시도를 탄다. 결정 provider 경로도 같다 — 결정 어댑터가 같은 헤더로 `ACC_00x` 를 올리고 결정 circuit
    에 세지 않는다 (쓰임은 unavailable, #595)
+   프록시 **자신의** HTTP 거절 본문 (provider 창구 · 원격 MCP · CONNECT) 은 전부 typed 봉투
+   (`{"error": <AaestroError payload>}`) 이고 코드가 필수다 (`egress/connect.py` `refusal_body`, #1201) — 코드 없는
+   404 는 라우트 부재뿐이다. JSON-RPC `-32001` 의 `error.data` 도 같은 payload 다 (`details` 는 비어 있고 message
+   형식 `<code>: …` 은 그대로). 헤더가 실리는 자리는 위 둘 그대로이고, 본문은 upstream 이 흉내 낼 수 있으므로
+   판별 근거로 쓰지 않는다
 3. **stdio MCP 와 스킬 코드**: 그 외부 효과는 목적지 판정으로 통제된다. 로컬 효과만 있는
    동작은 실시간 통제 대상이 아니다
 4. **프록시 자체의 격리**: 프록시는 비밀값을 모두 쥐므로 최소 권한으로 따로 격리한다.
