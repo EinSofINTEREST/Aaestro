@@ -1277,7 +1277,9 @@ class RunSubmitter:
         # `_release_service` 가 ERROR 로 남기므로 다시 올리지 않는다
         while running := self._running_services():
             for run_id in running:
-                self.manager.runs[run_id].request_drain()
+                # 핸들이 없다는 이유로 종료 경로가 KeyError 로 끊기지 않게
+                if (handle := self.manager.runs.get(run_id)) is not None:
+                    handle.request_drain()
             try:
                 await asyncio.wait(running.values())
             except asyncio.CancelledError:
