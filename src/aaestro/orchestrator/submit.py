@@ -24,6 +24,7 @@ from aaestro.orchestrator.builder import (
     APPROVAL_PENDING_KEY,
     DEFAULT_DECISION_TIMEOUT_S,
     FEEDBACK_KEY,
+    ITERATION_KEY,
     TASK_SCOPE_KEY,
     build_graph,
     merging_state,
@@ -452,6 +453,22 @@ class RunSubmitter:
         if not snapshot.values:
             return None
         return {k: v for k, v in snapshot.values.items() if k not in _HIDDEN_RESULT_KEYS}
+
+    async def feedback_values(
+        self, topology: GraphTopology, run_id: str
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, int]]:
+        """Node signals (``_feedback``) and pass counts (``_iterations``) of a mission run.
+
+        mission thread 의 마지막 checkpoint 에서 피드백 신호 재료를 읽습니다. 휘발 checkpointer 도
+        같은 프로세스에서는 읽히므로 막지 않습니다. checkpointer 가 없으면 빈 값입니다.
+        """
+        if self.checkpointer is None:
+            return {}, {}
+        graph = build_graph(topology, self.runtime, checkpointer=self.checkpointer)
+        with _reading_checkpoints(topology, run_id):
+            snapshot = await graph.aget_state(_thread_config(run_id))
+        values = snapshot.values
+        return dict(values.get(FEEDBACK_KEY) or {}), dict(values.get(ITERATION_KEY) or {})
 
     async def checkpoints(
         self,

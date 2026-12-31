@@ -1122,8 +1122,6 @@ def test_run_service_routes_nodes_by_the_run_store():
     """#476 — store 가 빠지면 배포가 여럿일 때 run 노드가 RT_010 으로 실패한다."""
     from types import SimpleNamespace
 
-    from aaestro.orchestrator.runstore import InMemoryRunStore
-
     class Launcher:
         def route(self, *args, **kwargs):
             raise AssertionError("routed without consulting the run record")
@@ -1143,7 +1141,7 @@ def test_run_service_routes_nodes_by_the_run_store():
         config,
         SimpleNamespace(),
         SimpleNamespace(launcher=Launcher()),
-        store=InMemoryRunStore(),
+        store=SqliteRunStore(),
     )
 
     clients = service.submitter.runtime.clients

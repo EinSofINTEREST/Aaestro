@@ -402,6 +402,7 @@ def _run_service(
 ) -> RunService:
     """이 프로세스가 run 을 구동한다 — 노드 호출은 배포된 컨테이너로 라우팅된다 (#244)."""
     from aaestro.orchestrator.checkpoint import open_checkpointer
+    from aaestro.orchestrator.feedback import SqliteFeedbackStore
     from aaestro.orchestrator.models import CatalogModels
     from aaestro.orchestrator.run import RunManager
     from aaestro.orchestrator.runs import RoutedClients, RunService
@@ -445,6 +446,8 @@ def _run_service(
         checkpointer=open_checkpointer(
             orchestrator.checkpointer, url=orchestrator.checkpointer_url
         ),
+        # 피드백 기록은 run 저장소와 같은 파일 (#1090) — run 저장소처럼 프로세스 수명 동안 연다
+        feedback=SqliteFeedbackStore(path=store.path),
     )
 
 

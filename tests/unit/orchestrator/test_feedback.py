@@ -43,16 +43,18 @@ def test_create_existing_run_returns_false_and_keeps_record(store):
 
 def test_set_signals_and_add_rating_missing_run_return_false_without_rows(store):
     assert not store.set_signals("nope", {"a": 1})
-    assert not store.add_rating("nope", _rating())
+    assert store.add_rating("nope", _rating()) is None
     assert store.get("nope") is None
     assert store.list(limit=10) == []
 
 
 def test_add_rating_twice_keeps_both_in_order(store):
     store.create("r1", "g", 100.0, 1.0)
-    store.add_rating("r1", _rating("up", "first"))
-    store.add_rating("r1", _rating("down", "second", by="bob"))
+    first = store.add_rating("r1", _rating("up", "first"))
+    second = store.add_rating("r1", _rating("down", "second", by="bob"))
     record = store.get("r1")
+    # 돌려준 seq 는 그 쓰기의 것이다 — 같은 트랜잭션에서 올린 값
+    assert first is not None and second == record.seq > first
     assert [(r.rating, r.comment, r.by) for r in record.ratings] == [
         ("up", "first", "alice"),
         ("down", "second", "bob"),
@@ -167,7 +169,7 @@ def test_missing_run_calls_do_not_consume_seq(store):
     store.create("r1", "g", 100.0, 1.0)
     before = store.get("r1").seq
     assert not store.set_signals("nope", {"k": 1})
-    assert not store.add_rating("nope", _rating())
+    assert store.add_rating("nope", _rating()) is None
     store.create("r2", "g", 100.0, 1.0)
     assert store.get("r2").seq == before + 1
 

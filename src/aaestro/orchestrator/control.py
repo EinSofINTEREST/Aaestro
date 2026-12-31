@@ -71,6 +71,7 @@ from aaestro.orchestrator.accounts import (
 )
 from aaestro.orchestrator.bodies import DEFAULT_BODY_LIMIT, guard_body
 from aaestro.orchestrator.bodies import parsed as _parsed
+from aaestro.orchestrator.feedback_api import mount_feedback
 from aaestro.orchestrator.login import (
     LOGIN_PATH,
     LOGOUT_PATH,
@@ -724,6 +725,8 @@ def create_app(
         _mount_deployments(user_api, deployments, owners)
     if runs is not None:
         _mount_runs(api, runs, channel_runs)
+        if runs.feedback is not None:
+            mount_feedback(api, runs, runs.feedback)
     if direct is not None:
         _mount_direct(api, direct)
     if sessions is not None:

@@ -419,6 +419,8 @@ async def test_steering_a_graph_run_named_direct_goes_to_the_graph_path(agent, d
     steered_ids: list[str] = []
 
     class Runs:
+        feedback = None
+
         async def steer(self, run_id, text, *, by, node, steer_id=None):
             steered_ids.append(run_id)  # 반환 없음 = 런타임이 전달하지 못함 (501) — 경로 표식
 

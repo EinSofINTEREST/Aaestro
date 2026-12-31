@@ -91,6 +91,8 @@ SCOPED_REACH = [
 
 
 class Runs:
+    feedback = None  # 피드백 라우트 없음 (#1090)
+
     def __init__(self, store: InMemoryRunStore) -> None:
         self.store = store
         self.durable = True

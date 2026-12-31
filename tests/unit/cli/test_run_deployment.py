@@ -21,6 +21,8 @@ from aaestro.orchestrator.submit import RunResult
 class TwoStepRuns:
     """제출 직후는 running, 다음 조회부터 completed — 폴링이 실제로 도는지 본다."""
 
+    feedback = None  # 피드백 라우트 없음 (#1090)
+
     def __init__(self, store: InMemoryRunStore) -> None:
         self.store = store
         self.submissions: list[dict[str, Any]] = []

@@ -26,6 +26,7 @@ from aaestro.core.identifiers import new_ulid
 from aaestro.core.manifest import MEMORY_ALIAS_CHARS
 from aaestro.core.topology import GraphMode
 from aaestro.orchestrator.checkpoint import durable_checkpointer
+from aaestro.orchestrator.feedback import run_signals
 from aaestro.orchestrator.models import with_recorded_overrides
 from aaestro.orchestrator.run import RunStatus, SlotReservation, run_refused
 from aaestro.orchestrator.runstore import (
@@ -47,6 +48,7 @@ if TYPE_CHECKING:
 
     from aaestro.catalog import Catalog
     from aaestro.core.topology import GraphTopology
+    from aaestro.orchestrator.feedback import FeedbackStore
     from aaestro.orchestrator.runstore import RunStore
     from aaestro.orchestrator.submit import RunResult, RunSubmitter
     from aaestro.runtime.control import ControlClient
@@ -239,6 +241,9 @@ class RunService:
     on_run_ended: Callable[[str], Awaitable[None]] | None = None
     """이 프로세스가 구동한 mission 드라이버가 끝날 때 (성공 · 실패, 취소 제외) run id 로 부른다 —
     대화 세션이 큐를 바로 잇는다 (#1164). 예외는 WARN 으로 남기고 드라이버 결과를 바꾸지 않는다."""
+    feedback: FeedbackStore | None = None
+    """run 피드백 저장소 (#1090) — ``feedback`` 을 선언한 mission 의 기록 · 종료 신호를 남긴다.
+    없으면 기록하지 않고 피드백 라우트도 없다."""
 
     async def open(self) -> None:
         """Open the checkpointer this service owns and start the approval timeout sweeper.
@@ -487,6 +492,8 @@ class RunService:
                 raise _not_waiting(record)
             # 기록된 결정은 되돌릴 수 없다 — 배포 채우기가 실패해도 감사 로그 · 메트릭은 먼저 남긴다
             self._decided(record, node_id, gate_id, decision, attempt, requested_by=requested_by)
+            if not decision.resumes:
+                canceled = await self._record_feedback(run_id) or canceled
             if reservation is not None:
                 answer = {"verdict": verdict, "patch": patch}
                 late = await self._carry_on(
@@ -600,6 +607,7 @@ class RunService:
                 attempt,
                 requested_by="operator",
             )
+            canceled = await self._record_feedback(run_id) or canceled
         if canceled:
             raise asyncio.CancelledError
         return await asyncio.to_thread(self._known, run_id)
@@ -661,6 +669,8 @@ class RunService:
                         record, gate.node_id, gate.gate_id, decision, attempt, requested_by="system"
                     )
                     closed += 1
+                    if not decision.resumes:
+                        canceled = await self._record_feedback(record.run_id) or canceled
                     if skipping is not None and reservation is not None:
                         try:
                             late = await self._carry_on(
@@ -930,6 +940,11 @@ class RunService:
                 await outlast_thread(self._fail, forked, attempt, err)
                 if self._attempts.get(forked, 0) == attempt:  # 나중 시도의 결과는 그 시도의 것이다
                     self.results.pop(forked, None)  # 루프의 상태라 스레드 밖에서 지운다
+                # 구동기 밖에서 failed 로 닫힌 run — 같은 종료 신호를 남긴다 (#1090)
+                if await self._record_feedback(forked) and not isinstance(
+                    err, asyncio.CancelledError
+                ):
+                    raise asyncio.CancelledError from err
             raise
         if point.iteration is None:
             self._drive(
@@ -1135,6 +1150,8 @@ class RunService:
             # 새 제출이면 같은 id 의 기록이 이미 있고, 재공지면 다른 프로세스가 소유한 run
             # 기록이다 (같은 id 의 service run) — 202 를 내지 않는다
             raise run_refused(run_id, topology.metadata.name)
+        if create:
+            self._open_feedback(run_id, topology)
         return until
 
     def _inheritance(
@@ -1287,6 +1304,70 @@ class RunService:
                 exception_type=type(err).__name__,
             )
 
+    def _open_feedback(self, run_id: str, topology: GraphTopology) -> None:
+        """``feedback`` 을 선언한 mission 의 피드백 기록을 만든다 — 실패는 run 을 막지 않는다."""
+        spec = topology.spec.feedback
+        if self.feedback is None or spec is None:
+            return
+        now = self.submitter.manager.lease.clock()
+        try:
+            self.feedback.create(
+                run_id,
+                topology.metadata.name,
+                expires_at=now + spec.retention_days * 86400,
+                now=now,
+            )
+        except Exception as err:  # noqa: BLE001 — 피드백 기록 실패가 제출 결과를 바꾸지 않는다
+            self._feedback_not_recorded(run_id, topology.metadata.name, err)
+
+    async def _record_feedback(self, run_id: str) -> bool:
+        """끝난 (completed · failed · stopped) mission 의 신호를 피드백 기록에 남긴다 (#1090).
+
+        끝나지 않았거나 (``waiting_human`` 등) 그래프가 ``feedback`` 을 선언하지 않았으면 아무것도
+        하지 않는다. 실패는 WARN 만 남기고 run 결과를 바꾸지 않는다. 도중에 온 취소는 삼키고 True 를
+        돌려준다 — 부른 쪽이 종료 처리를 마친 뒤 올린다. 한계: 신호를 읽는 도중 취소되면 그 run 의
+        신호는 남지 않는다 (기록은 빈 신호로 남고, 결과 기억 · 종료 훅 순서는 그대로다).
+        """
+        if self.feedback is None:
+            return False
+        graph: str | None = None
+        try:
+            record = await asyncio.to_thread(self.store.get, run_id)
+            if (
+                record is None
+                or record.mode != GraphMode.MISSION.value
+                or record.status not in _ENDED
+            ):
+                return False
+            graph = record.graph
+            topology = self.catalog.graph(record.graph)
+            if topology.spec.feedback is None:
+                return False
+            # 다른 버전의 선언으로 지은 채널은 신호를 잘못 읽는다 (`ended_result` 와 같은 판정)
+            refuse_version_drift(record, topology)
+            nodes, passes = await self.submitter.feedback_values(topology, run_id)
+            signals = run_signals(
+                topology, error_code=record.error_code or None, nodes=nodes, passes=passes
+            )
+            _, canceled = await outlast_thread(self.feedback.set_signals, run_id, signals)
+            return canceled
+        except asyncio.CancelledError:
+            return True
+        except Exception as err:  # noqa: BLE001 — 피드백 기록 실패가 run 결과를 바꾸지 않는다
+            self._feedback_not_recorded(run_id, graph, err)
+            return False
+
+    @staticmethod
+    def _feedback_not_recorded(run_id: str, graph: str | None, err: Exception) -> None:
+        # 예외 문자열은 싣지 않는다 — 저장소 오류에 값이 섞일 수 있다
+        log.warning(
+            "run feedback not recorded",
+            run_id=run_id,
+            graph=graph,
+            error_code=err.code if isinstance(err, AaestroError) else None,
+            exception_type=type(err).__name__,
+        )
+
     def _remember(self, run_id: str, result: RunResult) -> None:
         self.results[run_id] = result
         self.results.move_to_end(run_id)
@@ -1404,10 +1485,16 @@ class RunService:
                             exception_type=type(fail_err).__name__,
                         )
                 log.error("run driver failed", run_id=run_id, exc_info=err)
+                canceled = await self._record_feedback(run_id)
                 await self._notify_ended(run_id)
+                if canceled:
+                    raise asyncio.CancelledError from err
                 raise
             self._remember(run_id, result)
+            canceled = await self._record_feedback(run_id)
             await self._notify_ended(run_id)
+            if canceled:
+                raise asyncio.CancelledError
             return result
 
         previous = self.drivers.get(run_id)
