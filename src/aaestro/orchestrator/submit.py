@@ -55,6 +55,7 @@ from aaestro.orchestrator.state import (
     validate_state,
 )
 from aaestro.orchestrator.telemetry import OrchestratorTelemetry
+from aaestro.resilience import cancel_all_and_wait, outlast_thread
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
@@ -728,13 +729,25 @@ class RunSubmitter:
         """가져온 임대를 놓는다 — 놓지 못해도 실패의 원인을 가리지 않는다 (만료로 풀린다)."""
         try:
             self.manager.let_go(run_id, lease_until)
-        except AaestroError as err:
+        except Exception as err:  # noqa: BLE001 — 정리 실패가 원래 실패를 가리지 않는다
             log.warning(
                 "claimed run lease not released",
                 graph=topology.metadata.name,
                 run_id=run_id,
-                error_code=err.code,
+                error_code=err.code if isinstance(err, AaestroError) else None,
+                exception_type=type(err).__name__,
             )
+
+    async def _give_back(
+        self, topology: GraphTopology, run_id: str, lease_until: float, failure: BaseException
+    ) -> None:
+        """띄우지 못한 구동의 임대를 스레드에서 끝까지 놓는다. ``failure`` 는 부른 쪽이 다시 올린다.
+
+        놓는 사이 온 취소는 ``failure`` 를 원인으로 단 취소로 올린다 (이미 취소면 그것으로 족하다).
+        """
+        _, canceled = await outlast_thread(self._let_go, topology, run_id, lease_until)
+        if canceled and not isinstance(failure, asyncio.CancelledError):
+            raise asyncio.CancelledError from failure
 
     async def start_service(
         self,
@@ -814,23 +827,7 @@ class RunSubmitter:
 
         self._reject_invalid_state(topology, initial_state)
         compactor = self._state_compactor(topology)
-
-        handle = self.manager.acquire(
-            topology,
-            run_id=run_id or new_ulid(),
-            resuming=resuming,
-            lease_until=lease_until,
-            # 태스크가 돌기 전, 첫 기록부터 세워야 한다 — checkpoint thread_id 와
-            # max_iterations 판정, 다음 재개의 탐색 시작점이 모두 이 값을 본다
-            iteration=start_iteration,
-            origin=origin,
-            announced=announced,
-            reservation=reservation,
-            failure_streak=failure_streak,
-            skip_streak=skip_streak,
-            submitted_by=submitted_by,
-            session_id=session_id,
-        )
+        # 슬롯을 잡기 전에 만든다 — 뒤에 만들다 실패하면 구동 없는 run 이 슬롯 · 임대를 쥔 채 남는다
         runner = ServiceRunner(
             topology,
             build_graph(
@@ -851,6 +848,23 @@ class RunSubmitter:
             store=self.manager.store,
             compactor=compactor,
             lease=self.manager.lease,
+        )
+
+        handle = self.manager.acquire(
+            topology,
+            run_id=run_id or new_ulid(),
+            resuming=resuming,
+            lease_until=lease_until,
+            # 태스크가 돌기 전, 첫 기록부터 세워야 한다 — checkpoint thread_id 와
+            # max_iterations 판정, 다음 재개의 탐색 시작점이 모두 이 값을 본다
+            iteration=start_iteration,
+            origin=origin,
+            announced=announced,
+            reservation=reservation,
+            failure_streak=failure_streak,
+            skip_streak=skip_streak,
+            submitted_by=submitted_by,
+            session_id=session_id,
         )
         task = asyncio.create_task(
             runner.run(
@@ -929,10 +943,10 @@ class RunSubmitter:
             AaestroError: GRAPH/``GRAPH_006`` if the record is gone or the lease was lost meanwhile.
         """
         try:
-            previous = self.manager.recorded(run_id)
-        except BaseException:
+            previous = await asyncio.to_thread(self.manager.recorded, run_id)
+        except BaseException as err:
             # decide 가 넘긴 임대다 — 쥔 채 남으면 구동기 없는 run 이 임대 만료까지 재개되지 않는다
-            self._let_go(topology, run_id, lease_until)
+            await self._give_back(topology, run_id, lease_until, err)
             raise
         if previous is None:
             raise run_refused(run_id, topology.metadata.name)
@@ -963,8 +977,8 @@ class RunSubmitter:
                 skipped=command is None,
                 skip_streak=previous.skip_streak,
             )
-        except BaseException:
-            self._let_go(topology, previous.run_id, previous.lease_until)
+        except BaseException as err:
+            await self._give_back(topology, previous.run_id, previous.lease_until, err)
             raise
 
     async def resume_service(
@@ -1019,29 +1033,29 @@ class RunSubmitter:
                 details={"run_id": run_id, "graph": topology.metadata.name},
             )
 
-        previous = self.manager.get(run_id)
-        local = self.manager.runs.get(run_id)
-        # 결정 대기로 슬롯을 놓은 핸들은 구동 중이 아니다 — 결정 뒤 이어가기가 띄우기 전에
-        # 끊겼으면 기록만 running 이다 (#1003). 이 프로세스가 임대를 잃고 멈춘 run 도 기록을 읽는다
-        stale = local is not None and (local.lease_lost or local.status is RunStatus.WAITING_HUMAN)
-        if stale:
-            previous = self.manager.recorded(run_id) or previous
-        claimed: float | None = None
-        if previous.status is RunStatus.RUNNING and (local is None or stale):
-            # 검사와 가져오기가 한 번의 조건부 갱신 — 임대가 살아 있거나 남이 먼저 가져갔으면 None
-            claimed = self.manager.claim(run_id)
-        orphaned = claimed is not None
-        if previous.status is not RunStatus.HALTED and not orphaned:
-            # 살아있는 run 은 같은 iteration 을 두 벌이 돌게 되고, drain 으로
-            # 정상 정지한 run 은 재개가 아니라 새로 시작해야 한다
-            raise AaestroError(
-                category=ErrorCategory.GRAPH,
-                code=ErrorCode.GRAPH_006,
-                message="only a halted run or one whose owner's lease expired can be resumed",
-                details={"run_id": run_id, "status": str(previous.status)},
-            )
+        def take_over() -> tuple[RunHandle, float | None]:
+            """이을 run 과 가져온 임대의 만료 (가져오지 않았으면 None).
 
-        if claimed is not None:
+            저장소가 잠금을 기다리며 서므로 스레드에서 돌고, 판정과 가져오기 사이에 await 가 끼지
+            않게 한 호출로 묶는다.
+            """
+            previous = self.manager.get(run_id)
+            local = self.manager.runs.get(run_id)
+            # 결정 대기로 슬롯을 놓은 핸들은 구동 중이 아니다 — 결정 뒤 이어가기가 띄우기 전에
+            # 끊겼으면 기록만 running 이다 (#1003). 이 프로세스가 임대를 잃고 멈춘 run 도 기록을
+            # 읽는다
+            stale = local is not None and (
+                local.lease_lost or local.status is RunStatus.WAITING_HUMAN
+            )
+            if stale:
+                previous = self.manager.recorded(run_id) or previous
+            claimed: float | None = None
+            if previous.status is RunStatus.RUNNING and (local is None or stale):
+                # 검사와 가져오기가 한 번의 조건부 갱신 — 임대가 살아 있거나 남이 먼저 가져갔으면
+                # None
+                claimed = self.manager.claim(run_id)
+            if claimed is None:
+                return previous, None
             # 위 읽기는 claim 전 값이다 — 소유자가 그 사이 기록을 더 썼을 수 있다 (성공한 회차의
             # 실패 연속 0 · 회차 번호). claim 은 조건부 갱신이라 이 뒤의 기록은 이 프로세스만 쓴다
             try:
@@ -1050,18 +1064,35 @@ class RunSubmitter:
                 self._let_go(topology, run_id, claimed)
                 raise
             previous.lease_until = claimed
-            try:
-                resumed = await self._continue(
-                    topology, previous, run_id, max_iterations, is_idle, sleep
+            return previous, claimed
+
+        (previous, claimed), canceled = await outlast_thread(take_over)
+        orphaned = claimed is not None
+        try:
+            if canceled:
+                raise asyncio.CancelledError
+            if previous.status is not RunStatus.HALTED and not orphaned:
+                # 살아있는 run 은 같은 iteration 을 두 벌이 돌게 되고, drain 으로
+                # 정상 정지한 run 은 재개가 아니라 새로 시작해야 한다
+                raise AaestroError(
+                    category=ErrorCategory.GRAPH,
+                    code=ErrorCode.GRAPH_006,
+                    message="only a halted run or one whose owner's lease expired can be resumed",
+                    details={"run_id": run_id, "status": str(previous.status)},
                 )
-            except BaseException:
-                # 가져온 임대를 쥔 채 실패하면 다음 재개가 임대 기간 내내 409 다
-                self._let_go(topology, previous.run_id, previous.lease_until)
-                raise
-        else:
             resumed = await self._continue(
-                topology, previous, f"{run_id}{RESUMED_SUFFIX}", max_iterations, is_idle, sleep
+                topology,
+                previous,
+                run_id if orphaned else f"{run_id}{RESUMED_SUFFIX}",
+                max_iterations,
+                is_idle,
+                sleep,
             )
+        except BaseException as err:
+            if orphaned:
+                # 가져온 임대를 쥔 채 실패하면 다음 재개가 임대 기간 내내 409 다
+                await self._give_back(topology, run_id, previous.lease_until, err)
+            raise
         log.info(
             "service run resumed",
             graph=topology.metadata.name,
@@ -1242,8 +1273,19 @@ class RunSubmitter:
 
     async def stop_services(self) -> None:
         """구동 중인 service run 을 전부 drain 한다 — 종료 경로에서 태스크를 남기지 않는다."""
-        for run_id in list(self.services):
-            await self.drain_service(run_id)
+        # 기다리는 사이 새로 뜬 것까지 — 남으면 닫힌 checkpointer 위에서 돈다. 태스크의 예외는
+        # `_release_service` 가 ERROR 로 남기므로 다시 올리지 않는다
+        while running := self._running_services():
+            for run_id in running:
+                self.manager.runs[run_id].request_drain()
+            try:
+                await asyncio.wait(running.values())
+            except asyncio.CancelledError:
+                await cancel_all_and_wait(self._running_services().values())
+                raise
+
+    def _running_services(self) -> dict[str, asyncio.Task[RunHandle]]:
+        return {run_id: task for run_id, task in self.services.items() if not task.done()}
 
     async def _drive(
         self,
@@ -1260,22 +1302,23 @@ class RunSubmitter:
         게이트의 결정이다 — 그 노드에 답을 넘겨 잇는다. 그래프가 게이트에서 멈추면 run 을 결정
         대기로 두고 (``park``) 슬롯을 돌려준다 (#362).
         """
-        graph = build_graph(
-            topology,
-            self.runtime,
-            checkpointer=self.checkpointer,
-            node_timeout_s=self.node_timeout_s,
-            decision_timeout_s=self.decision_timeout_s,
-            metrics=self.metrics,
-            models=self.models,
-            compactor=compactor,
-            delivery=self.delivery,
-        )
         bound = log.bind(graph=topology.metadata.name, run_id=handle.run_id)
         outcome = RunStatus.FAILED
         failure: AaestroError | None = None
 
         try:
+            # 여기서 실패해도 아래가 실패를 기록하고 슬롯을 돌려준다
+            graph = build_graph(
+                topology,
+                self.runtime,
+                checkpointer=self.checkpointer,
+                node_timeout_s=self.node_timeout_s,
+                decision_timeout_s=self.decision_timeout_s,
+                metrics=self.metrics,
+                models=self.models,
+                compactor=compactor,
+                delivery=self.delivery,
+            )
             payload: Any = (
                 command
                 if command is not None
