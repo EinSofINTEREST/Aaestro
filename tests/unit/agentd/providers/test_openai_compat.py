@@ -13,7 +13,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from aaestro.agentd.executor import AssistantTurn, ToolCall, ToolOutcome, ToolTurn, UserTurn
-from aaestro.agentd.providers.openai_compat import OpenAICompatModel
+from aaestro.agentd.providers.openai_compat import OpenAICompatModel, _is_context_overflow
 from aaestro.core.errors import (
     NETWORK_RETRY,
     RATE_LIMIT_RETRY,
@@ -657,6 +657,21 @@ async def test_run_rate_limited_raises_retryable_llm_001_in_its_own_category():
             {"message": "This model's maximum context length is 8192 tokens"}, id="vllm-phrase"
         ),
         pytest.param({"message": "Prompt is too long for the context window"}, id="phrase-only"),
+        pytest.param(
+            {
+                "message": "'max_tokens' or 'max_completion_tokens' is too large: 4000. This "
+                "model's maximum context length is 4096 tokens and your request has 200 input "
+                "tokens (4000 > 4096 - 200)."
+            },
+            id="vllm-output-fits-window",
+        ),
+        pytest.param(
+            {
+                "message": "This model's maximum context length is 4096 tokens. However, you "
+                "requested 5000 tokens (1000 in the messages, 4000 in the completion)."
+            },
+            id="vllm-old-completion-fits-window",
+        ),
     ],
 )
 async def test_run_context_overflow_raises_llm_002_and_is_not_retryable(error):
@@ -692,6 +707,38 @@ async def test_run_context_overflow_raises_llm_002_and_is_not_retryable(error):
             ),
             id="output-token-limit",
         ),
+        pytest.param(
+            failure(
+                400,
+                {
+                    "message": "'max_tokens' or 'max_completion_tokens' is too large: 5000. This "
+                    "model's maximum context length is 4096 tokens and your request has 10 input "
+                    "tokens (5000 > 4096 - 10)."
+                },
+            ),
+            id="vllm-output-exceeds-window",
+        ),
+        pytest.param(
+            failure(
+                400,
+                {
+                    "message": "'max_tokens' or 'max_completion_tokens' is too large: 4096. This "
+                    "model's maximum context length is 4096 tokens and your request has 10 input "
+                    "tokens (4096 > 4096 - 10)."
+                },
+            ),
+            id="vllm-output-equals-window",
+        ),
+        pytest.param(
+            failure(
+                400,
+                {
+                    "message": "This model's maximum context length is 4096 tokens. However, you "
+                    "requested 5200 tokens (1000 in the messages, 4200 in the completion)."
+                },
+            ),
+            id="vllm-old-completion-exceeds-window",
+        ),
         pytest.param(httpx.Response(400, text="bad request"), id="400-not-json"),
         pytest.param(httpx.Response(400, json=["unexpected"]), id="400-not-an-object"),
         pytest.param(failure(401, {"message": "Incorrect API key provided"}), id="401"),
@@ -710,6 +757,20 @@ async def test_run_configuration_errors_propagate_unchanged(response):
         await adapter.run("", OPENING, [])
 
     assert exc_info.value.response.status_code == response.status_code
+
+
+def test_is_context_overflow_huge_number_in_message_does_not_raise():
+    """메시지는 신뢰하지 않는 입력이다 — 정수 변환 상한을 넘는 숫자열이 예외로 새면 안 된다."""
+    message = f"maximum context length: {'9' * 5000} > 4096 - 10"
+
+    assert _is_context_overflow(failure(400, {"message": message})) is True
+
+
+def test_is_context_overflow_repetitive_message_is_judged_without_quadratic_scan():
+    """정규식이 긴 반복 입력에서 이차 시간을 쓰면 동기 호출이라 이벤트 루프가 선다."""
+    message = "context length is 1 tokens " * 8000 + "1" * 200_000
+
+    assert _is_context_overflow(failure(400, {"message": message})) is True
 
 
 async def test_run_redirect_is_not_followed():
