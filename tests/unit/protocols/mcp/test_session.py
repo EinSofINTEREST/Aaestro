@@ -422,6 +422,17 @@ async def test_arguments_over_the_proxy_cap_are_val_002_before_the_call_and_not_
     assert (await session.call_tool("search", {"q": "x"})).content == "search"
 
 
+async def test_an_unbound_tool_name_that_cannot_be_encoded_is_still_mcp_002():
+    """크기 측정이 이름의 짝 없는 surrogate 에서 터지면 MCP_002 대신 날 예외가 올라간다."""
+    session = http_session(RecordingHttpClient(), proxy_url="http://egress:8081/mcp")
+    await session.initialize()
+
+    with pytest.raises(AaestroError) as exc_info:
+        await session.call_tool("bad\ud800", {})
+
+    assert exc_info.value.code == "MCP_002"
+
+
 async def test_an_oversized_call_does_not_spend_the_half_open_attempt(monkeypatch):
     """breaker 보다 먼저 잰다 — 뒤에 재면 열린 circuit 의 유일한 시험 호출을 써 버린다."""
     client = RecordingHttpClient()

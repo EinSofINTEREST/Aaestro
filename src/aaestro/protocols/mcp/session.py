@@ -115,7 +115,9 @@ def _request_size(tool: str, arguments: Mapping[str, Any]) -> int:
         "method": "tools/call",
         "params": {"name": tool, "arguments": arguments, "_meta": {}},
     }
-    return len(json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode())
+    # 크기만 잰다 — 보낼 수 없는 이름 (짝 없는 surrogate) 의 거절은 뒤의 tool 조회 · 전송이 한다
+    encoded = json.dumps(message, ensure_ascii=False, separators=(",", ":"))
+    return len(encoded.encode("utf-8", "surrogatepass"))
 
 
 async def _sleep(delay: float) -> None:
