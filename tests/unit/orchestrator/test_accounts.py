@@ -319,7 +319,7 @@ def test_set_status_on_a_corrupted_row_raises_and_changes_nothing(store, value, 
     assert row == ("active", value)
 
 
-def test_reads_of_an_inactive_account_return_none_without_looking_at_the_row(store):
+def test_reads_of_an_inactive_account_with_a_corrupted_hash_return_none(store):
     store.create("alice", HASH, store.issue_invite().code, max_accounts=10)
     store.set_status("alice", "inactive")
     corrupt_row(store, "alice", "password_hash", b"x")
