@@ -1083,7 +1083,7 @@ class RunService:
     async def close(self) -> None:
         """Cancel every driver, wait for their cleanup, then stop the services.
 
-        시작 전에 끊긴 드라이버의 임대는 여기서 놓는다 — 기록은 ``running`` 그대로라 바로 재개된다.
+        시작 전에 끊긴 드라이버의 임대는 여기서 놓는다 — 만료를 기다리지 않고 재개를 받는다.
 
         드라이버마다 한 번씩만 끊고 정리를 병렬로 기다린다. 바깥 취소(종료 timeout)가 오면
         드라이버에 취소를 한 번 더 넣어 정리를 끊고, 그것들이 끝난 뒤 서비스를 정지하고 취소를

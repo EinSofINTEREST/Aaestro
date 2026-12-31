@@ -69,6 +69,36 @@ async def test_a_resume_whose_pin_failed_can_be_resumed_right_away(tmp_path, can
     assert (record.status, record.deployment_id) == ("completed", "dep-1")
 
 
+async def test_a_service_resume_whose_read_after_the_claim_failed_can_be_resumed(tmp_path):
+    runs, run_id, calls, resume = await a_service_resume(tmp_path)
+    before, failure = list(calls), store_down()
+    manager = runs.submitter.manager
+    claim, recorded = manager.claim, manager.recorded
+
+    def broken_recorded(_run_id: str) -> Any:
+        raise failure
+
+    def claimed_then_down(claimed_id: str) -> float | None:
+        until = claim(claimed_id)
+        assert until is not None
+        manager.recorded = broken_recorded  # type: ignore[method-assign]
+        return until
+
+    manager.claim = claimed_then_down  # type: ignore[method-assign]
+    with pytest.raises(AaestroError) as caught:
+        await resume()
+
+    assert caught.value is failure
+    assert lease_of(runs, run_id) == ("running", 0.0)
+    assert calls == before
+    manager.claim, manager.recorded = claim, recorded  # type: ignore[method-assign]
+
+    await resume()
+    await service.settle(runs)
+
+    assert lease_of(runs, run_id)[0] == "waiting_human"  # 이어서 돌아 같은 게이트를 다시 묻는다
+
+
 # --- 시작 전에 취소된 mission 구동기 --------------------------------------------------
 
 
@@ -153,6 +183,31 @@ async def test_close_releases_the_lease_of_a_driver_that_never_started(tmp_path,
     await starting
 
 
+async def test_close_releases_the_lease_a_fork_renewed_while_preparing(tmp_path):
+    runs, run_id, _, start = await a_fork(tmp_path)
+    prepare_fork = runs.submitter.prepare_fork
+    renewed: list[float] = []
+
+    async def renewing(*args: Any, **kwargs: Any) -> float:
+        newer = await prepare_fork(*args, **kwargs) + 1
+        assert runs.store.renew(run_id, runs.submitter.manager.lease.owner, newer)
+        renewed.append(newer)
+        return newer
+
+    runs.submitter.prepare_fork = renewing  # type: ignore[method-assign]
+    closing: list[asyncio.Task[None]] = []
+
+    def close_first() -> None:
+        assert lease_of(runs, run_id) == ("running", renewed[0])
+        closing.append(asyncio.create_task(runs.close()))
+
+    before_drive(runs, close_first)
+    await start()
+    await closing[0]
+
+    assert lease_of(runs, run_id) == ("running", 0.0)
+
+
 async def unstarted(tmp_path) -> tuple[RunService, list[str]]:
     """시작 전에 끊긴 구동기 하나를 쥔 서비스와, 종료 뒤 단계가 돈 순서."""
     runs, run_id, _, submit = await a_submit(tmp_path)
@@ -225,6 +280,19 @@ async def test_a_failing_release_does_not_stop_the_shutdown(tmp_path):
 
     assert [e["run_id"] for e in logs if e["event"] == "claimed run lease not released"] == ["r-1"]
     assert steps == ["services", "checkpointer"]
+
+
+async def test_failing_to_stop_the_services_still_closes_the_checkpointer(tmp_path):
+    runs, steps = await unstarted(tmp_path)
+
+    async def broken_stop() -> None:
+        raise store_down()
+
+    runs.submitter.stop_services = broken_stop  # type: ignore[method-assign]
+    with pytest.raises(AaestroError, match="store down"):
+        await runs.close()
+
+    assert steps == ["checkpointer"]
 
 
 async def test_overlapping_drivers_that_never_started_each_let_go_of_their_own_lease(tmp_path):

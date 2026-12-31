@@ -1044,7 +1044,11 @@ class RunSubmitter:
         if claimed is not None:
             # 위 읽기는 claim 전 값이다 — 소유자가 그 사이 기록을 더 썼을 수 있다 (성공한 회차의
             # 실패 연속 0 · 회차 번호). claim 은 조건부 갱신이라 이 뒤의 기록은 이 프로세스만 쓴다
-            previous = self.manager.recorded(run_id) or previous
+            try:
+                previous = self.manager.recorded(run_id) or previous
+            except BaseException:
+                self._let_go(topology, run_id, claimed)
+                raise
             previous.lease_until = claimed
             try:
                 resumed = await self._continue(
