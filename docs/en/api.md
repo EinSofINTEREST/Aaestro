@@ -130,7 +130,8 @@ routes below do not exist — they answer like any other unknown path — and no
 - While the account store cannot be read, a failed login is that same `401` for every name (a
   signed-up account gets it even with the right password); accounts in the account file still log in
   with the right password. Operators learn of the failure from the WARN log `account store failed` and the metric
-  `aaestro_login_store_failures_total`.
+  `aaestro_login_store_failures_total`. A single damaged account row (session generation or
+  password hash of the wrong type, or an unknown status) does the same for that name only.
 - Failures are counted per submitted name, known or not, so the answers never tell an account
   from a non-account. After five failures for a name within 15 minutes, that name gets `429` `LOGIN_002` with
   `Retry-After: 900` until the 15 minutes are over. An attempt is counted as a failure before its
@@ -224,7 +225,8 @@ other absent route.
   `operator` sessions and the token are not affected.
 - A deactivated account still counts toward `signup_max_accounts` and keeps its name. Both
   transitions answer `200` even when the status does not change; a name not in the store — an
-  operator in the account file included — is `NF_001`.
+  operator in the account file included — is `NF_001`. A row with a damaged session generation
+  answers `500` `STOR_003` and nothing changes — fix that row in the account store file.
 - Deactivating does not drain runs or tear down deployments; what the user submitted stays
   (cleanup is #1115).
 - Logs: `invite issued` and `invite revoked` carry the invite `id`, `account status changed` carries
