@@ -264,6 +264,8 @@ class AgentRuntime:
                     steerable=reason is None,
                     unsteerable=reason,
                     pending_steers=pending,
+                    compactions=loop.compactions if loop else 0,
+                    last_compaction=loop.last_compaction if loop else None,
                 )
             )
         return listed

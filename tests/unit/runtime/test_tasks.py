@@ -479,3 +479,32 @@ async def test_steer_agent_refusal_is_raised_as_is_and_logged_with_the_target():
     )
     assert "SECRET" not in repr(logs)
     assert not [e for e in logs if e["event"] == "steer forwarded to agent"]
+
+
+async def test_list_tasks_carries_compaction_and_accepts_an_old_agentd_answer():
+    from aaestro.core.agent import TaskCompaction
+
+    compacted = progress("r-new").model_copy(
+        update={
+            "compactions": 2,
+            "last_compaction": TaskCompaction(
+                stage="summarize", trigger="overflow", turn=3, tokens_before=900, tokens_after=300
+            ),
+        }
+    )
+    # 두 필드가 없는 옛 agentd 의 답 — 기본값으로 읽힌다
+    old = TaskProgress.model_validate(
+        {k: v for k, v in progress("r-old").model_dump().items() if k not in _NEW_FIELDS}
+    )
+
+    listing = await ReplicaTasks(
+        await _with_clients(FakeClient([compacted]), FakeClient([old]))
+    ).list_tasks(ECHO)
+
+    by_ref = {t.ref: t for t in listing.tasks}
+    assert by_ref["r-new"].compactions == 2
+    assert by_ref["r-new"].last_compaction.tokens_after == 300
+    assert (by_ref["r-old"].compactions, by_ref["r-old"].last_compaction) == (0, None)
+
+
+_NEW_FIELDS = {"compactions", "last_compaction"}
