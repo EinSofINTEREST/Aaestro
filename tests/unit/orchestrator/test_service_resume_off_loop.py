@@ -316,6 +316,54 @@ async def test_a_mission_whose_graph_cannot_be_built_fails_and_frees_its_slot(tm
     assert record.error_code == ErrorCode.GRAPH_001
 
 
+# --- 종료 중 새로 뜬 구동기 (B) -------------------------------------------------------------
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_close_stops_a_driver_submitted_by_an_ending_run(tmp_path, interrupted):
+    """종료 훅이 다음 run 을 내던 중에 닫으면, 미룬 취소는 새 드라이버가 뜬 뒤에 온다."""
+    runs = mission.process(
+        str(tmp_path / "runs.db"), mission.durable_saver(), mission.gated_mission(gated=False)
+    )
+    tasks: list[asyncio.Task[Any]] = []
+    real, announce = runs._drive, runs._announce  # noqa: SLF001
+
+    def drive(run_id: str, *args: Any, **kwargs: Any) -> None:
+        real(run_id, *args, **kwargs)
+        tasks.append(runs.drivers[run_id])
+
+    runs._drive = drive  # type: ignore[method-assign]  # noqa: SLF001
+    held = Stuck(announce)
+
+    async def submit_next(run_id: str) -> None:
+        if run_id == "r-1":
+            runs._announce = held  # type: ignore[method-assign]  # noqa: SLF001
+            await runs.submit("dep-1", {"query": "q"}, run_id="r-2")
+
+    runs.on_run_ended = submit_next
+    alive: list[list[str]] = []
+    runs._resources.callback(  # noqa: SLF001
+        lambda: alive.append([task.get_name() for task in tasks if not task.done()])
+    )
+    await runs.submit("dep-1", {"query": "q"}, run_id="r-1")
+    await until(held.entered.is_set)
+    closing = asyncio.ensure_future(runs.close())
+    await spin(3)
+    if interrupted:
+        closing.cancel()
+        await spin(3)
+    held.release.set()
+    if interrupted:
+        with pytest.raises(asyncio.CancelledError):
+            await closing
+    else:
+        await closing
+
+    assert [task.get_name() for task in tasks] == ["r-1", "r-2"]
+    assert alive == [[]]  # checkpointer 가 닫힐 때 도는 드라이버가 없다
+    assert runs.store.get("r-2").lease_until == 0.0
+
+
 # --- service 정지 (C) -----------------------------------------------------------------
 
 

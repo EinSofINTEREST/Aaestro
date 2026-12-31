@@ -323,8 +323,12 @@ async def test_a_started_driver_is_no_longer_kept_as_unstarted(tmp_path):
     assert released == []  # 시작한 구동기의 임대는 submitter 의 정리가 놓는다
 
 
-async def test_close_leaves_the_lease_of_a_driver_about_to_start_alone(tmp_path, monkeypatch):
-    """종료가 드라이버를 다 끊은 뒤에 뜬 것은 곧 돈다 — 임대를 놓으면 다른 프로세스와 겹쳐 돈다."""
+@pytest.mark.parametrize("started", [False, True])
+async def test_close_stops_a_late_driver_and_releases_only_an_unstarted_lease(
+    tmp_path, monkeypatch, started
+):
+    """종료가 기다리는 사이 뜬 드라이버도 끊고 기다린다 — 시작한 것의 임대는 `close()` 가 놓지 않고,
+    시작 못 한 것의 임대는 끝난 뒤에 한 번만 놓는다."""
     runs, *_ = await a_submit(tmp_path)
     released: list[str] = []
     late: list[asyncio.Task[Any]] = []
@@ -332,18 +336,24 @@ async def test_close_leaves_the_lease_of_a_driver_about_to_start_alone(tmp_path,
 
     async def then_a_late_driver(tasks: Any) -> Any:
         failures = await real(tasks)
-        runs._drive(  # noqa: SLF001
-            "late", asyncio.Event().wait, let_go=lambda: released.append("late")
-        )
-        late.append(runs.drivers["late"])
+        if not late:
+            runs._drive(  # noqa: SLF001
+                "late",
+                asyncio.Event().wait,
+                let_go=lambda: released.append(f"done={late[0].done()}"),
+            )
+            late.append(runs.drivers["late"])
+            if started:
+                await spin(1)
         return failures
 
     monkeypatch.setattr(runs_module, "cancel_all_and_wait", then_a_late_driver)
+    # 끊을 드라이버가 하나는 있어야 종료가 기다린다
+    runs._drive("first", asyncio.Event().wait)  # noqa: SLF001
     await runs.close()
 
-    assert released == []
-    late[0].cancel()
-    await asyncio.wait(late, timeout=5)
+    assert late[0].cancelled()
+    assert released == ([] if started else ["done=True"])
 
 
 # --- 시작 전에 취소된 service 루프 -----------------------------------------------------

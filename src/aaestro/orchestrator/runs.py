@@ -11,7 +11,7 @@ import asyncio
 import re
 import threading
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -1088,35 +1088,30 @@ class RunService:
         드라이버마다 한 번씩만 끊고 정리를 병렬로 기다린다. 바깥 취소(종료 timeout)가 오면
         드라이버에 취소를 한 번 더 넣어 정리를 끊고, 그것들이 끝난 뒤 서비스를 정지하고 취소를
         다시 올린다 (`cancel_all_and_wait`) — 그래서 취소가 전파되기까지 잘린 정리와 서비스 정지만큼
-        더 걸릴 수 있다.
+        더 걸릴 수 있다. 기다리는 사이 새로 뜬 드라이버도 같은 방식으로 끊고 기다린다.
         """
         try:
             sweeper, self._sweeper = self._sweeper, None
             # sweeper 와 드라이버를 한 번에 끊는다 — 따로 기다리면 sweeper 를 기다리다 받은 바깥
             # 취소가 드라이버를 끊기 전에 빠져나가 드라이버가 닫힌 checkpointer 위에 남는다
-            failures = await cancel_all_and_wait(
-                [
-                    *([sweeper] if sweeper is not None else []),
-                    *self.drivers.values(),
-                    *self.superseded,
-                ]
-            )
-            for task, err in failures.items():
-                if task is sweeper:
-                    log.warning("approval gate sweeper ended with an error", exc_info=err)
-                    continue
-                run_id = task.get_name()
-                record = await asyncio.to_thread(self._lookup_for_log, run_id)
-                # 드라이버가 이미 ERROR 로 남긴 실패다 — 종료 경로의 반복이라 WARN
-                log.warning(
-                    "run driver failed while closing",
-                    graph=record.graph if record is not None else None,
-                    run_id=run_id,
-                    error_code=(
-                        err.code if isinstance(err, AaestroError) else ErrorCode.INTERNAL_001
-                    ),
-                    exc_info=err,
-                )
+            stopping: set[asyncio.Task[Any]] = {
+                *([sweeper] if sweeper is not None else []),
+                *self.drivers.values(),
+                *self.superseded,
+            }
+            interrupted: asyncio.CancelledError | None = None
+            while stopping:
+                try:
+                    await self._stop_tasks(stopping, sweeper)
+                except asyncio.CancelledError as err:
+                    # 새로 뜬 드라이버까지 멈춘 뒤에 올린다
+                    interrupted = err
+                # 끊긴 드라이버가 미룬 취소를 올리기 전에 다음 run 을 띄웠을 수 있다 (종료 훅의
+                # 제출). 시작 전에 끊긴 것은 `drivers` 에서 스스로 빠지지 않으므로 done 으로 거른다
+                stopping |= {*self.drivers.values(), *self.superseded}
+                stopping = {task for task in stopping if not task.done()}
+            if interrupted is not None:
+                raise interrupted
         finally:
             # 시작도 못 한 드라이버는 finally 를 타지 않아 스스로 빠지지도, 임대를 놓지도 않는다
             self.drivers.clear()
@@ -1133,6 +1128,26 @@ class RunService:
                 finally:
                     # 드라이버와 service 가 멈춘 뒤에 닫는다 — 정리 중의 마지막 저장이 커넥션을 쓴다
                     await self._resources.aclose()
+
+    async def _stop_tasks(
+        self, tasks: Iterable[asyncio.Task[Any]], sweeper: asyncio.Task[None] | None
+    ) -> None:
+        """`close()` 의 한 바퀴 — 태스크들을 끊고 기다린 뒤 취소가 아닌 실패를 남긴다."""
+        failures = await cancel_all_and_wait(tasks)
+        for task, err in failures.items():
+            if task is sweeper:
+                log.warning("approval gate sweeper ended with an error", exc_info=err)
+                continue
+            run_id = task.get_name()
+            record = await asyncio.to_thread(self._lookup_for_log, run_id)
+            # 드라이버가 이미 ERROR 로 남긴 실패다 — 종료 경로의 반복이라 WARN
+            log.warning(
+                "run driver failed while closing",
+                graph=record.graph if record is not None else None,
+                run_id=run_id,
+                error_code=(err.code if isinstance(err, AaestroError) else ErrorCode.INTERNAL_001),
+                exc_info=err,
+            )
 
     def _lookup_for_log(self, run_id: str) -> RunRecord | None:
         """종료 경로의 로그용 조회 — 저장소 실패가 남은 정리와 종료 결과를 바꾸지 않게 한다."""
