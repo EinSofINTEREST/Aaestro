@@ -39,7 +39,7 @@ from aaestro.orchestrator.runstore import (
     refuse_version_drift,
 )
 from aaestro.orchestrator.telemetry import STATUS_SKIPPED, OrchestratorTelemetry
-from aaestro.resilience import cancel_all_and_wait, outlast_thread
+from aaestro.resilience import cancel_all_and_wait, outlast_thread, settle_thread
 from aaestro.runtime.deployments import DeploymentStatus
 
 if TYPE_CHECKING:
@@ -223,6 +223,11 @@ class RunService:
     superseded: set[asyncio.Task[RunResult]] = field(default_factory=set)
     """같은 id 로 나중 드라이버가 뜨며 `drivers` 에서 밀려난, 아직 도는 드라이버 — `close()` 가 함께
     끊는다. 빠뜨리면 종료 뒤에 깨어나 임대를 놓거나 기록을 failed 로 쓴다."""
+    _unstarted: dict[asyncio.Task[RunResult], Callable[[], None]] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    """아직 첫 걸음을 떼지 않은 드라이버와 그 임대를 놓는 호출 — 시작 전에 끊기면 submitter 의
+    정리가 돌지 않으므로 `close()` 가 대신 놓는다 (#1258). 드라이버는 시작하자마자 스스로 빠진다."""
     results: OrderedDict[str, RunResult] = field(default_factory=OrderedDict)
     """완주한 mission 의 결과 — 최근 `max_results` 건만 쥔다. state 는 클 수 있고
     control plane 은 오래 산다; 전부 쥐면 메모리가 run 수만큼 자란다."""
@@ -326,6 +331,7 @@ class RunService:
                     topology, initial_state, run_id=run_id, announced=True, lease_until=until
                 ),
                 attempt,
+                let_go=lambda: self.submitter._let_go(topology, run_id, until),
             )
             if canceled:
                 raise asyncio.CancelledError
@@ -391,7 +397,12 @@ class RunService:
                     attempt = self._attempts[run_id] = self._attempts.get(run_id, 0) + 1
                 if not record.deployment_id:
                     # 옛 기록 — 이제 소유자라 빈 배포를 채울 수 있다 (저장소는 빈 값만 채운다)
-                    self._pin(run_id, topology, {}, deployment_id, attempt=attempt)
+                    try:
+                        self._pin(run_id, topology, {}, deployment_id, attempt=attempt)
+                    except BaseException:
+                        # 쥔 채 남으면 임대 만료까지 다시 재개되지 않는다 (#1258)
+                        self.submitter._let_go(topology, run_id, until)
+                        raise
                 return attempt
 
             # 가져온 뒤 구동 전에 끊기면 구동기 없는 running 이 남는다 — 취소는 띄운 뒤에 올린다
@@ -407,7 +418,10 @@ class RunService:
                 )
             self.results.pop(run_id, None)
             self._drive(
-                run_id, lambda: self.submitter.resume(topology, run_id, lease_until=until), took
+                run_id,
+                lambda: self.submitter.resume(topology, run_id, lease_until=until),
+                took,
+                let_go=lambda: self.submitter._let_go(topology, run_id, until),
             )
             if canceled:
                 raise asyncio.CancelledError
@@ -573,6 +587,7 @@ class RunService:
                         reservation=reservation,
                     ),
                     attempt,
+                    let_go=lambda: self.submitter._let_go(topology, run_id, until),
                 )
                 self.drivers[run_id].add_done_callback(lambda _: reservation.release())
         except Exception as err:
@@ -991,6 +1006,7 @@ class RunService:
                 forked,
                 lambda: self.submitter.fork(topology, point, run_id=forked, lease_until=until),
                 attempt,
+                let_go=lambda: self.submitter._let_go(topology, forked, until),
             )
         forked_record = await asyncio.to_thread(self._record, forked, topology)
         # patch 값은 싣지 않는다 — 키 수만
@@ -1067,6 +1083,8 @@ class RunService:
     async def close(self) -> None:
         """Cancel every driver, wait for their cleanup, then stop the services.
 
+        시작 전에 끊긴 드라이버의 임대는 여기서 놓는다 — 기록은 ``running`` 그대로라 바로 재개된다.
+
         드라이버마다 한 번씩만 끊고 정리를 병렬로 기다린다. 바깥 취소(종료 timeout)가 오면
         드라이버에 취소를 한 번 더 넣어 정리를 끊고, 그것들이 끝난 뒤 서비스를 정지하고 취소를
         다시 올린다 (`cancel_all_and_wait`) — 그래서 취소가 전파되기까지 잘린 정리와 서비스 정지만큼
@@ -1100,14 +1118,21 @@ class RunService:
                     exc_info=err,
                 )
         finally:
-            # 아직 시작도 못 한 드라이버는 finally 를 타지 않아 스스로 빠지지 않는다
+            # 시작도 못 한 드라이버는 finally 를 타지 않아 스스로 빠지지도, 임대를 놓지도 않는다
             self.drivers.clear()
             self.superseded.clear()
+            # 끝나지 않은 것은 곧 시작해 스스로 빠진다 — 도는 run 의 임대를 놓지 않게 남긴다
+            ended = [task for task in self._unstarted if task.done()]
+            releases = [self._unstarted.pop(task) for task in ended]
             try:
-                await self.submitter.stop_services()
+                if releases:
+                    await settle_thread(lambda: [let_go() for let_go in releases])
             finally:
-                # 드라이버와 service 가 멈춘 뒤에 닫는다 — 정리 중의 마지막 저장이 커넥션을 쓴다
-                await self._resources.aclose()
+                try:
+                    await self.submitter.stop_services()
+                finally:
+                    # 드라이버와 service 가 멈춘 뒤에 닫는다 — 정리 중의 마지막 저장이 커넥션을 쓴다
+                    await self._resources.aclose()
 
     def _lookup_for_log(self, run_id: str) -> RunRecord | None:
         """종료 경로의 로그용 조회 — 저장소 실패가 남은 정리와 종료 결과를 바꾸지 않게 한다."""
@@ -1516,6 +1541,8 @@ class RunService:
         run_id: str,
         driver: Callable[[], Awaitable[RunResult]],
         attempt: int | None = None,
+        *,
+        let_go: Callable[[], None] | None = None,
     ) -> None:
         """mission 드라이버를 이 서비스 소유의 태스크로 띄운다 — 결과는 끝나는 순간 기록된다.
 
@@ -1524,10 +1551,13 @@ class RunService:
         **팩토리**로 받는다: 태스크가 시작 전에 취소되면 미리 만든 코루틴은 한 번도
         await 되지 않은 채 버려진다. ``attempt`` 는 이 구동이 run 을 가져온 때의 재개 횟수다
         (`_fail`) — 호출자가 가져온 그 자리에서 잰 값을 넘긴다. 생략하면 지금 값이다 (테스트용).
+        ``let_go`` 는 호출자가 가져온 임대를 놓는 동기 호출이다 — 태스크가 시작 전에 끊기면
+        `close()` 가 스레드에서 부른다. 시작한 뒤의 임대는 submitter 가 놓는다.
         """
         taken = self._attempts.get(run_id, 0) if attempt is None else attempt
 
         async def run() -> RunResult:
+            self._unstarted.pop(task, None)
             try:
                 return await drive_and_notify()
             finally:
@@ -1586,7 +1616,9 @@ class RunService:
             # 같은 프로세스의 겹친 재개 — 덮어써도 앞선 드라이버의 소유는 놓지 않는다 (07 Async 5)
             self.superseded.add(previous)
             previous.add_done_callback(self.superseded.discard)
-        self.drivers[run_id] = asyncio.create_task(run(), name=run_id)
+        task = self.drivers[run_id] = asyncio.create_task(run(), name=run_id)
+        if let_go is not None:
+            self._unstarted[task] = let_go
 
 
 __all__ = ["RoutedClients", "RunService", "SteerableRuntime"]
