@@ -341,7 +341,7 @@ def full_app(tmp_path: Path, logins: Logins, *, token: str | None = TOKEN) -> Fa
         author=SimpleNamespace(),  # type: ignore[arg-type]
         builder=SimpleNamespace(),  # type: ignore[arg-type]
         deployments=SimpleNamespace(sidecar_hosts=lambda d, a: {}),  # type: ignore[arg-type]
-        runs=SimpleNamespace(),  # type: ignore[arg-type]
+        runs=SimpleNamespace(feedback=None),  # type: ignore[arg-type]
         access=registry,
         enforcer_token="enforcer-token",  # noqa: S106 — 테스트 토큰
         direct=SimpleNamespace(),  # type: ignore[arg-type]

@@ -19,6 +19,8 @@ from tests.fixtures.waiting import until
 
 
 class FakeRuns:
+    feedback = None  # 피드백 라우트 없음 (#1090)
+
     def __init__(self, store: InMemoryRunStore) -> None:
         self.store = store
         self.submitted: list[tuple[str, dict, str | None]] = []

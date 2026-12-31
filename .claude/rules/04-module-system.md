@@ -854,7 +854,13 @@ spec:
    선언 없는 그래프의 state 에는 없다. 신호는 관측용이라 라우팅을 바꾸지 않는다. `_` 로 시작하는 state 필드 이름은
    이미 예약이라 `_feedback` 필드를 선언할 수 없다
 4. `GRAPH_004` 로 끝난 run 의 반복 수 · 한도 도달은 `_iterations` 로 읽는다 (순환 edge 노드의 통과 수 = `max_iterations`)
-5. checkpoint 밖 저장 · API · `retention_days` 정리는 이 선언 밖이다 (후속 이슈)
+5. **checkpoint 밖 저장 · API** (#1090): `feedback` 을 선언한 mission 의 제출 · fork 때 피드백 기록을 만들고 (재개는 만들지 않는다 —
+   진행 중에도 평가를 받는다) 그때 선언한 신호 이름을 기록에 함께 남긴다 — 평가 · 조회 · 종료 신호의 판정은 이 스냅샷만 보고 지금
+   카탈로그의 선언을 보지 않는다 (종료 신호를 읽을 때 그래프 버전이 바뀌었거나 그래프가 없으면 저장하지 않고 WARN). completed · failed · stopped 로 끝나면 (control plane 종료가 구동기를 끊은 failed 포함) 선언한 신호를 checkpoint 의 `_feedback` · `_iterations` 에서 읽어
+   저장한다 (`feedback.py` `run_signals`, 저장소는 `orchestrator.run_store` 와 같은 sqlite 파일). `decisions` 는 조회 때 결정 이력에서
+   합치고 (`patched_fields` 는 키 이름만, `ratings` 는 `human_rating` 선언 때만 싣고 선언이 없으면 평가를 받지 않는다 `NF_001`) fork run 의 기록은 원본 checkpoint 의 횟수를 이어받으며, 기록 실패는 run 결과를 바꾸지 않는다 (WARN `run feedback not recorded`). 신호를 읽는 사이 같은 프로세스의 재개가 run 을 가져갔으면 옛 시도의 신호는 쓰지 않는다 (다른 control plane 의 재개는 알아채지 못한다). 운영자 라우트
+   `POST /v1/runs/{run_id}/feedback` · `GET /v1/runs/{run_id}/feedback` · `GET /v1/feedback` 은 `docs/en/api.md` 에 있다. `retention_days`
+   정리는 후속 #1091, 채널 평가는 #1092 다
 
 ### State Compaction — 필드별 압축 정책
 

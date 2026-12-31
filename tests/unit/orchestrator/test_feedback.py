@@ -35,24 +35,26 @@ def _rating(value="up", comment=None, by="alice", at=1.0):
 
 
 def test_create_existing_run_returns_false_and_keeps_record(store):
-    assert store.create("r1", "g1", 100.0, 1.0)
-    assert not store.create("r1", "g2", 999.0, 2.0)
+    assert store.create("r1", "g1", 100.0, 1.0, ())
+    assert not store.create("r1", "g2", 999.0, 2.0, ())
     record = store.get("r1")
     assert (record.graph, record.expires_at, record.created_at) == ("g1", 100.0, 1.0)
 
 
 def test_set_signals_and_add_rating_missing_run_return_false_without_rows(store):
     assert not store.set_signals("nope", {"a": 1})
-    assert not store.add_rating("nope", _rating())
+    assert store.add_rating("nope", _rating()) is None
     assert store.get("nope") is None
     assert store.list(limit=10) == []
 
 
 def test_add_rating_twice_keeps_both_in_order(store):
-    store.create("r1", "g", 100.0, 1.0)
-    store.add_rating("r1", _rating("up", "first"))
-    store.add_rating("r1", _rating("down", "second", by="bob"))
+    store.create("r1", "g", 100.0, 1.0, ())
+    first = store.add_rating("r1", _rating("up", "first"))
+    second = store.add_rating("r1", _rating("down", "second", by="bob"))
     record = store.get("r1")
+    # 돌려준 seq 는 그 쓰기의 것이다 — 같은 트랜잭션에서 올린 값
+    assert first is not None and second == record.seq > first
     assert [(r.rating, r.comment, r.by) for r in record.ratings] == [
         ("up", "first", "alice"),
         ("down", "second", "bob"),
@@ -60,14 +62,14 @@ def test_add_rating_twice_keeps_both_in_order(store):
 
 
 def test_set_signals_stores_dict(store):
-    store.create("r1", "g", 100.0, 1.0)
+    store.create("r1", "g", 100.0, 1.0, ())
     assert store.set_signals("r1", {"retries": 2, "nested": {"x": [1]}})
     assert store.get("r1").signals == {"retries": 2, "nested": {"x": [1]}}
 
 
 def test_list_after_seq_returns_newer_in_order_and_resurfaces_late_rating(store):
-    store.create("r1", "g", 100.0, 1.0)
-    store.create("r2", "g", 100.0, 1.0)
+    store.create("r1", "g", 100.0, 1.0, ())
+    store.create("r2", "g", 100.0, 1.0, ())
     first = store.list(limit=10)
     assert [r.run_id for r in first] == ["r1", "r2"]
     seen = first[-1].seq
@@ -80,7 +82,7 @@ def test_list_after_seq_returns_newer_in_order_and_resurfaces_late_rating(store)
 
 def test_list_filters_and_limit(store):
     for run_id, graph in (("r1", "ga"), ("r2", "gb"), ("r3", "ga")):
-        store.create(run_id, graph, 100.0, 1.0)
+        store.create(run_id, graph, 100.0, 1.0, ())
     store.add_rating("r1", _rating("down"))
     store.add_rating("r3", _rating("up"))
     assert [r.run_id for r in store.list(graph="ga", limit=10)] == ["r1", "r3"]
@@ -89,9 +91,9 @@ def test_list_filters_and_limit(store):
 
 
 def test_purge_removes_expired_except_keep_and_unexpired(store):
-    store.create("old", "g", 10.0, 1.0)
-    store.create("kept", "g", 10.0, 1.0)
-    store.create("fresh", "g", 500.0, 1.0)
+    store.create("old", "g", 10.0, 1.0, ())
+    store.create("kept", "g", 10.0, 1.0, ())
+    store.create("fresh", "g", 500.0, 1.0, ())
     store.add_rating("old", _rating())
     assert store.purge(100.0, keep={"kept"}) == 1
     assert store.get("old") is None
@@ -100,16 +102,16 @@ def test_purge_removes_expired_except_keep_and_unexpired(store):
 
 
 def test_seq_stays_monotonic_after_purge_removes_latest(store):
-    store.create("a", "g", 10.0, 1.0)
-    store.create("b", "g", 10.0, 1.0)
+    store.create("a", "g", 10.0, 1.0, ())
+    store.create("b", "g", 10.0, 1.0, ())
     top = store.get("b").seq
     store.purge(100.0, keep=set())
-    store.create("c", "g", 500.0, 2.0)
+    store.create("c", "g", 500.0, 2.0, ())
     assert store.get("c").seq > top
 
 
 def test_repr_hides_comment(store):
-    store.create("r1", "g", 100.0, 1.0)
+    store.create("r1", "g", 100.0, 1.0, ())
     store.add_rating("r1", _rating(comment="SECRET-BODY"))
     record = store.get("r1")
     assert "SECRET-BODY" not in repr(record.ratings[0])
@@ -119,7 +121,7 @@ def test_repr_hides_comment(store):
 def test_sqlite_reopen_keeps_records_and_seq_continues(tmp_path):
     path = tmp_path / "runs.db"
     first = SqliteFeedbackStore(path=path)
-    first.create("r1", "g", 100.0, 1.0)
+    first.create("r1", "g", 100.0, 1.0, ())
     first.set_signals("r1", {"k": 1})
     first.add_rating("r1", _rating(comment="c"))
     before = first.get("r1")
@@ -127,7 +129,7 @@ def test_sqlite_reopen_keeps_records_and_seq_continues(tmp_path):
     second = SqliteFeedbackStore(path=path)
     try:
         assert second.get("r1") == before
-        second.create("r2", "g", 100.0, 2.0)
+        second.create("r2", "g", 100.0, 2.0, ())
         assert second.get("r2").seq > before.seq
     finally:
         second.close()
@@ -141,7 +143,7 @@ def test_sqlite_concurrent_create_from_two_connections_has_one_winner(tmp_path):
 
     def race(s):
         barrier.wait()
-        results.append(s.create("r1", "g", 100.0, 1.0))
+        results.append(s.create("r1", "g", 100.0, 1.0, ()))
 
     try:
         threads = [threading.Thread(target=race, args=(s,)) for s in (a, b)]
@@ -155,8 +157,17 @@ def test_sqlite_concurrent_create_from_two_connections_has_one_winner(tmp_path):
         b.close()
 
 
+def test_create_keeps_the_declared_names_through_later_changes(store):
+    store.create("r1", "g", 100.0, 1.0, ("retries", "human_rating"))
+    store.create("r1", "g", 100.0, 1.0, ("errors",))  # 이미 있다 — 처음 선언이 남는다
+    store.set_signals("r1", {"retries": {}})
+    store.add_rating("r1", _rating())
+    assert store.get("r1").declared == ("retries", "human_rating")
+    assert store.list(limit=1)[0].declared == ("retries", "human_rating")
+
+
 def test_set_signals_moves_record_past_previous_seq(store):
-    store.create("r1", "g", 100.0, 1.0)
+    store.create("r1", "g", 100.0, 1.0, ())
     previous = store.get("r1").seq
     store.set_signals("r1", {"k": 1})
     assert store.get("r1").seq > previous
@@ -164,16 +175,16 @@ def test_set_signals_moves_record_past_previous_seq(store):
 
 
 def test_missing_run_calls_do_not_consume_seq(store):
-    store.create("r1", "g", 100.0, 1.0)
+    store.create("r1", "g", 100.0, 1.0, ())
     before = store.get("r1").seq
     assert not store.set_signals("nope", {"k": 1})
-    assert not store.add_rating("nope", _rating())
-    store.create("r2", "g", 100.0, 1.0)
+    assert store.add_rating("nope", _rating()) is None
+    store.create("r2", "g", 100.0, 1.0, ())
     assert store.get("r2").seq == before + 1
 
 
 def test_returned_and_passed_signals_are_copies(store):
-    store.create("r1", "g", 100.0, 1.0)
+    store.create("r1", "g", 100.0, 1.0, ())
     passed = {"a": {"b": [1]}}
     store.set_signals("r1", passed)
     seq = store.get("r1").seq
@@ -190,7 +201,7 @@ def test_purge_removes_ratings_of_expired_runs_only(tmp_path):
     s = SqliteFeedbackStore(path=tmp_path / "runs.db")
     try:
         for run_id in ("old", "kept"):
-            s.create(run_id, "g", 10.0, 1.0)
+            s.create(run_id, "g", 10.0, 1.0, ())
             s.add_rating(run_id, _rating())
         s.purge(100.0, keep={"kept"})
         count = lambda run_id: s._conn.execute(  # noqa: E731, SLF001
@@ -201,12 +212,21 @@ def test_purge_removes_ratings_of_expired_runs_only(tmp_path):
         s.close()
 
 
-@pytest.mark.parametrize("raw", ["{not json", "[]"])
-def test_sqlite_corrupt_signals_raise_permanent_stor_003_with_cause(tmp_path, raw):
+@pytest.mark.parametrize(
+    ("column", "raw"),
+    [
+        ("signals", "{not json"),
+        ("signals", "[]"),
+        ("declared", "{not json"),
+        ("declared", "{}"),
+        ("declared", "[1]"),
+    ],
+)
+def test_sqlite_corrupt_column_raises_permanent_stor_003_with_cause(tmp_path, column, raw):
     s = SqliteFeedbackStore(path=tmp_path / "runs.db")
     try:
-        s.create("r1", "g", 100.0, 1.0)
-        s._conn.execute("UPDATE run_feedback SET signals = ?", (raw,))  # noqa: SLF001
+        s.create("r1", "g", 100.0, 1.0, ())
+        s._conn.execute(f"UPDATE run_feedback SET {column} = ?", (raw,))  # noqa: S608, SLF001
         for call in (lambda: s.get("r1"), lambda: s.list(limit=1)):
             with pytest.raises(AaestroError) as caught:
                 call()
@@ -238,16 +258,16 @@ def test_sqlite_commit_failure_rolls_back_and_store_stays_usable(tmp_path):
     s._conn = FailingCommit()  # type: ignore[assignment]  # noqa: SLF001
     try:
         with pytest.raises(AaestroError) as caught:
-            s.create("r1", "g", 100.0, 1.0)
+            s.create("r1", "g", 100.0, 1.0, ())
         assert caught.value.code == ErrorCode.STOR_003
         assert s.get("r1") is None
-        assert s.create("r1", "g", 100.0, 1.0)
+        assert s.create("r1", "g", 100.0, 1.0, ())
     finally:
         s.close()
 
 
 _CALLS = {
-    "create": lambda s: s.create("r9", "g", 1.0, 1.0),
+    "create": lambda s: s.create("r9", "g", 1.0, 1.0, ()),
     "set_signals": lambda s: s.set_signals("r1", {}),
     "add_rating": lambda s: s.add_rating("r1", _rating()),
     "get": lambda s: s.get("r1"),
@@ -287,7 +307,7 @@ def test_sqlite_read_is_consistent_when_another_connection_rates_mid_read(tmp_pa
     path = tmp_path / "runs.db"
     a, b = SqliteFeedbackStore(path=path), SqliteFeedbackStore(path=path)
     b._conn.execute("PRAGMA busy_timeout = 0")  # noqa: SLF001  # 대기 없이 즉시 결과를 본다
-    a.create("r1", "g", 100.0, 1.0)
+    a.create("r1", "g", 100.0, 1.0, ())
     old_seq = a.get("r1").seq
     real = a._conn  # noqa: SLF001
     raced: list[object] = []

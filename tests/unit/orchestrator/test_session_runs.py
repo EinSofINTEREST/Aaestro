@@ -1731,6 +1731,8 @@ async def test_the_app_lifespan_closes_the_runs_even_when_the_sessions_fail_to_c
     order: list[str] = []
 
     class Runs:
+        feedback = None
+
         async def open(self) -> None:
             order.append("runs.open")
 

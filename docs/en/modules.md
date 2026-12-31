@@ -997,8 +997,9 @@ spec:
   cannot be named `_feedback` (field names starting with `_` are reserved).
 - **Iteration limits.** A run that stops with `GRAPH_004` already keeps its per-node pass counts in `_iterations`
   in the checkpoint; the pass count of the node on the cyclic edge equals that edge's `max_iterations`.
-- Storing feedback outside the checkpoint, an API for it and pruning by `retention_days` are not part of this
-  declaration yet.
+- **Storage and API** (#1090). The signals are also stored outside the checkpoint when the run ends — which ones is
+  fixed by the declaration at the time the run started — and read and rated through the [feedback routes](api.md#post-v1runsrun_idfeedback-get-v1runsrun_idfeedback-get-v1feedback).
+  Pruning by `retention_days` is a follow-up (#1091) and channel ratings are #1092.
 
 ## Display names
 
