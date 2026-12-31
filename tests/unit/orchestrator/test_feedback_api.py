@@ -951,10 +951,13 @@ async def test_bad_list_query_is_val_002_without_echo(tmp_path, params):
     [
         ("GET", "/v1/feedback", 200),
         ("GET", "/v1/runs/{run_id}/feedback", 200),
+        # 채널이 제출하지 않은 run 이다 — 채널 run 은 test_control_channel 이 본다 (#1092)
         ("POST", "/v1/runs/{run_id}/feedback", 201),
     ],
 )
-async def test_channel_token_cannot_reach_feedback_routes(tmp_path, method, path, reached):
+async def test_channel_token_cannot_reach_feedback_of_an_operator_run(
+    tmp_path, method, path, reached
+):
     runs, run_id = await _finished(tmp_path, _linear(feedback={"signals": ["human_rating"]}))
     path = path.format(run_id=run_id)
 

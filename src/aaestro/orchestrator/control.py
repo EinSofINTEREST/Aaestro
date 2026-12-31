@@ -71,7 +71,7 @@ from aaestro.orchestrator.accounts import (
 )
 from aaestro.orchestrator.bodies import DEFAULT_BODY_LIMIT, guard_body
 from aaestro.orchestrator.bodies import parsed as _parsed
-from aaestro.orchestrator.feedback_api import mount_feedback
+from aaestro.orchestrator.feedback_api import RATING_ROUTE, mount_feedback
 from aaestro.orchestrator.login import (
     LOGIN_PATH,
     LOGOUT_PATH,
@@ -222,14 +222,14 @@ def _audit_early_steer_refusal(request: Request, problem: AaestroError) -> None:
 
 
 def _requesters(request: Request) -> dict[str, str]:
-    """run 라우트 거절 줄의 ``requested_by`` (요청 토큰) · ``submitted_by`` (run 제출 주체, #1080).
+    """run 라우트 감사 줄의 ``requested_by`` (요청 토큰) · ``submitted_by`` (run 제출 주체, #1080).
 
     ``submitted_by`` 는 범위 검사 (`_run_scope`) 가 읽어 둔 기록의 값이고, 기록이 없으면 (운영자가
     모르는 run) 싣지 않는다. 검사 전 (state 없음) 이거나 run 라우트가 아니면 빈 값.
     """
     route = getattr(request.scope.get("route"), "path", None)
     requested = getattr(request.state, "submitted_by", None)
-    if requested is None or route not in (STEER_ROUTE, DECISIONS_ROUTE):
+    if requested is None or route not in (STEER_ROUTE, DECISIONS_ROUTE, RATING_ROUTE):
         return {}
     submitter = getattr(request.state, "run_submitted_by", None)
     owner = {"submitted_by": submitter} if submitter is not None else {}
@@ -735,7 +735,7 @@ def create_app(
     if runs is not None:
         _mount_runs(api, runs, channel_runs)
         if runs.feedback is not None:
-            mount_feedback(api, runs, runs.feedback)
+            mount_feedback(api, channel_runs, runs, runs.feedback, _requesters)
     if direct is not None:
         _mount_direct(api, direct)
     if sessions is not None:
