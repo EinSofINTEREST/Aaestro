@@ -678,3 +678,30 @@ def require_encodable(
                 details={**(details or {}), "kind": "not_encodable"},
             )
         )
+
+
+def require_within(
+    size: int,
+    limit: int,
+    *,
+    message: str,
+    agent: str | None = None,
+    details: Mapping[str, object] | None = None,
+) -> None:
+    """Refuse a request body larger than the receiver accepts, before any transport.
+
+    받는 쪽 상한을 넘는 본문을 전송 전에 ``VAL_002`` (``details.kind: too_large``) 로 거절한다 —
+    보내면 413 이 그 대상의 장애로 읽힌다. 크기만 싣고 본문은 싣지 않는다.
+
+    Raises:
+        AaestroError: VALIDATION/``VAL_002`` — retryable 아님.
+    """
+    if size > limit:
+        raise AaestroError(
+            ErrorCategory.VALIDATION,
+            ErrorCode.VAL_002,
+            message,
+            agent=agent,
+            retryable=False,
+            details={**(details or {}), "kind": "too_large", "size_bytes": size, "limit": limit},
+        )
