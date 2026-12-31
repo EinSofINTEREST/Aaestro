@@ -24,7 +24,7 @@ from aaestro.access.model import target_is_valid
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.identifiers import new_ulid
 from aaestro.core.manifest import MEMORY_ALIAS_CHARS
-from aaestro.core.topology import GraphMode
+from aaestro.core.topology import FeedbackSpec, GraphMode
 from aaestro.orchestrator.checkpoint import durable_checkpointer
 from aaestro.orchestrator.feedback import run_signals
 from aaestro.orchestrator.models import with_recorded_overrides
@@ -76,6 +76,9 @@ APPROVAL_SWEEP_INTERVAL_S = 15.0
 
 TIMEOUT_DECIDER = "system:timeout"
 """만료로 닫은 결정의 ``decided_by`` (#1004)."""
+
+FEEDBACK_READ_TIMEOUT_S = 10.0
+"""종료 신호를 checkpoint 에서 읽는 상한 — 멈춘 checkpointer 가 `close()` 를 붙잡지 않게."""
 
 INHERITED_PREFIX = "origin."
 """fork 가 이어받은 run space 의 별칭 머리 — 원본 별칭 앞에 붙는다 (#365)."""
@@ -231,9 +234,10 @@ class RunService:
     _sweeper: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
     """만료된 승인 게이트를 닫는 주기 태스크 (#1004) — `open()` 이 띄우고 `close()` 가 끊는다."""
     _handover: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
-    """재개의 가져오기 (`reopen`) 와 앞선 시도의 실패 기록 (`_fail`) 을 줄 세운다 — 생성은
-    서비스마다, 지키는 것은 `_attempts` 와 그 두 쓰기의 순서다. 둘 다 worker 스레드에서 돌아
-    (#996) 늦은 실패 기록이 같은 프로세스 (같은 소유자) 의 새 재개를 failed 로 덮을 수 있다."""
+    """재개의 가져오기 (`reopen`) 와 앞선 시도의 쓰기 — 실패 기록 (`_fail`) · 배포 채우기 (`_pin`) ·
+    피드백 신호 (`_write_signals`) — 를 줄 세운다. 생성은 서비스마다, 지키는 것은 `_attempts`
+    확인과 그 쓰기들의 순서다. 모두 worker 스레드에서 돌아 (#996) 늦은 쓰기가 같은 프로세스
+    (같은 소유자) 의 새 재개의 기록 · 신호를 덮을 수 있다."""
     _attempts: dict[str, int] = field(default_factory=dict, init=False, repr=False)
     """run 별 재개 횟수 — 드라이버가 뜰 때 읽어 두고 실패 기록이 더 나중 시도를 건드리지 않게 본다.
     shortcut: 재개한 run 마다 정수 하나가 남는다 (지우지 않는다), 오래 사는 프로세스에서 커지면
@@ -493,7 +497,8 @@ class RunService:
             # 기록된 결정은 되돌릴 수 없다 — 배포 채우기가 실패해도 감사 로그 · 메트릭은 먼저 남긴다
             self._decided(record, node_id, gate_id, decision, attempt, requested_by=requested_by)
             if not decision.resumes:
-                canceled = await self._record_feedback(run_id) or canceled
+                late = await self._record_feedback(run_id, attempt, interrupted=canceled)
+                canceled = canceled or late
             if reservation is not None:
                 answer = {"verdict": verdict, "patch": patch}
                 late = await self._carry_on(
@@ -607,7 +612,8 @@ class RunService:
                 attempt,
                 requested_by="operator",
             )
-            canceled = await self._record_feedback(run_id) or canceled
+            late = await self._record_feedback(run_id, attempt, interrupted=canceled)
+            canceled = canceled or late
         if canceled:
             raise asyncio.CancelledError
         return await asyncio.to_thread(self._known, run_id)
@@ -670,7 +676,10 @@ class RunService:
                     )
                     closed += 1
                     if not decision.resumes:
-                        canceled = await self._record_feedback(record.run_id) or canceled
+                        late = await self._record_feedback(
+                            record.run_id, attempt, interrupted=canceled
+                        )
+                        canceled = canceled or late
                     if skipping is not None and reservation is not None:
                         try:
                             late = await self._carry_on(
@@ -937,13 +946,13 @@ class RunService:
             # 그 기록이 이제 남의 것이라는 뜻이다
             if not (isinstance(err, AaestroError) and err.code == ErrorCode.GRAPH_006):
                 # 두 번째 취소가 와도 기록을 닫을 때까지 기다린다 — 올리는 것은 원래 예외다
-                await outlast_thread(self._fail, forked, attempt, err)
+                _, late = await outlast_thread(self._fail, forked, attempt, err)
                 if self._attempts.get(forked, 0) == attempt:  # 나중 시도의 결과는 그 시도의 것이다
                     self.results.pop(forked, None)  # 루프의 상태라 스레드 밖에서 지운다
                 # 구동기 밖에서 failed 로 닫힌 run — 같은 종료 신호를 남긴다 (#1090)
-                if await self._record_feedback(forked) and not isinstance(
-                    err, asyncio.CancelledError
-                ):
+                stopped = isinstance(err, asyncio.CancelledError)
+                again = await self._record_feedback(forked, attempt, interrupted=stopped or late)
+                if (late or again) and not stopped:
                     raise asyncio.CancelledError from err
             raise
         if point.iteration is None:
@@ -1316,20 +1325,52 @@ class RunService:
                 topology.metadata.name,
                 expires_at=now + spec.retention_days * 86400,
                 now=now,
+                declared=spec.signals,
             )
         except Exception as err:  # noqa: BLE001 — 피드백 기록 실패가 제출 결과를 바꾸지 않는다
             self._feedback_not_recorded(run_id, topology.metadata.name, err)
 
-    async def _record_feedback(self, run_id: str) -> bool:
-        """끝난 (completed · failed · stopped) mission 의 신호를 피드백 기록에 남긴다 (#1090).
+    async def _record_feedback(
+        self, run_id: str, attempt: int, *, interrupted: bool = False
+    ) -> bool:
+        """끝난 run 의 신호를 남기고, 그 사이 취소가 왔으면 True 를 돌려준다 (#1090).
 
-        끝나지 않았거나 (``waiting_human`` 등) 그래프가 ``feedback`` 을 선언하지 않았으면 아무것도
-        하지 않는다. 실패는 WARN 만 남기고 run 결과를 바꾸지 않는다. 도중에 온 취소는 삼키고 True 를
-        돌려준다 — 부른 쪽이 종료 처리를 마친 뒤 올린다. 한계: 신호를 읽는 도중 취소되면 그 run 의
-        신호는 남지 않는다 (기록은 빈 신호로 남고, 결과 기억 · 종료 훅 순서는 그대로다).
+        첫 취소는 신호를 다 남길 때까지 미루고 두 번째 취소는 읽기를 끊는다 (시작한 쓰기는 마친다) —
+        부른 쪽이 종료 처리를 마친 뒤 취소를 올린다. ``interrupted`` 는 부르기 전에 이미 취소됐다는
+        뜻이라 다음 취소가 곧 두 번째다. 두 취소가 모두 부르기 전에 소비됐으면 더 올 취소가 없다 —
+        그때는 읽기 상한 (``FEEDBACK_READ_TIMEOUT_S``) 이 기다림을 끝낸다. 한계: 끊기거나 상한을
+        넘긴 읽기의 신호는 남지 않는다 (결과 기억 · 종료 훅 순서는 그대로다).
         """
         if self.feedback is None:
             return False
+        writing = asyncio.create_task(self._write_signals(run_id, attempt))
+        swallowed = 0
+        while not writing.done():
+            try:
+                await asyncio.wait({writing})
+            except asyncio.CancelledError:
+                if interrupted or swallowed:
+                    writing.cancel()
+                swallowed += 1
+        # 미룬 취소는 취소 계수에서도 되돌린다 (`outlast_thread` 와 같다)
+        current = asyncio.current_task()
+        if current is not None:
+            for _ in range(swallowed):
+                current.uncancel()
+        return bool(swallowed)
+
+    async def _write_signals(self, run_id: str, attempt: int) -> None:
+        """끝난 (completed · failed · stopped) mission 의 신호를 피드백 기록에 쓴다.
+
+        끝나지 않았거나 (``waiting_human`` 등) 피드백 기록이 없으면 아무것도 하지 않는다. 만들
+        신호는 기록이 쥔 시작 때의 선언이 정한다. ``attempt`` 는 run 을 닫은 시도의 재개 횟수다
+        (닫기 전에 잰 값) — 신호를 읽는 사이 같은 프로세스의 재개가 가져갔으면 쓰지 않는다
+        (`_fail` 과 같다). 다른 프로세스의 재개는 이 횟수로 보이지 않는다. 실패와 checkpoint
+        읽기의 상한 초과는 WARN 만 남기고 run 결과를 바꾸지 않는다.
+        """
+        feedback = self.feedback
+        if feedback is None:
+            return
         graph: str | None = None
         try:
             record = await asyncio.to_thread(self.store.get, run_id)
@@ -1338,24 +1379,32 @@ class RunService:
                 or record.mode != GraphMode.MISSION.value
                 or record.status not in _ENDED
             ):
-                return False
+                return
             graph = record.graph
-            topology = self.catalog.graph(record.graph)
-            if topology.spec.feedback is None:
-                return False
+            opened = await asyncio.to_thread(feedback.get, run_id)
+            if opened is None:
+                return
+            topology = await asyncio.to_thread(self.catalog.graph, record.graph)
             # 다른 버전의 선언으로 지은 채널은 신호를 잘못 읽는다 (`ended_result` 와 같은 판정)
             refuse_version_drift(record, topology)
-            nodes, passes = await self.submitter.feedback_values(topology, run_id)
+            declared = FeedbackSpec.model_validate({"signals": opened.declared})
+            topology = topology.model_copy(
+                update={"spec": topology.spec.model_copy(update={"feedback": declared})}
+            )
+            async with asyncio.timeout(FEEDBACK_READ_TIMEOUT_S):
+                nodes, passes = await self.submitter.feedback_values(topology, run_id)
             signals = run_signals(
                 topology, error_code=record.error_code or None, nodes=nodes, passes=passes
             )
-            _, canceled = await outlast_thread(self.feedback.set_signals, run_id, signals)
-            return canceled
-        except asyncio.CancelledError:
-            return True
+
+            def written() -> None:
+                with self._handover:
+                    if self._attempts.get(run_id, 0) == attempt:
+                        feedback.set_signals(run_id, signals)
+
+            await outlast_thread(written)
         except Exception as err:  # noqa: BLE001 — 피드백 기록 실패가 run 결과를 바꾸지 않는다
             self._feedback_not_recorded(run_id, graph, err)
-            return False
 
     @staticmethod
     def _feedback_not_recorded(run_id: str, graph: str | None, err: Exception) -> None:
@@ -1461,6 +1510,9 @@ class RunService:
             try:
                 result = await driver()
             except asyncio.CancelledError:
+                # 종료가 끊은 run 은 submitter 가 failed 로 닫았다 — `close()` 는 드라이버를 기다린
+                # 뒤에 checkpointer 를 닫으므로 아직 읽힌다
+                await self._record_feedback(run_id, taken, interrupted=True)
                 raise
             except Exception as err:  # noqa: BLE001 — 드라이버의 예외는 여기서 끝난다 (05 Fail Gracefully)
                 # 제출 시점에 쓴 running 기록을 그대로 두면 영원히 "진행 중" 으로 보인다. 상태 충돌
@@ -1473,6 +1525,7 @@ class RunService:
                         if self._attempts.get(run_id, 0) == taken:  # 나중 시도의 결과는 남긴다
                             self.results.pop(run_id, None)  # 루프의 상태라 스레드 밖에서 지운다
                         if canceled:
+                            await self._record_feedback(run_id, taken, interrupted=True)
                             raise asyncio.CancelledError from err
                     except Exception as fail_err:  # noqa: BLE001 — 기록 실패가 구동 실패를 가리지 않는다 (#813)
                         # 예외 문자열은 싣지 않는다 — 저장소 오류에 값이 섞일 수 있다
@@ -1485,13 +1538,13 @@ class RunService:
                             exception_type=type(fail_err).__name__,
                         )
                 log.error("run driver failed", run_id=run_id, exc_info=err)
-                canceled = await self._record_feedback(run_id)
+                canceled = await self._record_feedback(run_id, taken)
                 await self._notify_ended(run_id)
                 if canceled:
                     raise asyncio.CancelledError from err
                 raise
             self._remember(run_id, result)
-            canceled = await self._record_feedback(run_id)
+            canceled = await self._record_feedback(run_id, taken)
             await self._notify_ended(run_id)
             if canceled:
                 raise asyncio.CancelledError

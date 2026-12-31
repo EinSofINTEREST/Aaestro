@@ -57,8 +57,11 @@ def _unknown_run() -> AaestroError:
     )
 
 
-def _view(record: FeedbackRecord, store: RunStore, declared: frozenset[str]) -> dict[str, Any]:
-    """조회 모양 — 결정 · 평가는 선언했을 때만 싣는다 (``reason`` · patch 값 · 평가 본문은 없다)."""
+def _view(record: FeedbackRecord, store: RunStore) -> dict[str, Any]:
+    """조회 모양 — 결정 · 평가는 run 을 시작할 때 선언한 것만 싣는다.
+
+    ``reason`` · patch 값 · 평가 본문은 없다.
+    """
     decisions = (
         [
             {
@@ -71,7 +74,7 @@ def _view(record: FeedbackRecord, store: RunStore, declared: frozenset[str]) -> 
             }
             for entry in store.decisions(record.run_id)
         ]
-        if "decisions" in declared
+        if "decisions" in record.declared
         else []
     )
     return {
@@ -84,7 +87,7 @@ def _view(record: FeedbackRecord, store: RunStore, declared: frozenset[str]) -> 
         "decisions": decisions,
         "ratings": [
             {"rating": r.rating, "by": r.by, "at": r.at, "comment_chars": len(r.comment or "")}
-            for r in (record.ratings if "human_rating" in declared else ())
+            for r in (record.ratings if "human_rating" in record.declared else ())
         ],
     }
 
@@ -92,24 +95,14 @@ def _view(record: FeedbackRecord, store: RunStore, declared: frozenset[str]) -> 
 def mount_feedback(api: APIRouter, runs: RunService, feedback: FeedbackStore) -> None:
     """피드백 라우트를 운영자 라우터에 붙인다."""
 
-    def declared_signals(graph: str) -> frozenset[str]:
-        try:
-            spec = runs.catalog.graph(graph).spec.feedback
-        except AaestroError:
-            return frozenset()  # 그래프가 사라졌다 — 선언을 판정할 수 없다
-        return frozenset() if spec is None else frozenset(spec.signals)
-
     async def views(records: list[FeedbackRecord]) -> list[dict[str, Any]]:
-        declared = {graph: declared_signals(graph) for graph in {r.graph for r in records}}
-        return await asyncio.to_thread(
-            lambda: [_view(r, runs.store, declared[r.graph]) for r in records]
-        )
+        return await asyncio.to_thread(lambda: [_view(r, runs.store) for r in records])
 
     @api.post("/v1/runs/{run_id}/feedback", status_code=status.HTTP_201_CREATED)
     async def rate_run(run_id: str, body: Annotated[Any, Body()]) -> dict[str, Any]:
         """Append a human rating to a run's feedback record.
 
-        기록이 없거나 그래프가 ``human_rating`` 을 선언하지 않았으면 ``NF_001`` 이다.
+        기록이 없거나 run 시작 때 ``human_rating`` 이 선언되지 않았으면 ``NF_001`` 이다.
         """
         request = parsed(body, RatingRequest)
         issuer = steer_issuer_problem(request.by)
@@ -121,7 +114,7 @@ def mount_feedback(api: APIRouter, runs: RunService, feedback: FeedbackStore) ->
                 details={"max_by_chars": MAX_STEER_BY_CHARS},
             )
         record = await asyncio.to_thread(feedback.get, run_id)
-        if record is None or "human_rating" not in declared_signals(record.graph):
+        if record is None or "human_rating" not in record.declared:
             raise _unknown_run()
         rating = Rating(
             rating=request.rating,

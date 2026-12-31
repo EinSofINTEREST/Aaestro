@@ -32,6 +32,7 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS run_feedback (
     run_id     TEXT PRIMARY KEY,
     graph      TEXT NOT NULL,
+    declared   TEXT NOT NULL,
     signals    TEXT NOT NULL DEFAULT '{}',
     created_at REAL NOT NULL,
     expires_at REAL NOT NULL,
@@ -70,6 +71,8 @@ class FeedbackRecord:
     """Feedback of one run. ``seq`` moves to a new store-wide value on every change.
 
     run 하나의 피드백. 바뀔 때마다 ``seq`` 가 저장소 전체에서 단조 증가하는 새 값이 된다.
+    ``declared`` 는 run 을 시작할 때 그래프가 선언한 신호 이름이다 — 그래프가 나중에 바뀌어도 이
+    run 의 평가 · 조회 판정은 이것만 본다.
     """
 
     run_id: str
@@ -77,6 +80,7 @@ class FeedbackRecord:
     created_at: float
     expires_at: float
     seq: int
+    declared: tuple[str, ...]
     signals: dict[str, Any] = field(default_factory=dict)
     ratings: tuple[Rating, ...] = ()
 
@@ -84,7 +88,9 @@ class FeedbackRecord:
 class FeedbackStore(Protocol):
     """Feedback storage contract (same file as the run store, separate tables)."""
 
-    def create(self, run_id: str, graph: str, expires_at: float, now: float) -> bool:
+    def create(
+        self, run_id: str, graph: str, expires_at: float, now: float, declared: Collection[str]
+    ) -> bool:
         """Create the record only if absent. Returns False if it already exists."""
         ...
 
@@ -184,11 +190,15 @@ class InMemoryFeedbackStore:
         self._seq += 1
         return self._seq
 
-    def create(self, run_id: str, graph: str, expires_at: float, now: float) -> bool:
+    def create(
+        self, run_id: str, graph: str, expires_at: float, now: float, declared: Collection[str]
+    ) -> bool:
         with self._lock:
             if run_id in self._records:
                 return False
-            self._records[run_id] = FeedbackRecord(run_id, graph, now, expires_at, self._bump())
+            self._records[run_id] = FeedbackRecord(
+                run_id, graph, now, expires_at, self._bump(), tuple(declared)
+            )
             return True
 
     def set_signals(self, run_id: str, signals: dict[str, Any]) -> bool:
@@ -258,20 +268,34 @@ def _storage_error(message: str, err: sqlite3.Error) -> AaestroError:
     )
 
 
-def _decode_signals(raw: str) -> dict[str, Any]:
+def _undecodable(column: str) -> AaestroError:
     # 손상된 행은 날 JSONDecodeError 대신 영구 STOR_003 으로 올린다 (원본 값은 싣지 않는다)
+    return AaestroError(
+        category=ErrorCategory.STORAGE,
+        code=ErrorCode.STOR_003,
+        message=f"feedback {column} could not be decoded",
+        retryable=False,
+    )
+
+
+def _decode_signals(raw: str) -> dict[str, Any]:
     try:
         value = json.loads(raw)
         if not isinstance(value, dict):
             raise ValueError("signals is not an object")
     except ValueError as err:
-        raise AaestroError(
-            category=ErrorCategory.STORAGE,
-            code=ErrorCode.STOR_003,
-            message="feedback signals could not be decoded",
-            retryable=False,
-        ) from err
+        raise _undecodable("signals") from err
     return value
+
+
+def _decode_declared(raw: str) -> tuple[str, ...]:
+    try:
+        value = json.loads(raw)
+        if not isinstance(value, list) or not all(isinstance(name, str) for name in value):
+            raise ValueError("declared is not a list of names")
+    except ValueError as err:
+        raise _undecodable("declared signals") from err
+    return tuple(value)
 
 
 @dataclass
@@ -321,14 +345,16 @@ class SqliteFeedbackStore:
         row = self._conn.execute("SELECT value FROM feedback_seq").fetchone()
         return int(row["value"])
 
-    def create(self, run_id: str, graph: str, expires_at: float, now: float) -> bool:
+    def create(
+        self, run_id: str, graph: str, expires_at: float, now: float, declared: Collection[str]
+    ) -> bool:
         with self._tx() as conn:
             if conn.execute("SELECT 1 FROM run_feedback WHERE run_id = ?", (run_id,)).fetchone():
                 return False
             conn.execute(
-                "INSERT INTO run_feedback (run_id, graph, created_at, expires_at, seq)"
-                " VALUES (?, ?, ?, ?, ?)",
-                (run_id, graph, now, expires_at, self._next_seq()),
+                "INSERT INTO run_feedback (run_id, graph, declared, created_at, expires_at, seq)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (run_id, graph, json.dumps(list(declared)), now, expires_at, self._next_seq()),
             )
             return True
 
@@ -402,6 +428,7 @@ class SqliteFeedbackStore:
                 created_at=row["created_at"],
                 expires_at=row["expires_at"],
                 seq=row["seq"],
+                declared=_decode_declared(row["declared"]),
                 signals=_decode_signals(row["signals"]),
                 ratings=tuple(ratings[row["run_id"]]),
             )

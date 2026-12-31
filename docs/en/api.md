@@ -1510,9 +1510,12 @@ that finds no slot leaves the gate open and is retried on the next sweep ([modul
 Feedback of a mission run: the signals the graph declared in `spec.feedback` ([modules](modules.md#feedback-collection))
 and the human ratings, kept outside the checkpoint in the run store's sqlite file (`orchestrator.run_store`, separate
 tables). The record is created when a run of a graph that declares `feedback` is submitted or forked (a resume does not
-create one), so a run can be rated while it is still running. When the run ends as `completed`, `failed` or `stopped`
-(driver exit, reject, a drain of a waiting run, gate expiry) the declared signals are read from the checkpoint and
-stored. A run of a fork continues the source checkpoint's counts, so the attempts and passes of the source before the fork point are part of its signals. A run that closes as `failed` because its fork could not be prepared also records its end signals. A failed write does not change the run's result — it is a WARN `run feedback not recorded`; if the process exits or the task is cancelled while the end signals are being recorded, the signals stay empty and nothing records them again. Operator token
+create one), so a run can be rated while it is still running. It keeps the signal names the graph declared at that
+point: changing or removing the graph later does not change which signals this run shows or whether it accepts ratings. The end
+signals still need the graph at the version the run started with — if the version changed or the graph is gone when the
+run ends, they are not stored (the same WARN as a failed write). When the run ends as `completed`, `failed` or `stopped`
+(driver exit, a control plane shutdown that stops the driver, reject, a drain of a waiting run, gate expiry) the declared signals are read from the checkpoint and
+stored. A run of a fork continues the source checkpoint's counts, so the attempts and passes of the source before the fork point are part of its signals. A run that closes as `failed` because its fork could not be prepared also records its end signals. A failed write does not change the run's result — it is a WARN `run feedback not recorded`; a cancellation (such as a control plane shutdown) that arrives while the end signals are being recorded waits for them, but a second one (the shutdown timeout) stops the read, and reading the checkpoint is limited to 10 seconds (past it, the same WARN); then, or when the process is killed meanwhile, they are not stored and nothing records them again. When a resume in the same control plane takes the run over meanwhile, the signals of the earlier attempt are dropped; a resume by another control plane is not detected. Operator token
 only; a channel token is refused.
 
 ```bash
@@ -1528,17 +1531,17 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 | `comment` | Optional, at most 1000 characters, no control characters. It is stored but never returned or logged — responses carry `comment_chars` only. |
 
 `201`: `{"run_id", "seq"}`. Ratings are append-only. `seq` is a store-wide counter that moves to a new value on every
-change of a record; the `seq` in the response is the one this rating created. A run whose graph does not declare
-`human_rating` takes no ratings (`NF_001`, nothing stored).
+change of a record; the `seq` in the response is the one this rating created. A run whose graph did not declare
+`human_rating` when the run started takes no ratings (`NF_001`, nothing stored).
 
 `GET /v1/runs/{run_id}/feedback` returns one record:
 `{run_id, graph, seq, created_at, expires_at, signals, decisions, ratings}`.
 
 | Field | |
 |---|---|
-| `signals` | Only the names the graph declared. `retries`: `{node: {attempts, error_codes}}`. `revision_count`: `{node: {passes, max_iterations, reached}}`, keyed by the source node of each edge that declares `max_iterations`. `errors`: `{run, nodes}` — the run's error code and, per node, `tool_failures` and `model_switches`. Values are codes, identifiers and counts only. |
-| `decisions` | Present when `decisions` is declared; merged from the decision history at read time: `{gate_id, node_id, verdict, decided_by, decided_at, patched_fields}`. `patched_fields` is key names only — no reason, no patch values. Otherwise `[]`. |
-| `ratings` | Present when `human_rating` is declared: `{rating, by, at, comment_chars}` per rating. Otherwise `[]`. |
+| `signals` | Only the names the graph declared when the run started. `retries`: `{node: {attempts, error_codes}}`. `revision_count`: `{node: {passes, max_iterations, reached}}`, keyed by the source node of each edge that declares `max_iterations`. `errors`: `{run, nodes}` — the run's error code (`null` when the record has none, including a run closed as `failed` by a control plane shutdown) and, per node, `tool_failures` and `model_switches`. Values are codes, identifiers and counts only. |
+| `decisions` | Present when `decisions` was declared when the run started; merged from the decision history at read time: `{gate_id, node_id, verdict, decided_by, decided_at, patched_fields}`. `patched_fields` is key names only — no reason, no patch values. Otherwise `[]`. |
+| `ratings` | Present when `human_rating` was declared when the run started: `{rating, by, at, comment_chars}` per rating. Otherwise `[]`. |
 
 `GET /v1/feedback?graph=&after_seq=&rating=&limit=` lists records in ascending `seq` with `seq > after_seq`
 (`graph` and `rating` are optional filters; `limit` is 1–200, default 50; `after_seq` is 0 to 2^63-1, anything else is `VAL_002`). The response is
@@ -1547,7 +1550,7 @@ empty).
 
 | Status | Code | When |
 |---|---|---|
-| `404` | `NF_001` | There is no record: the run is unknown, or its graph does not declare `feedback` (for a rating: or does not declare `human_rating`). |
+| `404` | `NF_001` | There is no record: the run is unknown, or its graph did not declare `feedback` when it started (for a rating: or did not declare `human_rating`). |
 | `400` | `VAL_002` | The body is malformed or has an unknown key, `rating` is not `up` or `down`, `by` breaks its rule, or `comment` is too long or has control characters. The received value is not echoed. |
 
 The audit log line `run feedback rating recorded` carries `run_id`, `graph`, `rating` and `comment_chars`. Purging
