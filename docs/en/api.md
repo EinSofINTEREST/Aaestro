@@ -2802,7 +2802,7 @@ envelope of [Errors](#errors) and carries a code. The header goes only with the 
 | `ACC_002` | `503` | no decision — the registry is unreachable |
 | `VAL_002` | `400`, `405`, `431` | malformed request, wrong method, headers too large |
 | `NF_001` | `404` | unknown provider, remote MCP server or MCP session |
-| `NET_001` | `502` (retryable) | a CONNECT destination does not resolve; a destination, provider or remote MCP server cannot be connected to |
+| `NET_001` | `502` (retryable) | a CONNECT destination, remote MCP server or plain-`http` provider does not resolve; a destination, provider or remote MCP server cannot be connected to |
 | `CFG_001` | `502` | plain `http` refused; the remote MCP server echoed the proxy's credential |
 | `CFG_002` | `502` | the declared MCP credential is not provided to the proxy |
 
