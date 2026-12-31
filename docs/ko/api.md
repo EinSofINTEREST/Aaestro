@@ -1449,7 +1449,14 @@ control plane 아래, 에이전트 자신의 Control API (runtime 토큰만 — 
 `node_id`, `graph`, `started_at`, `turn` (0 부터, `steer` 이벤트가 싣는 번호와 같다), `max_turns`,
 `phase` (`waiting` · `model` · `tools` · `null`), `last_tool` (이름만 — 인자는 싣지 않는다),
 `steerable`, `unsteerable` (안 되는 이유: `executor_unsupported` · `decision_task` · `turn_limit` ·
-`queue_full` · `not_started`), `pending_steers`.
+`queue_full` · `not_started`), `pending_steers`, `compactions` (정수, 기본 0 — 이 실행에서 대화에 반영된
+대화 컴팩션 단계 수, `clear` · `summarize` 를 각각 세고 실패한 단계는 세지 않는다 — `compaction` 스트림
+이벤트와 같은 기준), `last_compaction` (없으면 `null` — `{stage, trigger, turn, tokens_before,
+tokens_after}`, 토큰은 추정) 이다. 수치와 닫힌 어휘만 싣고 대화 · 요약문 · 에러 문구는 싣지 않는다. 진행 중
+태스크에만 있다: 끝난 태스크의 컴팩션은 run 타임라인 · `TaskResult` 에 남지 않는다 (로그 · 메트릭이 남긴다).
+스트림을 읽지 않는 호출자 (그래프 노드 · CLI · Web UI) 는 컴팩션을 여기서 본다. 업그레이드 순서: 제약
+없음 — 옛 control plane 은 두 필드를 버려 컴팩션을 보여 주지 않을 뿐이고, 옛 agentd 의 답은 새 control plane 이
+기본값 (0 · `null`) 으로 받는다. 보려면 control plane 과 agentd 를 모두 올린다 (커스텀 이미지는 새 base 로 다시 굽는다).
 
 `ref` 는 에이전트가 실행마다 발급하는 불투명한 값이다. 권한 경계가 아니다 — runtime 토큰 뒤에서만
 닿는다. peer 에게서 받은 태스크는 `task_id` 만으로 가리킬 수 없으므로 (키가 호출자와 `task_id` 다)
@@ -1642,7 +1649,7 @@ control plane 은 `cancel forwarded to agent` (`agent`, `graph="direct"`, `run_i
 
 `tool_result` 이벤트는 모델이 읽는 것과 같은 방식으로 JSON 변환한 도구 결과를 싣는다 (문자열은 그대로이고, 그 밖의 값은 JSON 직렬화를 한 번 거치며 JSON 타입이 아닌 것은 `str()` 로 쓴다). MCP 결과는 `{"content", "is_error"}` 모양을 유지해 소비자가 도구가 보고한 오류를 볼 수 있다. JSON 이 담지 못하는 수 (`NaN`, `±inf`) 는 이벤트에서 `null` 이고 모델 본문에는 그대로 남는다. `MAX_TOOL_RESULT_CHARS` (20000자) 를 넘는 결과는 잘리며, 이때 이벤트 값은 원래 객체가 아니라 무력화된 잘린 문자열 (`(truncated: …)` 꼬리 포함) 이다. MCP 결과는 `{"content": <그 문자열>, "is_error"}` 를 유지한다. 상한 이하 결과는 원값 그대로다. 그래도 직렬화할 수 없는 이벤트는 스트림을 끊지 않고 종류별로 대체한다. `tool_result` 는 `result` 없이 `error` (MCP 도구는 `MCP_003`, 그 밖은 `SKILL_001`, `tool result not serializable: <tool>`) 를 실어 보내고, `tool_call` 은 `arguments` 를 비워 보내고, `done` · `error` 는 스트림을 끝내는 `error` 이벤트 하나 (`INTERNAL_001`) 로 바꾸고, 그 밖의 이벤트 (`token` · `steer` 등) 는 `WARN` 만 남기고 건너뛴다. 실패를 알리는 것은 종료 이벤트의 대체뿐이라, 스트림이 태스크 실패를 알린 뒤 계속 이어지지 않는다.
 
-`compaction` 이벤트는 기본 루프가 적용한 대화 컴팩션 단계를 알린다 ([대화 컴팩션](modules.md#대화-컴팩션-context)). 필드는 `stage` (`clear` 또는 `summarize`), `trigger` (`threshold` 또는 `overflow`), `turn`, `tokens_before` · `tokens_after` (추정), `cleared` (비운 도구 결과 수), `folded_messages` 이다. 대화 · 요약문 · 에러 문구는 싣지 않는다. 성공한 단계만 알리고 실패 · 건너뜀은 로그 · 메트릭에만 남는다. 임계 단계는 그 턴의 모델 호출 앞 턴 경계 (`steer` 이벤트와 같은 자리) 에서, 초과 복구 단계는 그 턴의 호출이 성공한 뒤 출력 전에 나온다. 종료 이벤트 뒤에는 없다. direct 스트림 (`POST /v1/agents/{name}/stream`, agentd `/v1/stream`) 만 이 이벤트를 본다. 그래프 노드 태스크 · A2A 수신 · `agent-invoke` (동기) · Web UI Run 탭 (`GET /v1/tasks` 폴링) 은 스트림을 쓰지 않아 보지 못한다.
+`compaction` 이벤트는 기본 루프가 적용한 대화 컴팩션 단계를 알린다 ([대화 컴팩션](modules.md#대화-컴팩션-context)). 필드는 `stage` (`clear` 또는 `summarize`), `trigger` (`threshold` 또는 `overflow`), `turn`, `tokens_before` · `tokens_after` (추정), `cleared` (비운 도구 결과 수), `folded_messages` 이다. 대화 · 요약문 · 에러 문구는 싣지 않는다. 성공한 단계만 알리고 실패 · 건너뜀은 로그 · 메트릭에만 남는다. 임계 단계는 그 턴의 모델 호출 앞 턴 경계 (`steer` 이벤트와 같은 자리) 에서, 초과 복구 단계는 그 턴의 호출이 성공한 뒤 출력 전에 나온다. 종료 이벤트 뒤에는 없다. direct 스트림 (`POST /v1/agents/{name}/stream`, agentd `/v1/stream`) 만 이 이벤트를 본다. 그래프 노드 태스크 · A2A 수신 · `agent-invoke` (동기) · Web UI Run 탭 (`GET /v1/tasks` 폴링) 은 스트림을 쓰지 않는다 — 진행 중 태스크 표 (`TaskProgress` 의 `compactions` · `last_compaction`, 진행 중에만) 로 본다.
 
 ## Direct 요청
 

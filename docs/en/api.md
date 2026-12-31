@@ -1614,8 +1614,17 @@ task has a caller, `direct` when the run id starts with `direct-`, otherwise `gr
 `a2a_caller`, `run_id`, `node_id`, `graph`, `started_at`, `turn` (0-based, the same number a
 `steer` event carries), `max_turns`, `phase` (`waiting`, `model`, `tools` or `null`),
 `last_tool` (the name only, never the arguments), `steerable`, `unsteerable` (why not:
-`executor_unsupported`, `decision_task`, `turn_limit`, `queue_full` or `not_started`) and
-`pending_steers`.
+`executor_unsupported`, `decision_task`, `turn_limit`, `queue_full` or `not_started`),
+`pending_steers`, `compactions` (integer, default 0 — the conversation-compaction steps applied to the
+conversation in this execution, `clear` and `summarize` counted separately, failed steps not counted —
+the same basis as the `compaction` stream event) and `last_compaction` (`null` if none — `{stage, trigger,
+turn, tokens_before, tokens_after}`, tokens are estimates). Numbers and closed vocabulary only — no
+conversation text, summary or error message. They exist for running tasks only: a finished task's
+compaction is not kept in the run timeline or `TaskResult` (logs and the metric keep it). Callers that
+do not read the stream (graph nodes, the CLI, the Web UI) see compaction here. Upgrade order: no
+constraint — an old control plane drops the two fields (compaction is simply not shown), and an old agentd's
+answer is accepted by a new control plane with the defaults (0 · `null`). To see compaction, upgrade the
+control plane and the agentd (rebuild custom images on the new base).
 
 `ref` is an opaque value the agent issues for each execution. It is not an authorization
 boundary — it is only reachable behind the runtime token. A task received from a peer cannot be
@@ -1833,7 +1842,7 @@ passed the identifier rule).
 
 A `tool_result` event carries the tool's result converted to JSON the same way the model reads it (a string stays a string; other values go through one JSON serialization, with anything that is not a JSON type written as its `str()`). An MCP result keeps its `{"content", "is_error"}` shape so a consumer can see a tool-reported error. Numbers JSON cannot carry (`NaN`, `±inf`) are `null` in the event while the model's text keeps them. A result over `MAX_TOOL_RESULT_CHARS` (20000 characters) is cut: its event value is then the neutralized, cut string (with the `(truncated: …)` suffix), not the original object; an MCP result keeps `{"content": <that string>, "is_error"}`. Results under the limit keep their original value. If an event still cannot be serialized, the stream does not break: the event is replaced by kind: a `tool_result` is sent with no `result` and an `error` (`MCP_003` for an MCP tool, otherwise `SKILL_001`; `tool result not serializable: <tool>`); a `tool_call` is sent with empty `arguments`; a `done` or `error` is replaced by one `error` event (`INTERNAL_001`) that ends the stream; any other event (such as `token` or `steer`) is skipped with a `WARN`. Only the terminal replacement reports a failure, so a stream never says the task failed and then keeps going.
 
-A `compaction` event reports a conversation-compaction step that the default loop applied ([Conversation compaction](modules.md#conversation-compaction-context)): `stage` (`clear` or `summarize`), `trigger` (`threshold` or `overflow`), `turn`, `tokens_before` and `tokens_after` (estimates), `cleared` (tool results cleared) and `folded_messages`. It carries no conversation text, summary or error message. Only a step that succeeded is reported — failed or skipped steps appear in logs and the metric only. A threshold step is reported at the turn boundary before that turn's model call (where `steer` events appear); an overflow recovery step after that turn's call succeeded, before its output. None follows the terminal event. Only a direct stream (`POST /v1/agents/{name}/stream`, agentd `/v1/stream`) shows it: graph node tasks, A2A-received tasks, `agent-invoke` (synchronous) and the Web UI Run tab (polls `GET /v1/tasks`) do not use the stream.
+A `compaction` event reports a conversation-compaction step that the default loop applied ([Conversation compaction](modules.md#conversation-compaction-context)): `stage` (`clear` or `summarize`), `trigger` (`threshold` or `overflow`), `turn`, `tokens_before` and `tokens_after` (estimates), `cleared` (tool results cleared) and `folded_messages`. It carries no conversation text, summary or error message. Only a step that succeeded is reported — failed or skipped steps appear in logs and the metric only. A threshold step is reported at the turn boundary before that turn's model call (where `steer` events appear); an overflow recovery step after that turn's call succeeded, before its output. None follows the terminal event. Only a direct stream (`POST /v1/agents/{name}/stream`, agentd `/v1/stream`) shows it: graph node tasks, A2A-received tasks, `agent-invoke` (synchronous) and the Web UI Run tab (polls `GET /v1/tasks`) do not use the stream — they see it in the running-task table (`compactions` · `last_compaction` of `TaskProgress`, running tasks only).
 
 ## Direct requests
 

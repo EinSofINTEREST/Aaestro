@@ -238,7 +238,11 @@ from its last iteration, a mission run from its last checkpoint. See the
 Below the runs table, **실행 중 작업** lists every task the agents are running right now
 (graph nodes, direct requests and peer tasks), refreshed every two seconds while the Run tab
 is open: agent, deployment and replica, source, run and node, turn, and phase. A note above
-the table says when some replicas could not be asked.
+the table says when some replicas could not be asked. The **컴팩션** column (between the phase and
+**개입** columns) shows the conversation-compaction count and last step (`compactions` ·
+`last_compaction`), e.g. `2회 · 요약 (임계) t5 · 18,400→6,100` (count · last stage · trigger · turn ·
+estimated tokens before→after); it is empty when there has been none. Running tasks only — once a task
+ends they are gone (logs and the metric keep them).
 
 To steer, pick one task, write one instruction and press **개입**. The instruction joins the
 conversation at the next turn boundary — it does not interrupt a model call. The sent

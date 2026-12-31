@@ -594,6 +594,18 @@ class Intervention:
         self.on_dropped(reason)
 
 
+class TaskCompaction(BaseModel):
+    """The last conversation compaction a running task applied — 수치와 닫힌 어휘만."""
+
+    model_config = ConfigDict(frozen=True)
+
+    stage: Literal["clear", "summarize"]
+    trigger: Literal["threshold", "overflow"]
+    turn: int = Field(ge=0)
+    tokens_before: int = Field(ge=0)
+    tokens_after: int = Field(ge=0)
+
+
 class TaskProgress(BaseModel):
     """A running task as the agent sees it — what ``GET /v1/tasks`` lists.
 
@@ -619,6 +631,9 @@ class TaskProgress(BaseModel):
     steerable: bool
     unsteerable: Unsteerable | None = None
     pending_steers: int = 0
+    compactions: int = Field(default=0, ge=0)
+    """대화에 반영된 컴팩션 단계 수 — clear 와 summarize 를 각각 센다."""
+    last_compaction: TaskCompaction | None = None
 
 
 class SteerRecord(BaseModel):
