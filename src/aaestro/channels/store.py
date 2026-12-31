@@ -161,6 +161,16 @@ class RunWatch:
 
 
 @dataclass(frozen=True)
+class RunDelivery:
+    """Where and how far a run's end was sent (#1092). ``kind`` is None until a send starts."""
+
+    chat: str
+    reply_to: str
+    state: str
+    kind: str | None
+
+
+@dataclass(frozen=True)
 class TurnWatch:
     """A session turn whose run id or answer is not known yet (#1166).
 
@@ -579,6 +589,19 @@ class ChannelStore:
             ),
         )
         return rowcount > 0
+
+    async def run_delivery(self, channel: str, run_id: str) -> RunDelivery | None:
+        """The delivery record of a run, or None if this channel never watched it."""
+        row = await self._run(
+            "run delivery could not be read",
+            channel,
+            lambda conn: conn.execute(
+                "SELECT chat, reply_to, state, kind FROM run_deliveries "
+                "WHERE channel = ? AND run_id = ?",
+                (channel, run_id),
+            ).fetchone(),
+        )
+        return None if row is None else RunDelivery(**dict(row))
 
     async def claim_gate_notice(
         self, channel: str, gate_id: str, run_id: str, signature: str, chat: str, reply_to: str

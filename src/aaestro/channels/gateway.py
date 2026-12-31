@@ -26,6 +26,7 @@ from aaestro.channels.store import (
     CLOSED,
     RETRY,
     SEND_FAILED,
+    SENDING,
     SENT,
     channel_message_id,
 )
@@ -114,6 +115,17 @@ APPROVAL_REQUEST = "approval_request"
 VERDICTS = frozenset({"approve", "reject"})
 DECISION_ACCEPTED = "Decision recorded: {verdict}."
 ALREADY_DECIDED_NOTICE = "This approval has already been decided."
+RUN_RESULT = "run_result"
+FEEDBACK_PROMPT = "feedback_prompt"
+FEEDBACK_PROMPT_TEXT = "The run completed. How was the result?"
+"""결과 전달 없이 ``feedback_prompt`` 만 선언했을 때 평가 버튼을 붙이는 글."""
+RATINGS = {"rate-up": "up", "rate-down": "down"}
+"""평가 버튼 값의 접두 → control plane 의 평가 값."""
+RATABLE_STATES = frozenset({SENDING, SENT, SEND_FAILED})
+"""플랫폼이 받았을 수 있는 전달 상태 — 그 밖에서는 평가 버튼이 정상적으로 존재할 수 없다."""
+RATING_ACCEPTED = "Rating recorded: {rating}."
+RATING_REFUSED_NOTICE = "This run does not take ratings."
+RATING_FAILED_NOTICE = "Your rating could not be recorded."
 IGNORED_TURN = "ignored"
 SUBMISSION_IGNORE = "submission"
 """턴의 ``ignored_by`` 중 실패 — run 이 되지 못한 제출 (control plane ``IgnoreCause``)."""
@@ -590,7 +602,9 @@ class Gateway:
         if self._gated(message, log):
             return DENIED
         if message.button is not None:
-            # 눌림은 빈 입력의 run 이 아니라 승인 결정이다
+            # 눌림은 빈 입력의 run 이 아니라 평가 또는 승인 결정이다
+            if message.button.partition(":")[0] in RATINGS:
+                return await self._rate(message, log, notices)
             return await self._decide(message, log, notices)
         binding = self._channel.spec.binding_for(message.chat, message.is_direct)
         assert binding is not None  # noqa: S101 — _gated 가 바인딩 없는 메시지를 거절했다
@@ -1062,14 +1076,23 @@ class Gateway:
         if status not in RUN_ENDED:
             return
         binding = self._channel.spec.binding_for(watch.chat, watch.is_direct)
-        kind = {"completed": "run_result", "failed": "run_failed"}.get(str(status))
-        if binding is None or kind not in binding.deliver:
+        kind = {"completed": RUN_RESULT, "failed": "run_failed"}.get(str(status))
+        deliver = () if binding is None else binding.deliver
+        asks = status == "completed" and FEEDBACK_PROMPT in deliver
+        if asks and RUN_RESULT not in deliver:
+            kind = FEEDBACK_PROMPT
+        if binding is None or kind not in deliver:
             await self._store.settle(name, watch.run_id, CLOSED)
             log.info("channel run ended, nothing to deliver", status=status)
             return
         text = self._run_text(view, binding, kind)
+        buttons = (
+            (Button("👍", f"rate-up:{watch.run_id}"), Button("👎", f"rate-down:{watch.run_id}"))
+            if asks
+            else ()
+        )
         await self._send_watched(
-            OutboundMessage(chat=watch.chat, reply_to=watch.reply_to, text=text),
+            OutboundMessage(chat=watch.chat, reply_to=watch.reply_to, text=text, buttons=buttons),
             kind,
             lambda: self._store.mark_sending(name, watch.run_id, kind),
             lambda end: self._store.settle(name, watch.run_id, end),
@@ -1297,14 +1320,54 @@ class Gateway:
             log.info("channel decision recorded", verdict=verdict)
             status = COMPLETED
         outbound = OutboundMessage(chat=message.chat, reply_to=notice.reply_to, text=reply)
-        notices.append(functools.partial(self._confirm_decision, outbound, log))
+        notices.append(functools.partial(self._confirm_press, outbound, log))
         return status
 
-    async def _confirm_decision(self, outbound: OutboundMessage, log: Any) -> None:
+    async def _rate(self, message: InboundMessage, log: Any, notices: _Notices) -> str:
+        """Turn an allowed user's button press into a run rating (#1092).
+
+        버튼 값은 신뢰하지 않는 입력이다 — 이 채널이 이 대화에 완료를 전한 run 만 평가한다. 평가
+        호출은 재시도하지 않는다 (멱등 키가 없어 평가가 두 번 쌓인다).
+        """
+        name = self._channel.name
+        pressed, _, run_id = (message.button or "").partition(":")
+        if identifier_problem(run_id) is not None:
+            log.warning("channel rating button is malformed")
+            return FAILED
+        delivery = await self._store.run_delivery(name, run_id)
+        if (
+            delivery is None
+            or delivery.chat != message.chat
+            or delivery.kind not in (RUN_RESULT, FEEDBACK_PROMPT)
+            or delivery.state not in RATABLE_STATES
+        ):
+            log.warning("channel rating names a run this chat was not told about")
+            return FAILED
+        log = log.bind(run_id=run_id)
+        rating = RATINGS[pressed]
+        try:
+            await self._control.rate(run_id, rating, f"channel:{name}:{message.user}")
+        except AaestroError as err:
+            status = FAILED
+            if err.code == ErrorCode.NF_001:
+                reply = RATING_REFUSED_NOTICE
+                log.warning("channel run does not take ratings", error_code=err.code)
+            else:
+                reply = RATING_FAILED_NOTICE
+                log.error("channel rating failed", error_code=err.code)
+        else:
+            status = COMPLETED
+            reply = RATING_ACCEPTED.format(rating=rating)
+            log.info("channel rating recorded", rating=rating)
+        outbound = OutboundMessage(chat=message.chat, reply_to=delivery.reply_to, text=reply)
+        notices.append(functools.partial(self._confirm_press, outbound, log))
+        return status
+
+    async def _confirm_press(self, outbound: OutboundMessage, log: Any) -> None:
         try:
             await self._adapter.send(outbound)
-        except Exception as err:  # noqa: BLE001 — 확인 전송 실패는 이미 접수된 결정을 되돌리지 않는다
-            log.warning("channel decision reply failed", cause=type(err).__name__)
+        except Exception as err:  # noqa: BLE001 — 확인 전송 실패는 이미 접수된 입력을 되돌리지 않는다
+            log.warning("channel button reply failed", cause=type(err).__name__)
             self._counters[OUTBOUND, FAILED].inc()
         else:
             self._counters[OUTBOUND, COMPLETED].inc()
@@ -1315,6 +1378,8 @@ class Gateway:
             code = error.get("code") if isinstance(error, dict) else None
             shown = f" ({code})" if isinstance(code, str) and code in ErrorCode else ""
             return FAILURE_NOTICE.format(code=shown)
+        if kind == FEEDBACK_PROMPT:
+            return FEEDBACK_PROMPT_TEXT
         state = view.get("state")
         value = state.get(binding.target.result_key) if isinstance(state, dict) else None
         if value is None:

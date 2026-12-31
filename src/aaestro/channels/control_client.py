@@ -1,7 +1,8 @@
-"""The channel gateway's control plane client — seven routes only.
+"""The channel gateway's control plane client — eight routes only.
 
-채널 게이트웨이의 control plane 클라이언트. 채널 범위 토큰이 닿는 일곱 (세션 만들기 · 세션
-조회 · 세션 메시지 · run 조회 · 승인 게이트 조회 · 결정 (#1166) · 인증 확인 (#1215)) 만 부른다.
+채널 게이트웨이의 control plane 클라이언트. 채널 범위 토큰이 닿는 여덟 (세션 만들기 · 세션
+조회 · 세션 메시지 · run 조회 · 승인 게이트 조회 · 결정 (#1166) · run 평가 (#1092) · 인증 확인
+(#1215)) 만 부른다.
 CLI 클라이언트 (``aaestro.cli.control``) 와 같은 결로 실패를 옮기지만 cli 는 이 프로세스가
 import 하지 않는 패키지라 필요한 최소만 둔다.
 """
@@ -104,6 +105,16 @@ class ControlClient:
         """``POST /v1/runs/{run_id}/decisions`` — an already decided gate is ``GRAPH_006``."""
         body = {"gate_id": gate_id, "verdict": verdict, "by": by}
         path = f"/v1/runs/{quote(run_id, safe='')}/decisions"
+        return _mapping(await self._request("POST", path, body=body))
+
+    async def rate(
+        self, run_id: str, rating: str, by: str, comment: str | None = None
+    ) -> dict[str, Any]:
+        """``POST /v1/runs/{run_id}/feedback`` — not idempotent: every call adds a rating."""
+        body = {"rating": rating, "by": by}
+        if comment is not None:
+            body["comment"] = comment
+        path = f"/v1/runs/{quote(run_id, safe='')}/feedback"
         return _mapping(await self._request("POST", path, body=body))
 
     async def check_auth(self) -> None:

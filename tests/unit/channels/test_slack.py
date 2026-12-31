@@ -844,3 +844,28 @@ async def test_send_buttons_section_text_never_ends_in_half_an_entity(api, adapt
     section = json.loads(post.content)["blocks"][0]["text"]["text"]
     assert len(section) <= 3000
     assert not (section.rfind("&") != -1 and ";" not in section[section.rfind("&") :])
+
+
+@pytest.mark.parametrize(
+    ("text", "lengths"),
+    [
+        ("a" * 3000, [3000]),
+        ("a" * 3001, [3000, 1]),
+        ("a" * 2998 + "&&", [2998, 10]),  # 엔티티가 경계에 걸리면 다음 section 으로 넘긴다
+        ("a" * 2995 + "&&", [3000, 5]),
+        ("a" * 5000, [3000, 1000]),  # 최상위 text 와 같은 4000자까지
+    ],
+)
+async def test_send_buttons_splits_the_whole_body_into_sections(api, adapter, text, lengths):
+    await adapter.send(
+        OutboundMessage(chat="C1", reply_to=None, text=text, buttons=(Button("Yes", "approve"),))
+    )
+
+    (post,) = api.posted()
+    body = json.loads(post.content)
+    *sections, actions = body["blocks"]
+    parts = [section["text"]["text"] for section in sections]
+    assert [len(part) for part in parts] == lengths
+    assert "".join(parts) == body["text"]
+    assert {section["type"] for section in sections} == {"section"}
+    assert actions["type"] == "actions"
