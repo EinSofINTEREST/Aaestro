@@ -679,6 +679,19 @@ async def test_run_context_overflow_raises_llm_002_and_is_not_retryable(error):
             failure(400, {"code": "invalid_request_error", "message": "unknown parameter"}),
             id="other-400",
         ),
+        pytest.param(
+            failure(
+                400,
+                {
+                    "message": "max_tokens is too large: 100000. This model supports at most "
+                    "16384 completion tokens, whereas you provided 100000.",
+                    "type": "invalid_request_error",
+                    "param": "max_tokens",
+                    "code": "invalid_value",
+                },
+            ),
+            id="output-token-limit",
+        ),
         pytest.param(httpx.Response(400, text="bad request"), id="400-not-json"),
         pytest.param(httpx.Response(400, json=["unexpected"]), id="400-not-an-object"),
         pytest.param(failure(401, {"message": "Incorrect API key provided"}), id="401"),

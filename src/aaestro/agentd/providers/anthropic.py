@@ -82,10 +82,19 @@ def _raised_building_request(err: BaseException) -> bool:
     return False
 
 
+# 입력 길이 초과에만 쓰이는 문구 — Anthropic 은 오류 코드 없이 문구로만 알린다
+_OVERFLOW_PHRASES = ("prompt is too long", "exceed context limit")
+
+
 def _is_context_overflow(err: anthropic.BadRequestError) -> bool:
-    """400 중 context 초과만 골라낸다 — 나머지는 설정 오류다."""
+    """400 중 입력 context 초과만 골라낸다 — 나머지는 설정 오류다.
+
+    ``max_tokens`` 가 모델의 출력 상한을 넘은 오류는 입력을 줄여도 풀리지 않으므로 초과가 아니다.
+    **한계**: 문구는 provider 가 정하므로 목록에 없는 문구의 초과는 설정 오류로 전파된다
+    (``context_overflow`` fallback 이 걸리지 않는다).
+    """
     text = str(err).lower()
-    return "context" in text or "too long" in text or "max_tokens" in text
+    return any(phrase in text for phrase in _OVERFLOW_PHRASES)
 
 
 @dataclass
