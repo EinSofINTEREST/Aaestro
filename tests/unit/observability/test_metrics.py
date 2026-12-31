@@ -201,6 +201,7 @@ def test_metric_contract_snapshot():
             "kind": "counter",
             "labels": ["platform", "direction", "status"],
         },
+        "aaestro_login_store_failures_total": {"kind": "counter", "labels": ["op"]},
     }
 
 

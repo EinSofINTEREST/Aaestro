@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import sqlite3
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
@@ -17,7 +18,8 @@ from aaestro.access.registry import AccessRegistry
 from aaestro.access.store import InMemoryAccessStore
 from aaestro.catalog import Catalog
 from aaestro.config import OrchestratorConfig
-from aaestro.core.errors import ErrorCode
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.observability.metrics import Metrics
 from aaestro.orchestrator import login as login_module
 from aaestro.orchestrator.accounts import SqliteAccountStore
 from aaestro.orchestrator.control import (
@@ -27,7 +29,13 @@ from aaestro.orchestrator.control import (
     SIGNUP_ROUTES,
     create_app,
 )
-from aaestro.orchestrator.login import SESSION_COOKIE, Logins, Role, hash_password
+from aaestro.orchestrator.login import (
+    SESSION_COOKIE,
+    LoginOutcome,
+    Logins,
+    Role,
+    hash_password,
+)
 from aaestro.orchestrator.runstore import InMemoryRunStore
 from tests.fixtures.access import STEWARD, access_workspace
 from tests.fixtures.refusals import refusal
@@ -478,6 +486,210 @@ async def test_operator_session_gets_what_the_operator_token_gets(tmp_path, logi
 
     assert by_session == by_token
     assert 401 not in by_session
+
+
+# --- 계정 저장소 장애 (#1247) -----------------------------------------------------------
+
+NAMES = [OWNER, "nobody", "alice"]
+FAILURES = "aaestro_login_store_failures_total"
+
+
+def store_error(*_args: object, **_kwargs: object) -> None:
+    raise AaestroError(
+        category=ErrorCategory.STORAGE,
+        code=ErrorCode.STOR_003,
+        message="account store read failed",
+        retryable=True,
+        details={"path": "/srv/secret/accounts.db"},
+    )
+
+
+def drop_table(accounts: SqliteAccountStore) -> None:
+    """실제 영구 장애 — 이미 열린 저장소의 테이블을 다른 연결이 지운다."""
+    with sqlite3.connect(accounts.path) as conn:
+        conn.execute("DROP TABLE accounts")
+
+
+def break_store(accounts: SqliteAccountStore, monkeypatch, fault: str) -> None:
+    if fault == "permanent":
+        drop_table(accounts)
+        return
+    monkeypatch.setattr(accounts, "credentials", store_error)
+    monkeypatch.setattr(accounts, "session_epoch", store_error)
+
+
+async def sign_up_alice(logins: Logins, accounts: SqliteAccountStore) -> None:
+    await logins.signup(accounts.issue_invite().code, "alice", PASSWORD)
+
+
+@pytest.mark.parametrize("fault", ["permanent", "transient"])
+async def test_login_during_store_outage_answers_every_name_alike(
+    logins, accounts, monkeypatch, fault
+):
+    await sign_up_alice(logins, accounts)
+    await logins.signup(accounts.issue_invite().code, "bob", PASSWORD)
+    assert await logins.set_active("bob", active=False)
+    break_store(accounts, monkeypatch, fault)
+    attempts = [(name, "wrong-password") for name in [*NAMES, "white space", "한글"]]
+    attempts += [("alice", PASSWORD), ("bob", PASSWORD)]
+
+    async with client(plain(logins)) as api:
+        answers = []
+        for name, password in attempts:
+            r = await api.post("/v1/login", json={"username": name, "password": password})
+            answers.append((r.status_code, r.content, sorted(r.headers.multi_items())))
+
+    status, body, _ = answers[0]
+    assert answers == [answers[0]] * len(attempts)
+    assert status == 401 and b"LOGIN_001" in body
+    assert str(accounts.path).encode() not in body and b"/srv/secret" not in body
+
+
+@pytest.mark.parametrize("down", [False, True], ids=["healthy", "outage"])
+async def test_every_wrong_attempt_hashes_reads_and_hashes_in_that_order(
+    logins, accounts, monkeypatch, down
+):
+    await sign_up_alice(logins, accounts)
+    real_read, real_verify = accounts.credentials, login_module._verify
+    events: list[tuple[str, int]] = []  # (사건, 그때 쥔 해시 슬롯 수)
+
+    def read(name: str):
+        events.append(("read", logins._hashing))
+        return store_error() if down else real_read(name)
+
+    def verify(parsed, password):
+        events.append(("hash", logins._hashing))
+        return real_verify(parsed, password)
+
+    monkeypatch.setattr(accounts, "credentials", read)
+    monkeypatch.setattr(login_module, "_verify", verify)
+    for name in NAMES:
+        events.clear()
+        await logins.login(name, "wrong-password")
+
+        assert events == [("hash", 1), ("read", 1), ("hash", 1)], name
+
+
+async def test_a_stored_row_under_an_operator_name_cannot_log_in(logins, accounts):
+    accounts.create(OWNER, hash_password(PASSWORD), accounts.issue_invite().code, max_accounts=10)
+
+    result = await logins.login(OWNER, PASSWORD)
+
+    assert (result.outcome, result.session, logins._sessions) == (LoginOutcome.FAILED, None, {})
+
+
+async def test_matching_the_dummy_hash_opens_no_session(logins):
+    """더미 해시가 맞아도 모르는 이름에 세션 (기본 역할이 operator) 을 주지 않는다."""
+    logins._dummy = login_module._must_parse(hash_password("dummy-pass"))
+
+    result = await logins.login("nobody", "dummy-pass")
+
+    assert (result.outcome, logins._sessions) == (LoginOutcome.FAILED, {})
+
+
+async def test_operator_logs_in_during_store_outage_without_reading_it(
+    logins, accounts, monkeypatch
+):
+    await sign_up_alice(logins, accounts)  # 저장소를 연 뒤에 테이블을 지운다
+    drop_table(accounts)
+    reads: list[str] = []
+    real_read = accounts.credentials
+
+    def read(name: str):
+        reads.append(name)
+        return real_read(name)
+
+    monkeypatch.setattr(accounts, "credentials", read)
+
+    async with client(plain(logins)) as api:
+        response = await api.post("/v1/login", json={"username": OWNER, "password": OWNER_PASSWORD})
+
+    assert response.status_code == 204
+    assert reads == []
+
+
+async def test_epoch_read_failure_after_a_match_fails_the_login(users, accounts, monkeypatch):
+    metrics = Metrics()
+    logins = Logins(users, accounts=accounts, signup_max_accounts=10, metrics=metrics)
+    await sign_up_alice(logins, accounts)
+    logins._sessions.clear()
+    monkeypatch.setattr(accounts, "session_epoch", store_error)
+
+    result = await logins.login("alice", PASSWORD)
+
+    assert (result.outcome, result.session, logins._sessions) == (LoginOutcome.FAILED, None, {})
+    assert metrics.registry.get_sample_value(FAILURES, {"op": "login"}) == 1
+
+
+async def test_store_failure_is_logged_and_counted_without_secrets(users, accounts):
+    metrics = Metrics()
+    logins = Logins(users, accounts=accounts, signup_max_accounts=10, metrics=metrics)
+    sample = metrics.registry.get_sample_value
+    assert [sample(FAILURES, {"op": op}) for op in ("login", "signup")] == [0, 0]
+    await sign_up_alice(logins, accounts)
+    drop_table(accounts)
+
+    with capture_logs() as logs:
+        await logins.login("nobody", "wrong-password")
+
+    assert [e for e in logs if e["event"] == "account store failed"] == [
+        {
+            "event": "account store failed",
+            "log_level": "warning",
+            "op": "login",
+            "error_code": "STOR_003",
+        }
+    ]
+    assert {"event": "login failed", "log_level": "warning", "username": "unknown"} in logs
+    text = repr(logs)
+    assert all(v not in text for v in ("nobody", "wrong-password", str(accounts.path)))
+    assert sample(FAILURES, {"op": "login"}) == 1
+
+
+def test_without_an_account_store_the_failure_counter_is_not_exposed(users):
+    metrics = Metrics()
+    Logins(users, metrics=metrics)
+
+    assert metrics.registry.get_sample_value(FAILURES, {"op": "login"}) is None
+
+
+@pytest.mark.parametrize(("retryable", "status"), [(False, 500), (True, 503)])
+async def test_signup_store_failure_keeps_its_status_without_the_path(
+    users, accounts, monkeypatch, retryable, status
+):
+    metrics = Metrics()
+    logins = Logins(users, accounts=accounts, signup_max_accounts=10, metrics=metrics)
+
+    def failing(*_args: object, **_kwargs: object) -> None:
+        raise AaestroError(
+            category=ErrorCategory.STORAGE,
+            code=ErrorCode.STOR_003,
+            message="account store write failed",
+            retryable=retryable,
+            details={"path": str(accounts.path)},
+        )
+
+    monkeypatch.setattr(accounts, "create", failing)
+    form = {"code": "some-invite-code", "username": "alice", "password": PASSWORD}
+
+    with capture_logs() as logs:
+        async with client(plain(logins)) as api:
+            response = await api.post("/v1/signup", json=form)
+
+    error = response.json()["error"]
+    assert response.status_code == status
+    assert (error["code"], error["retryable"], error["details"]) == ("STOR_003", retryable, {})
+    assert str(accounts.path) not in response.text and "alice" not in response.text
+    assert [e for e in logs if e["event"] == "account store failed"] == [
+        {
+            "event": "account store failed",
+            "log_level": "warning",
+            "op": "signup",
+            "error_code": "STOR_003",
+        }
+    ]
+    assert str(accounts.path) not in repr(logs) and "alice" not in repr(logs)
+    assert metrics.registry.get_sample_value(FAILURES, {"op": "signup"}) == 1
 
 
 # --- 설정 ---------------------------------------------------------------------------

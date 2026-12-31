@@ -131,6 +131,15 @@
           "expr": "aaestro_egress_key_cooldown"
         }
       ]
+    },
+    {
+      "title": "Web UI account store failures",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum by (op) (increase(aaestro_login_store_failures_total[5m]))"
+        }
+      ]
     }
   ]
 }

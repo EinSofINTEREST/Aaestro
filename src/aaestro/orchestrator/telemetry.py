@@ -19,6 +19,9 @@ STATUS_FAILED: Final = "failed"
 STATUS_SKIPPED: Final = "skipped"
 """``on_reject: skip_iteration`` 게이트가 반려 · 만료로 건너뛴 service 회차 (#998)."""
 
+LOGIN_OP: Final = "login"
+SIGNUP_OP: Final = "signup"
+
 OPERATION_SAVE: Final = "save"
 OPERATION_LOAD: Final = "load"
 # RunStatus.HALTED 값 — run.py 가 이 모듈을 import 하므로 문자열로 둔다
@@ -121,3 +124,21 @@ class CheckpointTelemetry:
         self._metrics.counter("aaestro_checkpoint_operations_total").labels(
             operation=operation, status=status
         ).inc()
+
+
+class LoginTelemetry:
+    """Records account store failures of web UI login and signup.
+
+    계정 저장소 장애를 만난 로그인 · 가입 시도를 셉니다 (#1247) — 로그인 응답은 틀린 비밀번호와 같아
+    운영자는 이 값과 로그로만 압니다.
+    """
+
+    def __init__(self, metrics: Metrics) -> None:
+        self._metrics = metrics
+        # 첫 실패가 첫 샘플이면 increase() 가 놓친다 — 0 으로 먼저 노출
+        for op in (LOGIN_OP, SIGNUP_OP):
+            metrics.counter("aaestro_login_store_failures_total").labels(op=op)
+
+    def store_failed(self, *, op: str) -> None:
+        """계정 저장소 장애를 만난 로그인 · 가입 시도 한 건."""
+        self._metrics.counter("aaestro_login_store_failures_total").labels(op=op).inc()

@@ -299,6 +299,13 @@ METRIC_SPECS: Final[tuple[MetricSpec, ...]] = (
         ("platform", "direction", "status"),
         "Channel gateway messages by direction (inbound / outbound) and status",
     ),
+    # Web UI login (#1247)
+    MetricSpec(
+        "aaestro_login_store_failures_total",
+        "counter",
+        ("op",),
+        "Web UI login or signup attempts that met an account store failure",
+    ),
 )
 """표준 메트릭 계약 — 05 의 Metrics Collection 과 1:1 대응."""
 
