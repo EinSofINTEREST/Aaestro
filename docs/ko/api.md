@@ -2334,7 +2334,54 @@ Memory Service 는 운영자 라우트 셋을 연다 (#1031). 자격은 에이�
   `error_code` 대신 `exception_type` 을 싣는다) 이
   `memory_space` · `op` · `entry_id` · `decided_by` 와 함께 남는다. 형식이 틀린 `entry_id` 의 거절도 빈
   `memory_space` 와 `entry_id` 없이 실패로 남는다. 본문 검증 (`reason`) 의 거절은 서비스 전에 답하므로 남지 않는다. 운영자 조작은 메모리 메트릭에 세지 않는다.
-- 이 세 라우트의 CLI 는 아직 없다.
+- 이 세 라우트의 CLI 는 control plane 을 거친다 (아래).
+
+#### control plane 경유 (#1238)
+
+운영자 CLI 는 같은 조작을 control plane 으로 중계해 닿는다 — control plane 토큰만 쓰고 Memory Service
+자격은 쓰지 않는다. 이 라우트는 운영자 라우터에만 붙는다 — 운영자 토큰 또는 operator 세션이어야 하고,
+에이전트 신원 · 채널 토큰 · user 세션은 `401` 이다.
+
+| control plane 라우트 | 본문 | 중계 대상 |
+|---|---|---|
+| `POST /v1/memory/entries/{entry_id}/deactivate` · `/restore` | `{"reason": "…"}` | 같은 이름의 `/v1/admin/entries/…` 라우트 |
+| `DELETE /v1/memory/entries/{entry_id}` | — | `DELETE /v1/admin/entries/{entry_id}` |
+| `POST /v1/memory/curation/preview` | `{"space": "<space id>"}` | `POST /v1/admin/curation/preview` |
+
+CLI: `aaestro memory-deactivate <entry_id> --reason …`, `memory-restore <entry_id> --reason …`,
+`memory-delete <entry_id>`, `memory-curate <space> --dry-run` (`--dry-run` 이 없으면 종료 코드 `2` 이고
+아무것도 호출하지 않는다). 다른 운영자 명령처럼 `--control-url` · `--control-token` (없으면
+`$AAESTRO_CONTROL_TOKEN`) 을 받는다. `memory-reindex` 는 그대로이고 여전히 Memory Service 를 직접 부른다.
+
+- control plane 은 Memory Service 주소와 운영자 자격을 자기 프로세스 env `AAESTRO_MEMORY_URL` ·
+  `AAESTRO_MEMORY_ADMIN_TOKEN` 에서 읽는다. 둘 중 하나가 없으면 중계는 `503` `CFG_001` 이고
+  `details.settings` 에 빠진 변수 이름이 실린다. Memory Service 가 자격을 거절해도 `CFG_001` 이다.
+  관리 토큰이 출력 가능한 ASCII (공백 · 제어 문자 없음) 가 아니어도 `503` `CFG_001` 이고
+  `details.setting` 에 변수 이름만 실린다.
+- Memory Service 의 거절 중 닫힌 집합 — `VAL_001` · `VAL_002` · `NF_001` · `MEM_002` · `MEM_004` — 만
+  옮기고 문구는 control plane 이 고정한다. `VAL_002` 의 `details.reason` 은 닫힌 집합에 있을 때만
+  (지금은 delete 의 `supersedes_stored_entry`) 옮기고 아니면 details 가 없다. 닿지 못함 · 알아볼 수 없는 답 · 집합 밖의 코드는 고정
+  `MEM_004` 이고 `details.reason` 이 `unreachable` (retryable) 또는 `unreadable` 이다. `2xx` 답도 검사한다:
+  항목 조작은 요청한 `entry_id` 와 조작에 맞는 `state` (`deactivate` · `restore` · `deleted`) 를, 미리보기는
+  요청한 `space` 와 형태가 맞는 필드를 돌려줘야 하고, 아니면 성공이 아니라 `MEM_004` `unreadable` 이다.
+- 경로의 `entry_id` 는 보내기 전에 한 segment 이고 식별자 규칙을 지나야 한다 (`VAL_002`).
+  Memory Service 로 보낼 때는 퍼센트 인코딩한다.
+- 중계한 조작마다 감사 로그 `memory operator action relayed` 가 `op` · `status` · `error_code` 와
+  `entry_id` 또는 `memory_space` 를 싣고 남는다 — reason · 응답 값 · 비밀은 싣지 않는다.
+
+#### 정리 회차 미리보기
+
+`POST /v1/admin/curation/preview` (운영자 자격, 본문 `{"space": "<space id>"}`) 는 space 의 정리 회차를
+판정 기록 · 비활성화 · 삭제 없이, 회차 메트릭 없이 돌려 본다 (결정 호출 자체는 결정 메트릭에 센다).
+정리 대상이 아닌 space 는 `404` `NF_001`, 본문 형식 위반은 `400` `VAL_002` 다. 판정은 `trigger_entries` 를
+넘었는지와 무관하게 돌지만 그 이하면 적용될 것은 없다. 응답에 기억 본문은 없다: `space` · `question` · `status`
+(`below_trigger` | `unavailable` | `halted` | `completed`, 이 우선순위) · `trigger_entries` · `stored_entries` · `max_tombstones_per_pass` ·
+`reject_ratio_limit` · `min_ratio_sample` · `judgments` (`entry_id` · `kind` · `age_days` · `band` ·
+`probability`) · `would_deactivate` · `deferred`. `below_trigger` (저장된 항목 ≤ `trigger_entries`) 나 `halted` 면 `would_deactivate` 는 비고
+`deferred` 는 0 이며, `unavailable` 이면 이미 저장된 pending reject 만 보인다. 운영자가 이미 비활성화했거나
+복원한 항목의 새 reject 는 실제 enforce 회차도 적용하지 않으므로 `would_deactivate` 에서 뺀다.
+미리보기가 결정 모델을 기다리는 사이 지워진 항목과 같은 질문으로 실제 회차가 판정을 기록한 항목도 같다 —
+그렇게 기록된 reject 는 저장된 pending reject 로 한 번만 보인다.
 
 #### space 색인 재구축
 

@@ -446,6 +446,118 @@ def utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+STATUS_UNAVAILABLE: Final = "unavailable"
+"""미리보기의 상태 — provider 가 없거나 답하지 못해 새 판정이 없다."""
+STATUS_BELOW_TRIGGER: Final = "below_trigger"
+"""미리보기의 상태 — 저장 항목 수가 trigger 이하라 실제 루프는 회차를 돌지 않는다."""
+
+
+async def preview_curation_pass(
+    store: MemoryStore,
+    decision: DecisionClient | None,
+    target: CurationTarget,
+    *,
+    clock: Callable[[], datetime] = utc_now,
+    run: StoreRunner = run_inline,
+) -> dict[str, Any]:
+    """Show what one curation pass over ``target`` would judge and deactivate — writes nothing.
+
+    회차 하나의 미리보기 (#1238). ``run_curation_pass`` 와 같은 후보 · 묶음 질문 (``_judge``) 을
+    쓰되 판정 기록 · 비활성화 · 삭제 · 회차 메트릭을 남기지 않는다 — 결정 호출 자체의 메트릭은
+    남는다 (실제 호출이다). ``would_deactivate`` 는 enforce 였다면 비활성화될 항목이다: 저장된
+    pending reject 와 이번 새 reject (판정 순) 를 회차 상한까지, 넘는 수는 ``deferred``. 비율 정지
+    조건에 걸리면 ``halted``, 항목 수가 ``trigger_entries`` 이하면 ``below_trigger`` 이고 둘 다
+    실제 루프처럼 아무것도 넣지 않는다 (저장된 reject 도). 운영자가 비활성화 · 복원한 항목은 뺀다.
+    응답에 기억 본문은 싣지 않는다.
+
+    Raises:
+        AaestroError: 저장소 실패 (``MEM_00x``) — 결정 모델 실패는 ``unavailable`` 이다.
+    """
+    policy = target.policy
+    space, ref = target.space, target.question_ref
+    now = _utc_clock(clock)()
+    decisions, candidates, unavailable = await _judge(
+        store,
+        decision,
+        space=space,
+        description=target.description,
+        question=target.question,
+        question_ref=ref,
+        keep_kinds=policy.keep_kinds,
+        limit=DEFAULT_MAX_CANDIDATES,
+        now=now,
+        pass_id=str(uuid4()),
+        run=run,
+    )
+    rejects = sum(d.band == Band.REJECT for d in decisions)
+    halted = len(decisions) >= MIN_RATIO_SAMPLE and rejects / len(decisions) > MAX_REJECT_RATIO
+    new_rejects = [
+        e.entry_id for e, d in zip(candidates, decisions, strict=True) if d.band == Band.REJECT
+    ]
+    stored, pending, still_new = await run(
+        _preview_reads, store, space, ref, policy.keep_kinds, new_rejects
+    )
+    below_trigger = stored <= policy.trigger_entries
+    # 실제 루프는 trigger 이하면 회차를 돌지 않고, 정지하면 저장된 reject 도 적용하지 않는다.
+    would = [] if below_trigger or halted else [*pending, *still_new]
+    if below_trigger:
+        status = STATUS_BELOW_TRIGGER
+    elif decision is None or unavailable:
+        status = STATUS_UNAVAILABLE
+    else:
+        status = STATUS_HALTED if halted else STATUS_COMPLETED
+    return {
+        "space": space,
+        "question": ref,
+        "status": status,
+        "trigger_entries": policy.trigger_entries,
+        "stored_entries": stored,
+        "max_tombstones_per_pass": policy.max_tombstones_per_pass,
+        "reject_ratio_limit": MAX_REJECT_RATIO,
+        "min_ratio_sample": MIN_RATIO_SAMPLE,
+        "judgments": [
+            {
+                "entry_id": e.entry_id,
+                "kind": str(e.kind),
+                "age_days": (now - e.created_at).days,
+                "band": str(d.band),
+                "probability": d.probability,
+            }
+            for e, d in zip(candidates, decisions, strict=True)
+        ],
+        "would_deactivate": would[: policy.max_tombstones_per_pass],
+        "deferred": max(0, len(would) - policy.max_tombstones_per_pass),
+    }
+
+
+def _preview_reads(
+    store: MemoryStore,
+    space: str,
+    question_ref: str,
+    keep_kinds: Sequence[MemoryKind],
+    new_rejects: Sequence[str],
+) -> tuple[int, tuple[str, ...], list[str]]:
+    """저장 항목 수 · 저장된 pending reject 전부 · 실제 회차도 적용할 새 reject — 읽기만 한다.
+
+    새 reject 는 provider 를 기다리기 전의 후보다 — 그 사이 바뀐 것을 한 worker 작업 안에서 거른다.
+    운영자가 손댄 (비활성화 · 복원 기록이 있는) 항목과 같은 질문으로 이미 판정이 저장된 항목
+    (같은 대상의 실제 회차가 기록 — reject 면 pending 에 이미 있고 act 면 적용되지 않는다),
+    그 사이 지워진 항목은 실제 적용 (``pending_rejects``) 이 다루지 않으므로 뺀다.
+    """
+    stored = store.count_space(space)
+    # pending reject 는 저장 항목보다 많을 수 없다 — 항목 수가 곧 전부를 읽는 상한이다
+    pending = (
+        store.pending_rejects(space, question_ref, exclude_kinds=keep_kinds, limit=stored)
+        if stored
+        else ()
+    )
+    dropped = store.tombstoned(space, new_rejects) | store.judged(space, question_ref, new_rejects)
+    present = {
+        entry_id for entry_id, entry in store.get_many(new_rejects).items() if entry.space == space
+    }
+    return stored, pending, [i for i in new_rejects if i in present and i not in dropped]
+
+
 async def curation_loop(
     targets: Sequence[CurationTarget],
     *,
@@ -587,6 +699,7 @@ __all__ = [
     "StoreRunner",
     "curate_once",
     "curation_loop",
+    "preview_curation_pass",
     "purge_expired",
     "run_curation_pass",
     "run_inline",

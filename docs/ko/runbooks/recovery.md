@@ -78,6 +78,20 @@ iteration checkpoint 를 남기지 않은 run 은 재개할 수 없다 (`STOR_00
 4. **임베딩 모델** 교체는 이 명령의 일이 아니다: 임베더는 서비스 전체에 하나이고 선언된 첫 memoryset 에서
    온다. memoryset 버전을 올리고 재배포한 뒤 서비스를 재시작한다 — 아래 warm-up 이 저장된 항목 전부를 새
    임베더로 다시 색인한다.
+5. 항목 하나를 숨기거나 · 복원하거나 · 지우거나 정리 회차를 미리 보려면 control plane 을 거친다 (control plane 토큰만
+   쓴다. control plane 자신의 환경에 `AAESTRO_MEMORY_URL` · `AAESTRO_MEMORY_ADMIN_TOKEN` 이 있어야 하고 없으면 `CFG_001`):
+
+   ```bash
+   aaestro memory-curate local:researcher:longterm --dry-run          # 판정만 보여 주고 기록하지 않는다
+   aaestro memory-deactivate <entry_id> --reason "중복된 사실"
+   aaestro memory-restore <entry_id> --reason "검토 뒤 유지"
+   aaestro memory-delete <entry_id>                                   # 되돌릴 수 없다
+   ```
+
+   `memory-curate` 는 `--dry-run` 없이는 실행을 거절한다. 먼저 `status` 를 본다: `below_trigger` (space 가 `trigger_entries` 를 넘지 않음) 나 `halted` 면
+   `would_deactivate` 는 비어 있고 적용될 것은 없다. 서비스에 닿지 못하면 `MEM_004` (`details.reason: unreachable`,
+   retryable) 이고, 요청과 맞지 않는 답은 `MEM_004` (`details.reason: unreadable`) 다 — 조작이 끝난 것으로
+   보고하지 않는다. 자세한 것은 [API](../api.md) "메모리 항목의 운영자 조작".
 
 ### Memory Service 재시작 뒤
 

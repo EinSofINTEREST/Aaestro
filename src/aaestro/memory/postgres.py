@@ -249,6 +249,19 @@ class PostgresMemoryStore:
             rows = cursor.fetchall()
         return {str(row["entry_id"]) for row in rows}
 
+    def tombstoned(self, space: str, entry_ids: Sequence[str]) -> set[str]:
+        """같은 space 안에서 비활성화 · 복원 기록이 있는 id — 쿼리 한 번."""
+        if not entry_ids:
+            return set()
+        with self._conn.cursor() as cursor:
+            cursor.execute(
+                "SELECT DISTINCT entry_id FROM memory_tombstones "
+                "WHERE space = %s AND entry_id = ANY(%s)",
+                (space, list(entry_ids)),
+            )
+            rows = cursor.fetchall()
+        return {str(row["entry_id"]) for row in rows}
+
     def tombstone(
         self,
         space: str,

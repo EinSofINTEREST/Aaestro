@@ -1421,6 +1421,34 @@ def cmd_invite_revoke(args: argparse.Namespace) -> int:
     return _account_admin(args, lambda c: c.revoke_invite(args.invite_id))
 
 
+def cmd_memory_deactivate(args: argparse.Namespace) -> int:
+    """Hide one memory entry until restored, through the control plane (#1238)."""
+    return _account_admin(
+        args, lambda c: c.tombstone_memory(args.entry_id, "deactivate", reason=args.reason)
+    )
+
+
+def cmd_memory_restore(args: argparse.Namespace) -> int:
+    return _account_admin(
+        args, lambda c: c.tombstone_memory(args.entry_id, "restore", reason=args.reason)
+    )
+
+
+def cmd_memory_delete(args: argparse.Namespace) -> int:
+    return _account_admin(args, lambda c: c.delete_memory(args.entry_id))
+
+
+def cmd_memory_curate(args: argparse.Namespace) -> int:
+    """Show what one curation pass over a space would judge — records nothing (#1238).
+
+    기록 · 적용하는 회차는 Memory Service 의 정리 루프만 돈다 — 이 명령은 ``--dry-run`` 만 받는다.
+    """
+    if not args.dry_run:
+        print("error: memory-curate only previews; pass --dry-run", file=sys.stderr)
+        return EXIT_USAGE
+    return _account_admin(args, lambda c: c.preview_curation(args.space))
+
+
 def cmd_grant_pending(args: argparse.Namespace) -> int:
     """List grants waiting for an operator decision (#1207)."""
     return _account_admin(args, lambda c: c.list_pending_grants())
@@ -2099,6 +2127,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     session_send.add_argument("--message-id", default=None, dest="message_id")
     session_send.add_argument("--by", default=None, help="who is sending (an audit hint)")
+    memory_deactivate = subcommands.add_parser(
+        "memory-deactivate", help="hide one memory entry until it is restored"
+    )
+    memory_restore = subcommands.add_parser(
+        "memory-restore", help="make a deactivated memory entry visible again"
+    )
+    for command in (memory_deactivate, memory_restore):
+        command.add_argument("entry_id")
+        command.add_argument("--reason", required=True, help="kept in the tombstone record only")
+    memory_delete = subcommands.add_parser("memory-delete", help="remove one memory entry for good")
+    memory_delete.add_argument("entry_id")
+    memory_curate = subcommands.add_parser(
+        "memory-curate", help="preview one curation pass over a memory space (records nothing)"
+    )
+    memory_curate.add_argument("space", help="space id, e.g. local:<agent>:<alias>")
+    memory_curate.add_argument(
+        "--dry-run", action="store_true", dest="dry_run", help="required — only previews"
+    )
     for command, handler in (
         (grant_pending, cmd_grant_pending),
         (session_create, cmd_session_create),
@@ -2114,6 +2160,10 @@ def build_parser() -> argparse.ArgumentParser:
         (account_list, cmd_account_list),
         (deactivate, cmd_account_deactivate),
         (activate, cmd_account_activate),
+        (memory_deactivate, cmd_memory_deactivate),
+        (memory_restore, cmd_memory_restore),
+        (memory_delete, cmd_memory_delete),
+        (memory_curate, cmd_memory_curate),
     ):
         command.add_argument(
             "--control-url",

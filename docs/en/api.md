@@ -2596,7 +2596,59 @@ credential is checked before the body is read.
   `op`, `entry_id` and `decided_by`; a refused `entry_id` logs the failure with an empty
   `memory_space` and no `entry_id`. A `reason` refused by body validation is answered before the
   service and is not logged. Operator actions are not counted in the memory metrics.
-- There is no CLI for these three routes yet.
+- The CLI for these three routes goes through the control plane (below).
+
+#### Through the control plane (#1238)
+
+The operator CLI reaches the same actions through the control plane, so it needs the control plane
+token and never the Memory Service credential. The routes exist on the operator router only — an
+operator token or an operator session; an agent identity, a channel token or a user session is `401`.
+
+| Control plane route | Body | Relays to |
+|---|---|---|
+| `POST /v1/memory/entries/{entry_id}/deactivate` · `/restore` | `{"reason": "…"}` | the same-named `/v1/admin/entries/…` route |
+| `DELETE /v1/memory/entries/{entry_id}` | — | `DELETE /v1/admin/entries/{entry_id}` |
+| `POST /v1/memory/curation/preview` | `{"space": "<space id>"}` | `POST /v1/admin/curation/preview` |
+
+CLI: `aaestro memory-deactivate <entry_id> --reason …`, `memory-restore <entry_id> --reason …`,
+`memory-delete <entry_id>`, `memory-curate <space> --dry-run` (without `--dry-run` it exits `2` and
+calls nothing). They take `--control-url` and `--control-token` (else `$AAESTRO_CONTROL_TOKEN`) like
+the other operator commands; `memory-reindex` is unchanged and still calls the Memory Service itself.
+
+- The control plane reads the Memory Service address and operator credential from its own process
+  environment, `AAESTRO_MEMORY_URL` and `AAESTRO_MEMORY_ADMIN_TOKEN`. When either is missing the relay
+  answers `503` `CFG_001` with `details.settings` naming the missing variable; a Memory Service that
+  refuses the credential is also `CFG_001`. An admin token that is not printable ASCII (no spaces or
+  control characters) is `503` `CFG_001` too, with `details.setting` holding the variable name only.
+- Only a closed set of Memory Service refusals is carried over — `VAL_001`, `VAL_002`, `NF_001`,
+  `MEM_002`, `MEM_004` — with the control plane's fixed wording. A `VAL_002` carries its
+  `details.reason` over only when it is in a closed set (today delete's `supersedes_stored_entry`);
+  otherwise there are no details. Not reachable, an answer that cannot
+  be read, or a code outside the set is a fixed `MEM_004` with `details.reason` `unreachable`
+  (retryable) or `unreadable`. A `2xx` answer is checked too: an entry action must echo the
+  requested `entry_id` with the matching `state` (`deactivate`, `restore`, `deleted`) and the preview
+  must echo the requested `space` with its fields in shape — otherwise it is `MEM_004` `unreadable`,
+  not a success.
+- The path `entry_id` must be one path segment and pass the identifier rule before anything is sent
+  (`VAL_002`); it is then percent-encoded when sent to the Memory Service.
+- Each relayed action logs `memory operator action relayed` with `op`, `status`, `error_code` and
+  `entry_id` or `memory_space` — never the reason, a response value or a secret.
+
+#### Previewing a curation pass
+
+`POST /v1/admin/curation/preview` (operator credential, body `{"space": "<space id>"}`) runs one
+curation pass over a space without writing judgments, deactivating or deleting anything, and without
+the pass metrics (the decision calls still count in the decision metrics). A space that is not a
+curation target is `404` `NF_001`; a malformed body is `400` `VAL_002`. The judgments run whether or not the space
+is past `trigger_entries`, but at or below it nothing would be applied. The answer has no memory content: `space`, `question`, `status`
+(`below_trigger` | `unavailable` | `halted` | `completed`, in that priority), `trigger_entries`, `stored_entries`,
+`max_tombstones_per_pass`, `reject_ratio_limit`, `min_ratio_sample`, `judgments` (`entry_id`, `kind`,
+`age_days`, `band`, `probability`), `would_deactivate` and `deferred`. When `below_trigger` (stored entries ≤ `trigger_entries`) or `halted`, `would_deactivate`
+is empty and `deferred` is 0; when `unavailable`, only the already stored pending rejects show. A new reject
+for an entry the operator has already deactivated or restored is left out of `would_deactivate`,
+because the real enforce pass would not apply it either. The same goes for an entry that is deleted,
+or judged by a real pass on the same question, while the preview waits on the decision model — a
+reject recorded that way shows once, as a stored pending reject.
 
 #### Rebuilding a space's index
 
