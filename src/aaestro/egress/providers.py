@@ -30,6 +30,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from aaestro.access.client import DecisionSource
 from aaestro.access.model import MAX_CREDENTIAL_CHARS, ResourceKind
+from aaestro.body_limit import read_capped
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.decision import DECISION_PROXY_PREFIX
 from aaestro.decision.providers import jev
@@ -57,6 +58,8 @@ PROVIDERS_PATH = "/v1/providers"
 """프록시가 실제로 중계하는 provider 목록 (#644).
 
 catch-all 보다 먼저 붙어야 ``v1`` provider 로 잡히지 않는다."""
+MAX_BODY_BYTES = 16 * 1024 * 1024
+"""요청 본문 상한 — 모델 · 결정 요청은 긴 대화 · 첨부를 싣는다."""
 UPSTREAM_TIMEOUT_S = 600.0
 """모델 호출은 길다 — 스트리밍 응답이 끝날 때까지 기다린다."""
 
@@ -359,7 +362,7 @@ async def _forward(
                 "plain http is sent only to an upstream that resolves privately",
             )
         )
-    body = await request.body()
+    body = await read_capped(request, MAX_BODY_BYTES)
     index, resendable = pool.first()
     for attempt in range(2):
         headers[upstream.key_header] = _key_value(upstream, pool.keys[index])

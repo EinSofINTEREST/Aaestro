@@ -1,8 +1,9 @@
-"""Request body size cap shared by every HTTP surface (control plane, agentd Control API, A2A port).
+"""Request body size cap shared by every HTTP surface (control plane, agentd, memory, egress, A2A).
 
 본문을 읽기 **전에** 상한을 본다 — 선언된 ``Content-Length`` 가 넘으면 한 바이트도 읽지 않고,
 chunked 는 누적이 상한을 넘기는 청크에서 멈춘다. 이 모듈은 판정 (``declared_over`` ·
-``collect_capped``) 만 공용으로 두고 응답은 각자 정한다: control plane · agentd 는 ``read_capped``
+``collect_capped``) 만 공용으로 두고 응답은 각자 정한다: control plane · agentd · Memory Service ·
+이그레스 프록시는 ``read_capped``
 가 413 (typed ``VAL_002`` 로 옮겨지는 ``StarletteHTTPException``) 을, A2A 포트는 HTTP 200 +
 JSON-RPC -32600 을 낸다.
 """
