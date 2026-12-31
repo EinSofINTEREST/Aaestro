@@ -113,6 +113,12 @@ class MemoryEntry(BaseModel):
    같은 space 에 아직 저장된 항목을 `supersedes` 로 대체하고 있는 항목의 delete 는 거절한다 (`VAL_002`,
    `reason: supersedes_stored_entry`) — 지우면 그것이 가리던 옛 내용이 되살아난다. 오래된 쪽부터 지우거나 비활성화를 쓴다.
    운영자 delete 와 정리는 그 항목의 기록도 함께 지운다
+   운영자 CLI (`memory-deactivate` · `memory-restore` · `memory-delete` · `memory-curate --dry-run`, #1238) 는 control plane
+   운영자 라우터의 중계 (`/v1/memory/entries/{entry_id}/deactivate|restore` · `DELETE …/{entry_id}` · `POST /v1/memory/curation/preview`) 를
+   거치고 운영자 토큰 · operator 세션만 받는다. 관리 비밀은 control plane env (`AAESTRO_MEMORY_URL` ·
+   `AAESTRO_MEMORY_ADMIN_TOKEN`) 에서 읽고, 없거나 거절되거나 출력 가능한 ASCII 가 아니면 `CFG_001` (`details.setting` 은 변수 이름만), 닫힌 집합 (`VAL_001` · `VAL_002` · `NF_001` · `MEM_002` · `MEM_004`)
+   밖의 실패는 고정 `MEM_004` 이다. 미리보기 (Memory Service `POST /v1/admin/curation/preview`) 는 판정 기록 · 비활성화 · 삭제 · 회차 메트릭 없이
+   회차를 돌려 보기만 한다 (`status` 는 `below_trigger` · `unavailable` · `halted` · `completed` — 저장된 항목이 `trigger_entries` 이하면 적용될 것이 없다)
 2. **Kind 는 고정 enum**: 자유 문자열 금지 — 검색 필터의 일관성 보장
 3. **대용량 금지**: `content` 상한 (8KB, UTF-8 바이트 — `MAX_CONTENT_BYTES`) — 초과분은 artifact
    저장소에 두고 `artifact_ref` 항목으로 참조. 넘는 append 는 초안 단계의 `VAL_002` 다 (저장 장애가 아니다).
