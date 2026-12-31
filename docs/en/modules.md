@@ -999,7 +999,14 @@ spec:
   in the checkpoint; the pass count of the node on the cyclic edge equals that edge's `max_iterations`.
 - **Storage and API** (#1090). The signals are also stored outside the checkpoint when the run ends — which ones is
   fixed by the declaration at the time the run started — and read and rated through the [feedback routes](api.md#post-v1runsrun_idfeedback-get-v1runsrun_idfeedback-get-v1feedback).
-  Pruning by `retention_days` is a follow-up (#1091) and channel ratings are #1092.
+  Channel ratings are #1092.
+- **Cleanup.** Nothing prunes feedback records automatically — run `aaestro feedback-prune` (e.g. from cron; it takes `--env`
+  and `--config-dir`, and `aaestro --json feedback-prune` gives machine-readable output) to delete the records, with
+  their ratings, whose `expires_at` (creation time + the graph's `retention_days`) has passed from the `orchestrator.run_store` file; the output's `deleted` is the number of records
+  deleted. Records of unfinished (running, draining or waiting for an approval decision) runs are kept even when
+  expired; expired records with no run record are deleted. If `orchestrator.run_store` is not set (`CFG_001`) or cannot
+  be read (`STOR_003`), nothing is deleted and the command fails. Do not run it while a run with expired records is being
+  resumed (avoid the cron time): one resumed after the run list was read can lose its record too.
 
 ## Display names
 

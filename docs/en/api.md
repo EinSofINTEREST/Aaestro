@@ -1552,11 +1552,12 @@ empty).
 
 | Status | Code | When |
 |---|---|---|
-| `404` | `NF_001` | There is no record: the run is unknown, or its graph did not declare `feedback` when it started (for a rating: or did not declare `human_rating`). |
+| `404` | `NF_001` | There is no record: the run is unknown, the record was pruned by `aaestro feedback-prune`, or its graph did not declare `feedback` when it started (for a rating: or did not declare `human_rating`). |
 | `400` | `VAL_002` | The body is malformed or has an unknown key, `rating` is not `up` or `down`, `by` breaks its rule, or `comment` is too long or has control characters. The received value is not echoed. |
 
-The audit log line `run feedback rating recorded` carries `run_id`, `graph`, `rating` and `comment_chars`. Purging
-records past `retention_days` and channel ratings are not part of this route set yet.
+The audit log line `run feedback rating recorded` carries `run_id`, `graph`, `rating` and `comment_chars`. Records past
+`retention_days` are deleted by [`aaestro feedback-prune`](modules.md#feedback-collection), not by these routes; channel
+ratings are not part of this route set yet.
 
 ### `POST /v1/runs/{run_id}/steer`
 
