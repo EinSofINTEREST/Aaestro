@@ -442,6 +442,13 @@ CONNECT 목적지는 거절하지 않고 **보류** 한다 — 프록시가 레�
    control plane (레지스트리) 다음 이그레스 프록시 순이고, 프록시를 올리기 전에는 사이드카를 가진 배포를 새로 만들거나
    재배포하지 않는다 — 새로 띄운 사이드카는 해시 이름뿐이라 옛 프록시 · 옛 agentd 이미지 (프록시 없는 배포) 는
    #476 이름을 계산해 닿지 못한다 (커스텀 이미지는 새 base 로 다시 굽는다). 넘겨받은 옛 이름 사이드카는 옛 구성과도 맞다
+6. **요청 본문에는 상한이 있다** (#1243): 모델 · 결정 provider 중계는 16 MiB (`egress/providers.py` `MAX_BODY_BYTES`),
+   원격 MCP 는 4 MiB (`egress/mcp.py` `MAX_BODY_BYTES`) — 모듈 상수이고 설정 키는 없다. 상한과 같은 크기는 통과한다.
+   자격 확인 (신원, provider 창구는 판정까지) 뒤에 본다 — 신원이 없는 요청은 본문과 무관하게 같은 `401` 이다. 선언한
+   `Content-Length` 가 넘으면 읽지 않고, 길이 선언이 없으면 누적이 넘는 청크에서 멈춰 `413` + `VAL_002`
+   (`connection: close`, `x-aaestro-egress-error-code` 헤더 없음) 이다. 읽다가 끊긴 요청은 `400` `VAL_002` 다.
+   구현은 control plane · agentd · Memory Service 와 같은 `body_limit.read_capped` 다. CONNECT 터널은 본문을
+   해석하지 않으므로 대상이 아니다
 
 ### 공유 프록시에서 사이드카로 옮기는 계기
 

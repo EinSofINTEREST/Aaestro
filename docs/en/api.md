@@ -2799,11 +2799,21 @@ envelope of [Errors](#errors) and carries a code. The header goes only with the 
 |---|---|---|
 | `ACC_001` | `403`; `401` (provider listener, remote MCP), `407` (CONNECT) | refused by decision or policy; missing or refused identity |
 | `ACC_002` | `503` | no decision — the registry is unreachable |
-| `VAL_002` | `400`, `405`, `431` | malformed request, wrong method, headers too large |
+| `VAL_002` | `400`, `405`, `413`, `431` | malformed request or one cut off while its body was read, wrong method, body over the cap, headers too large |
 | `NF_001` | `404` | unknown provider, remote MCP server or MCP session |
 | `NET_001` | `502` (retryable) | a CONNECT destination, remote MCP server or plain-`http` provider does not resolve; a destination, provider or remote MCP server cannot be connected to |
 | `CFG_001` | `502` | plain `http` refused; the remote MCP server echoed the proxy's credential |
 | `CFG_002` | `502` | the declared MCP credential is not provided to the proxy |
+
+Request bodies are capped (#1243): 16 MiB for model and decision provider calls
+(`egress/providers.py` `MAX_BODY_BYTES`) and 4 MiB for remote MCP servers (`egress/mcp.py`
+`MAX_BODY_BYTES`). There is no setting; a body of exactly the cap is accepted. The cap is checked after
+the caller is identified — on the provider listener, after the decision too — so a request without an
+identity gets the same `401` whatever its body. A larger declared `Content-Length` is refused without
+reading the body, and a body without one is refused as soon as what was read passes the cap: `413` with
+`VAL_002` and `connection: close`, without the `x-aaestro-egress-error-code` header. A request cut off
+while its body was being read is `400` `VAL_002`. CONNECT tunnels are not affected: the proxy does not
+interpret what goes through them.
 
 Upgrading: the control plane and the web UI ship in one image and change together (reload pages that
 were already open). The egress proxy and agentd images can be upgraded in either order — agentd reads
