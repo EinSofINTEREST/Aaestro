@@ -130,8 +130,8 @@ routes below do not exist — they answer like any other unknown path — and no
 - While the account store cannot be read, a failed login is that same `401` for every name (a
   signed-up account gets it even with the right password); accounts in the account file still log in
   with the right password. Operators learn of the failure from the WARN log `account store failed` and the metric
-  `aaestro_login_store_failures_total`. A single damaged account row (session generation, status or
-  password hash of the wrong type) does the same for that name only.
+  `aaestro_login_store_failures_total`. A single damaged account row (session generation or
+  password hash of the wrong type, or an unknown status) does the same for that name only.
 - Failures are counted per submitted name, known or not, so the answers never tell an account
   from a non-account. After five failures for a name within 15 minutes, that name gets `429` `LOGIN_002` with
   `Retry-After: 900` until the 15 minutes are over. An attempt is counted as a failure before its
