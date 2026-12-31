@@ -314,6 +314,48 @@ async def test_other_bad_requests_are_not_disguised_as_context_overflow():
         await provider.run("", OPENING, [])
 
 
+@pytest.mark.parametrize(
+    "message",
+    [
+        pytest.param("prompt is too long: 208000 tokens > 200000 maximum", id="prompt-too-long"),
+        pytest.param(
+            "input length and `max_tokens` exceed context limit: 188240 + 21333 > 200000, "
+            "decrease input length or `max_tokens` and try again",
+            id="input-plus-max-tokens",
+        ),
+    ],
+)
+async def test_run_input_overflow_message_is_llm_002_and_not_retryable(message):
+    provider = model(api_error(anthropic.BadRequestError, message))
+
+    with pytest.raises(AaestroError) as exc_info:
+        await provider.run("", OPENING, [])
+
+    assert exc_info.value.code == ErrorCode.LLM_002
+    assert not exc_info.value.retryable
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        pytest.param(
+            "max_tokens: 100000 > 64000, which is the maximum allowed number of output tokens "
+            "for claude-sonnet-4-5",
+            id="output-limit",
+        ),
+        pytest.param("max_tokens: Input should be greater than or equal to 1", id="max-tokens-min"),
+        pytest.param("context_management: Extra inputs are not permitted", id="context-field"),
+        pytest.param("tools.0.name: String too long", id="field-too-long"),
+    ],
+)
+async def test_run_output_limit_and_field_errors_propagate_as_config_errors(message):
+    """느슨한 부분 문자열 (context · too long · max_tokens) 하나로 입력 초과를 판정하지 않는다."""
+    provider = model(api_error(anthropic.BadRequestError, message))
+
+    with pytest.raises(anthropic.BadRequestError):
+        await provider.run("", OPENING, [])
+
+
 async def test_server_error_is_retryable_llm_003():
     provider = model(api_error(anthropic.InternalServerError))
 

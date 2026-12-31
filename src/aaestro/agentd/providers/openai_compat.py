@@ -69,6 +69,25 @@ _OVERFLOW_PHRASES = (
     "prompt is too long",
 )
 
+# 출력 토큰 수와 컨텍스트 길이가 숫자로 함께 실린 vLLM 문구
+# (새) "5000 > 4096 - 10", (옛) "4096 tokens ... 4000 in the completion"
+# 메시지는 신뢰하지 않는 입력이다 — 숫자는 9자리까지, 구간은 길이를 묶어
+# 정수 변환 상한과 이차 시간을 막는다
+_NUM = r"(?<!\d){}(?!\d)"
+_OUTPUT_VS_WINDOW = (
+    re.compile(
+        _NUM.format(r"(?P<out>\d{1,9})") + r" > " + _NUM.format(r"(?P<window>\d{1,9})") + r" - \d"
+    ),
+    re.compile(
+        r"context length is "
+        + _NUM.format(r"(?P<window>\d{1,9})")
+        + r" tokens.{0,200}?, "
+        + _NUM.format(r"(?P<out>\d{1,9})")
+        + r" in the completion",
+        re.S,
+    ),
+)
+
 _EMPTY_PARAMETERS: dict[str, Any] = {"type": "object", "properties": {}}
 
 
@@ -110,6 +129,8 @@ def _model_error(
 def _is_context_overflow(response: httpx.Response) -> bool:
     """400 중 context 초과만 골라낸다 — 나머지는 설정 오류다.
 
+    입력을 줄이면 풀리는 것만 초과다 — 출력 토큰 수가 컨텍스트 길이 이상이면 입력이 0 이어도
+    넘으므로 설정 오류다 (vLLM 문구 형태 기준 — 숫자를 읽지 못하는 문구는 아래 문구 목록으로 간다).
     판별 기준은 여기 한 곳에만 둔다. OpenAI 는 ``error.code`` 로 알려 주지만 호환 서버는 코드 없이
     문구만 주는 경우가 많아(vLLM 등) 문구도 본다. **한계**: 문구는 서버마다 달라, 목록에 없는
     문구로 답하는 서버의 context 초과는 설정 오류로 전파된다 (``context_overflow`` fallback 이
@@ -125,6 +146,10 @@ def _is_context_overflow(response: httpx.Response) -> bool:
     if error.get("code") in _OVERFLOW_CODES:
         return True
     text = str(error.get("message", "")).lower()
+    for pattern in _OUTPUT_VS_WINDOW:
+        found = pattern.search(text)
+        if found and int(found["out"]) >= int(found["window"]):
+            return False
     return any(phrase in text for phrase in _OVERFLOW_PHRASES)
 
 
