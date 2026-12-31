@@ -146,10 +146,14 @@ LOGIN_ROUTES: frozenset[OpenRoute] = frozenset(
 SIGNUP_ROUTES: frozenset[OpenRoute] = frozenset({("POST", SIGNUP_PATH)})
 """가입을 켰을 때만 자격 없이 닿는 라우트 (#1104) — 끄면 없는 라우트와 같다."""
 MAX_INVITE_CODE_CHARS = 128
-SIGNUP_REFUSALS: dict[SignupOutcome, tuple[int, str]] = {
-    SignupOutcome.INVALID_CODE: (status.HTTP_401_UNAUTHORIZED, "invalid invite code"),
-    SignupOutcome.NAME_TAKEN: (status.HTTP_409_CONFLICT, "username is taken"),
-    SignupOutcome.LIMIT: (status.HTTP_403_FORBIDDEN, "signup limit reached"),
+SIGNUP_REFUSALS: dict[SignupOutcome, tuple[ErrorCategory, ErrorCode, str]] = {
+    SignupOutcome.INVALID_CODE: (
+        ErrorCategory.FORBIDDEN,
+        ErrorCode.LOGIN_003,
+        "invalid invite code",
+    ),
+    SignupOutcome.NAME_TAKEN: (ErrorCategory.VALIDATION, ErrorCode.LOGIN_004, "username is taken"),
+    SignupOutcome.LIMIT: (ErrorCategory.FORBIDDEN, ErrorCode.LOGIN_005, "signup limit reached"),
 }
 """가입 거절의 응답 — 모르는 · 쓴 · 만료된 코드는 한 응답이다 (코드의 상태를 가르지 않는다)."""
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
@@ -863,10 +867,13 @@ def _login_router(logins: Logins) -> APIRouter:
     async def login(body: Annotated[Any, Body()]) -> Response:
         credentials = _parsed(body, LoginBody)
         result = await logins.login(credentials.username, credentials.password)
-        _refuse_if_limited(result.outcome)
+        if (limited := _limited(result.outcome)) is not None:
+            return limited
         if result.session is None:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid username or password"
+            raise AaestroError(
+                category=ErrorCategory.FORBIDDEN,
+                code=ErrorCode.LOGIN_001,
+                message="invalid username or password",
             )
         return _with_session(result.session, logins.ttl_s)
 
@@ -876,11 +883,11 @@ def _login_router(logins: Logins) -> APIRouter:
         async def signup(body: Annotated[Any, Body()]) -> Response:
             form = _parsed(body, SignupBody)
             result = await logins.signup(form.code, form.username, form.password)
-            if isinstance(result.outcome, LoginOutcome):
-                _refuse_if_limited(result.outcome)
+            if (limited := _limited(result.outcome)) is not None:
+                return limited
             if result.session is None:
-                code, detail = SIGNUP_REFUSALS[SignupOutcome(result.outcome)]
-                raise HTTPException(status_code=code, detail=detail)
+                category, code, message = SIGNUP_REFUSALS[SignupOutcome(result.outcome)]
+                raise AaestroError(category=category, code=code, message=message)
             return _with_session(result.session, logins.ttl_s)
 
     @router.post(LOGOUT_PATH, status_code=status.HTTP_204_NO_CONTENT)
@@ -895,20 +902,25 @@ def _login_router(logins: Logins) -> APIRouter:
     return router
 
 
-def _refuse_if_limited(outcome: LoginOutcome | SignupOutcome) -> None:
+def _limited(outcome: LoginOutcome | SignupOutcome) -> JSONResponse | None:
     """동시 해시 상한 · 이름별 잠금의 429 — 로그인과 가입이 같은 응답이다."""
     if outcome is LoginOutcome.BUSY:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="login busy, retry shortly",
-            headers={"Retry-After": str(BUSY_RETRY_AFTER_S)},
-        )
-    if outcome is LoginOutcome.THROTTLED:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="too many failed logins",
-            headers={"Retry-After": str(THROTTLE_WINDOW_S)},
-        )
+        kind, message, wait_s = "busy", "login busy, retry shortly", BUSY_RETRY_AFTER_S
+    elif outcome is LoginOutcome.THROTTLED:
+        kind, message, wait_s = "throttled", "too many failed logins", THROTTLE_WINDOW_S
+    else:
+        return None
+    err = AaestroError(
+        category=ErrorCategory.RATE_LIMIT,
+        code=ErrorCode.LOGIN_002,
+        message=message,
+        retryable=True,
+        details={"kind": kind},
+    )
+    # 앱 핸들러는 헤더를 싣지 못하므로 raise 하지 않고 응답을 돌려준다
+    response = _error_response(err)
+    response.headers["Retry-After"] = str(wait_s)
+    return response
 
 
 def _with_session(session: str, ttl_s: int) -> Response:

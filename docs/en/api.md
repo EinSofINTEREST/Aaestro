@@ -86,7 +86,8 @@ header. **The check runs before the request body is read**, so without a valid c
 answer is the same whatever the body holds — broken JSON, broken UTF-8, a wrong shape or no body
 at all. The access routes check their own credential (enforcer token, agent identity) the same
 way. The API documentation paths (`/docs`, `/redoc`, `/openapi.json`) are not served, and a
-trailing slash is not redirected to the real route.
+trailing slash is not redirected to the real route. This is about the token `401` only: the
+`401` of the login and signup routes (`LOGIN_001`, `LOGIN_003`) **is** the envelope.
 
 **A credential is checked before the request is routed, and it only opens its own audience's
 paths.** The control plane token reaches every path; the enforcer token reaches the enforcer
@@ -123,18 +124,18 @@ routes below do not exist — they answer like any other unknown path — and no
 | `POST /v1/logout` | none (header `X-Aaestro-Request: 1`) | `204`; forgets the session and expires the cookie |
 | `POST /v1/signup` | none (header `X-Aaestro-Request: 1`) | only when signup is on (below); body `{"code", "username", "password"}`; `204` with the same `Set-Cookie` as login, for a `user` session |
 
-- A wrong password and an unknown name get the same `401` `{"detail": "invalid username or password"}`,
+- A wrong password and an unknown name get the same `401` `LOGIN_001` (`invalid username or password`),
   and both pay for one scrypt hash.
 - Failures are counted per submitted name, known or not, so the answers never tell an account
-  from a non-account. After five failures for a name within 15 minutes, that name gets `429` with
+  from a non-account. After five failures for a name within 15 minutes, that name gets `429` `LOGIN_002` with
   `Retry-After: 900` until the 15 minutes are over. An attempt is counted as a failure before its
   hash starts, so concurrent attempts cannot get past the limit. At most 4096 names are tracked,
   known and unknown in one ledger; when it is full, names whose window has passed are cleared first,
   and no name already in the ledger is dropped otherwise — not even one with fewer than five
   failures — so flooding other names can neither unlock a locked name nor reset an account's partial
   failure count, account or not. At most four hashes run at once; an attempt
-  beyond that gets `429` at once instead of waiting — with detail `login busy, retry shortly` and
-  `Retry-After: 1`, unlike the per-name lock (detail `too many failed logins`, `Retry-After: 900`).
+  beyond that gets `429` `LOGIN_002` at once instead of waiting — with `details.kind: busy` and
+  `Retry-After: 1`, unlike the per-name lock (`details.kind: throttled`, `Retry-After: 900`).
   A ledger that stays full after clearing expired names also answers a new name — known or
   unknown — with this busy `429`, and does not record it. The busy answer does not depend on the
   name, so it tells nothing about accounts. Limit left: 4096 different names failing once each
@@ -177,11 +178,10 @@ paths, `POST /v1/signup` when it is on) stay open to everyone, as before. Login 
 - An invite code is used once and expires at the time set when it was issued (default 7 days, at
   most 30). It is not tied to a name. Only its sha256 is stored; the code is 256 random bits.
   Operators issue and revoke codes through the admin routes below (#1105).
-- Answers: an unknown, used, expired or revoked code is one `401` `{"detail": "invalid invite code"}`; a
-  name already taken — in the store or in the account file — is `409` `{"detail": "username is
-  taken"}`, checked only after the code is valid, so a caller without a code cannot learn operator
+- Answers: an unknown, used, expired or revoked code is one `401` `LOGIN_003`; a
+  name already taken — in the store or in the account file — is `409` `LOGIN_004`, checked only after the code is valid, so a caller without a code cannot learn operator
   names; more than `orchestrator.signup_max_accounts` (default 100) accounts is `403`
-  `{"detail": "signup limit reached"}`. A refused signup does not spend the code; of two signups
+  `LOGIN_005`. A refused signup does not spend the code; of two signups
   with the same code only one succeeds.
 - The name follows the account-file rule (`[a-z0-9_.-]{1,64}`) except that `.` and `..` are refused
   (they become a path segment of the account routes), the password is 12 to 1024
@@ -346,7 +346,7 @@ broken UTF-8) are `VAL_002` in the envelope below.
 ## Errors
 
 Failures raised by the control plane share one envelope, and the `code` is the stable part —
-match on it rather than on the message. Three responses do **not** use it: `401` (above), the
+match on it rather than on the message. Three responses do **not** use it: the token `401` (above), the
 codeless `404` for a path that matches no route (above, credentialed callers only), and the `501`
 `{"status": "unsupported"}` of [`POST /v1/agents/{name}/steer`](#post-v1agentsnamesteer) for an
 executor that does not steer. The `501` from the run routes (a control plane that drives no runs, or an agent executor that cannot be steered)
@@ -371,9 +371,11 @@ Status codes follow one rule — **who can fix it**:
 | Status | Meaning | Typical codes |
 |---|---|---|
 | `400` | the request is malformed or the declaration is invalid | `VAL_001`, `VAL_002`, `MOD_002`, `CFG_002` |
-| `401` | missing or wrong token | — |
+| `401` | missing or wrong token; wrong password or invite code | — for the token; `LOGIN_001`, `LOGIN_003` |
+| `403` | refused by policy | `ACC_001`, `ACC_003`, `LOGIN_005` |
 | `404` | no such resource | `NF_001` |
-| `409` | the request conflicts with current state, and you can resolve it | `GRAPH_006`, `RT_010`, `RT_011`, `RT_012` |
+| `409` | the request conflicts with current state, and you can resolve it | `GRAPH_006`, `RT_010`, `RT_011`, `RT_012`, `LOGIN_004` |
+| `429` | too many attempts — retry after `Retry-After` | `LOGIN_002` |
 | `500` | the server has to fix it | `RT_001`, `GRAPH_002`, `STOR_003`, `INTERNAL_001` (an uncaught exception — `details.cause` is the exception type only) |
 | `503` | not now, but worth retrying | anything with `retryable: true` |
 
@@ -2195,7 +2197,8 @@ destination), records it with `POST /v1/access/pending` and waits for the decisi
 call goes to the upstream unchanged. Rejected, expired, or no decision obtainable because the registry is
 unreachable while holding: nothing is sent and the answer is `403` `ACC_001`; if the held call cannot be recorded, `503` `ACC_002`.
 A single MCP JSON-RPC request with an id (also for a rejected `egress` decision on the MCP server host) is
-answered with HTTP `200` and JSON-RPC error `-32001` whose message starts with `ACC_001` (or `ACC_002`), so do not
+answered with HTTP `200` and JSON-RPC error `-32001` whose message starts with `ACC_001` (or `ACC_002`) and whose
+`error.data` is the typed error object (the fields of `error` in [Errors](#errors), `details` empty), so do not
 judge by the HTTP status alone; the `403` / `503` applies to CONNECT and to the HTTP error body that notifications,
 batches and GETs get. The message is fixed text plus the operator's reason, if any (`… (reason: …)`). The reason
 reaches the model as untrusted tool-failure text only through the single-request JSON-RPC error; a batch or a
@@ -2735,6 +2738,26 @@ read that header, not the body, so a revoked model API fails the task with `ACC_
 not retried) and a registry outage with `ACC_002` (`network`, retried by the agent) — neither moves
 the model fallback or the model circuit breaker. The header is outside the response allowlist, so an
 upstream that sends it, or an error body shaped like the proxy's, is still read as a provider answer.
+That is why the adapters judge by the header: an upstream can imitate the body.
+
+Every HTTP refusal the proxy makes itself (provider listener, remote MCP, CONNECT) is the typed
+envelope of [Errors](#errors) and carries a code. The header goes only with the provider listener's
+`403` `ACC_001` and `503` `ACC_002`. The only codeless `404` is an absent route.
+
+| Code | Status | When |
+|---|---|---|
+| `ACC_001` | `403`; `401` (provider listener, remote MCP), `407` (CONNECT) | refused by decision or policy; missing or refused identity |
+| `ACC_002` | `503` | no decision — the registry is unreachable |
+| `VAL_002` | `400`, `405`, `431` | malformed request, wrong method, headers too large |
+| `NF_001` | `404` | unknown provider, remote MCP server or MCP session |
+| `NET_001` | `502` (retryable) | a CONNECT destination does not resolve; a destination, provider or remote MCP server cannot be connected to |
+| `CFG_001` | `502` | plain `http` refused; the remote MCP server echoed the proxy's credential |
+| `CFG_002` | `502` | the declared MCP credential is not provided to the proxy |
+
+Upgrading: the control plane and the web UI ship in one image and change together (reload pages that
+were already open). The egress proxy and agentd images can be upgraded in either order — agentd reads
+the header and the JSON-RPC message, and both are unchanged. An external client that read the old
+`{"detail": …}` or `{"type": "error", …}` body should read `error.code`.
 
 Model calls are decided as `model` on the provider name, not as `egress` on a host (#399): what an
 operator revokes is "this provider's model API", wherever this deployment points it. The two are

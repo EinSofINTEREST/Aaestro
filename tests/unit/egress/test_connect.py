@@ -50,7 +50,10 @@ class Registry:
     ):
         if self.hold_down:
             raise AaestroError(
-                category=ErrorCategory.NETWORK, code=ErrorCode.ACC_002, message="down"
+                category=ErrorCategory.NETWORK,
+                code=ErrorCode.ACC_002,
+                message="down",
+                retryable=True,
             )
         self.held.append((agent, kind.value, target, summary))
         self.claims.append(None if claimed_task_id is None else (claimed_caller, claimed_task_id))

@@ -127,6 +127,18 @@ def test_the_signup_form_asks_for_a_new_password_and_starts_hidden():
     assert '<details id="signup-auth" hidden>' in html  # GET /v1/login 의 signup 이 켤 때만 보인다
 
 
+def test_login_and_signup_refusals_are_told_apart_by_error_code():
+    """문구 · 상태가 아니라 코드로 가른다 (#1201) — node 없이 소스에서 배선만 본다."""
+    source = (UI_ROOT / "app.js").read_text(encoding="utf-8")
+    refusals = source[source.index("const loginRefusal") : source.index('$("#signup").addEvent')]
+
+    assert set(re.findall(r'code === "(LOGIN_\d+)"', refusals)) == {
+        f"LOGIN_00{n}" for n in range(1, 6)
+    }
+    assert 'err.details.kind === "busy"' in refusals
+    assert "err.status" not in refusals and "err.detail " not in refusals
+
+
 def test_an_issued_invite_code_is_never_written_to_storage():
     source = (UI_ROOT / "app.js").read_text(encoding="utf-8")
 
