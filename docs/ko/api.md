@@ -93,7 +93,7 @@ enforcer 토큰은 강제 지점 라우트 (판정 · 신원 · 변경 알림) �
 본문 없는 `204`, 토큰을 증명할 뿐이다. 운영자 토큰 · operator 로그인 세션도 같다) 에 닿고, **채널이 만든
 세션** (`created_by`) 에 한해 세션 조회 · 메시지 보내기 (`GET /v1/sessions/{id}`, `POST /v1/sessions/{id}/messages`) 에,
 **채널이 제출한 run** (run 기록의 `submitted_by` — 채널 세션의 run 이 이것을 단다) 에 한해 run 조회 · 게이트 조회 ·
-게이트 결정 · steer 에 닿는다. 운영자의 세션 · run, 모르는 것, 형식이 틀린 id, 기록 없는 `direct-` run 에 이 라우트들을 부르면
+게이트 결정 · steer · 평가 (`POST /v1/runs/{id}/feedback`, 피드백 조회는 아니다) 에 닿는다. 운영자의 세션 · run, 모르는 것, 형식이 틀린 id, 기록 없는 `direct-` run 에 이 라우트들을 부르면
 토큰이 닿지 못하는 다른 라우트와 같은 `401` 이라 있는지 드러나지 않는다. run 제출 · direct invoke · 배포 목록 ·
 세션 목록과 닫기는 운영자 전용이다. 세션 조회는 `carried_to` 를 싣는다 — 조용해진 이 세션을 이어받은 세션의 id, 없으면
 `null`. 이어받은 세션은 `created_by` 를 물려받으므로 채널 토큰은 이미 읽을 수 있는 id 만 본다. control plane 을 채널
@@ -1376,7 +1376,8 @@ run 을 제출하거나 fork 할 때 만든다 (재개는 만들지 않는다) �
 선언한 신호 이름을 함께 남긴다: 나중에 그래프를 바꾸거나 지워도 이 run 이 어떤 신호를 보이고 평가를 받는지는 그대로다. 다만 종료 신호를 읽으려면 run 을
 시작한 버전의 그래프가 있어야 한다 — run 이 끝날 때 버전이 바뀌었거나 그래프가 없으면 저장하지 않는다 (쓰기 실패와 같은 WARN). run 이 `completed` ·
 `failed` · `stopped` 로 끝나면 (구동기 종료, 구동기를 끊는 control plane 종료, reject, 대기 중 drain, 게이트 만료) 선언한 신호를 checkpoint 에서 읽어 저장한다.
-fork run 의 기록은 원본 checkpoint 의 횟수를 이어받으므로 fork 지점 이전 원본의 시도 · 통과가 신호에 든다. fork 준비가 실패해 `failed` 로 닫힌 run 도 종료 신호를 남긴다. 기록 쓰기 실패는 run 결과를 바꾸지 않고 WARN `run feedback not recorded` 만 남긴다. 종료 신호를 기록하는 도중 온 취소 (control plane 종료 등) 는 기록을 기다리지만 두 번째 취소 (종료 timeout) 는 읽기를 끊고, checkpoint 읽기는 10초까지만 기다린다 (넘으면 같은 WARN) — 그때나 그 사이 프로세스가 강제로 끝나면 신호는 저장되지 않고 다시 기록하는 경로는 없다. 그 사이 같은 control plane 의 재개가 run 을 가져가면 앞 시도의 신호는 버린다 — 다른 control plane 의 재개는 알아채지 못한다. 운영자 토큰만 닿는다 — 채널 토큰은 거절된다.
+fork run 의 기록은 원본 checkpoint 의 횟수를 이어받으므로 fork 지점 이전 원본의 시도 · 통과가 신호에 든다. fork 준비가 실패해 `failed` 로 닫힌 run 도 종료 신호를 남긴다. 기록 쓰기 실패는 run 결과를 바꾸지 않고 WARN `run feedback not recorded` 만 남긴다. 종료 신호를 기록하는 도중 온 취소 (control plane 종료 등) 는 기록을 기다리지만 두 번째 취소 (종료 timeout) 는 읽기를 끊고, checkpoint 읽기는 10초까지만 기다린다 (넘으면 같은 WARN) — 그때나 그 사이 프로세스가 강제로 끝나면 신호는 저장되지 않고 다시 기록하는 경로는 없다. 그 사이 같은 control plane 의 재개가 run 을 가져가면 앞 시도의 신호는 버린다 — 다른 control plane 의 재개는 알아채지 못한다. 운영자 토큰만 닿는다 — 예외로 `POST` 는 채널이 제출한 run 에 한해 채널 토큰도 받는다
+([channels](channels.md#채널-토큰)). 그 밖의 run 과 두 `GET` 에서 채널 토큰은 거절된다 (`401`).
 
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
@@ -1411,8 +1412,10 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 | `404` | `NF_001` | 기록이 없다 — run 을 모르거나, 기록이 `aaestro feedback-prune` 으로 정리됐거나, 시작할 때 그 그래프가 `feedback` 을 선언하지 않았다 (평가는 `human_rating` 을 선언하지 않았을 때도). |
 | `400` | `VAL_002` | 본문이 깨졌거나 모르는 키가 있다, `rating` 이 `up` · `down` 이 아니다, `by` 가 규칙을 어겼다, `comment` 가 너무 길거나 제어 문자가 있다. 받은 값은 싣지 않는다. |
 
-감사 로그 `run feedback rating recorded` 는 `run_id` · `graph` · `rating` · `comment_chars` 를 싣는다. `retention_days` 가 지난
-기록은 라우트가 아니라 [`aaestro feedback-prune`](modules.md#피드백-수집) 이 지운다. 채널 평가는 이 라우트 묶음에 아직 없다.
+감사 로그 `run feedback rating recorded` 는 `run_id` · `graph` · `rating` · `comment_chars` · `requested_by` (`operator` | `channel`, 요청한
+토큰) · `submitted_by` (run 의 제출 주체) 를 싣는다. `retention_days` 가 지난
+기록은 라우트가 아니라 [`aaestro feedback-prune`](modules.md#피드백-수집) 이 지운다. 채팅 채널의 평가 (`by` 가 `channel:` 로 시작)
+도 같은 `POST` 로 온다: [channels](channels.md#3-메시지에-일어나는-일) 11. 거기서 단 코멘트는 `comment` 를 실은 같은 등급의 평가 한 건이다.
 
 ### `POST /v1/runs/{run_id}/steer`
 

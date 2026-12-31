@@ -120,7 +120,7 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
 | `target.reply_key` | Optional, agent targets only. The output key whose value is sent back |
 | `target.result_key` | Optional, graph targets only. The final state field sent back by `deliver: [run_result]` |
 | `followup` | Optional, `new_run` (default) · `steer` · `ignore`. What a message does when the session already has a run in progress (below). An agent target accepts `new_run` only |
-| `deliver` | Optional, graph targets only, default `[]`. What the gateway sends back when a run it submitted ends: `run_result` (needs `target.result_key`) and/or `run_failed` (section 3, step 9) and/or `approval_request` — an approval gate notice (step 10) |
+| `deliver` | Optional, graph targets only, default `[]`. What the gateway sends back when a run it submitted ends: `run_result` (needs `target.result_key`) and/or `run_failed` (section 3, step 9) and/or `approval_request` — an approval gate notice (step 10) and/or `feedback_prompt` — rating buttons on the completion message (step 11) |
 | `spec.users.allow` | Platform user ids allowed to use the channel. An empty list allows nobody |
 | `spec.users.approvers` | Optional, default `[]`. Users who may press approve / reject on a gate notice. Must be a subset of `allow` (no repeats). Empty means notices carry no buttons |
 
@@ -241,8 +241,8 @@ connection permission. A binding may target a graph or agent of any group.
    `The request could not be completed (<error code>).`. The code appears only when it is a known
    Aaestro code. Nothing else — no message, details or text — is sent (a missing target has its own notice, step 7).
    Another graph binding sends no failure notice. Whatever the permanent result, the message is marked done, so a restart does not replay failures.
-   Every reply of a handling (this notice, the not-deployed notice of step 7, the steer notices of step 5, a
-   decision's confirmation) is sent only **after** the message is marked done, and only by the handling that
+   Every reply of a handling (this notice, the not-deployed notice of step 7, the steer notices of step 5, the
+   answer to a decision, a rating or a comment) is sent only **after** the message is marked done, and only by the handling that
    closed it: if closing fails the message stays `pending` with nothing sent, and the next handling sends its own
    reply once (a resend that the control plane answers from the turn may send a different one — for example a
    failure notice instead of the not-deployed notice). A reply whose send fails after the close is not resent.
@@ -298,6 +298,28 @@ connection permission. A binding may target a graph or agent of any group.
       `Decision recorded: <verdict>.`; on `GRAPH_006` (already decided, or no longer waiting) it gets
       `This approval has already been decided.`; any other failure is logged (code only) and counted
       `failed` with no reply. `edit` is not offered by buttons.
+11. **Ratings** (#1092). A binding that declares `deliver: [feedback_prompt]` puts two buttons, 👍 and 👎
+    (values `rate-up:<run_id>` / `rate-down:<run_id>`), on the message of a run that `completed`: on the result
+    when `run_result` is declared too, otherwise on the fixed text `The run completed. How was the result?`. A
+    failed or stopped run gets no buttons. The graph must collect `human_rating`
+    ([modules](modules.md#feedback-collection)), or every press is refused.
+    - Anyone in `users.allow` may rate; `approvers` does not matter here. The press must name a run whose
+      completion this channel sent to that same chat; anything else is logged (WARN) and counted `failed`,
+      gets no reply and never reaches the control plane.
+    - A press calls `POST /v1/runs/{run_id}/feedback` once (`rating`, `by` = `channel:<channel name>:<platform
+      user id>`) — no retry, since ratings are append-only and a repeat would be stored twice. The answer is
+      `Rating recorded: up. Reply to this message to add a comment.` (or `down`), `This run does not take
+      ratings.` (`NF_001`) or `Your rating could not be recorded.` (anything else, logged with the code).
+    - **Comments.** A reply to that `Rating recorded` message is stored as a comment and does not start a run. In
+      Telegram reply to the message, in Slack write in its thread. The rating is posted once more with the
+      `comment` (line breaks and repeated spaces become one space). Several replies are all kept. Answers:
+      `Comment recorded.`; `Your comment was not recorded: it must be at most 1000 characters without control
+      characters.` (also for a blank one); `Only the person who gave this rating can comment on it.` for another
+      allowed user (nothing is stored); `This run does not take ratings.`; `Your comment could not be recorded.`.
+      The comment text is never logged, only its length (`text_chars`). A reply to any other message, the result
+      included, is an ordinary message.
+    - If the gateway's store cannot be read when a reply arrives, the message stays `pending` (ERROR `channel
+      rating prompt not read, message left pending`) instead of starting a run.
 
 ## 4. Delivery guarantees
 
@@ -440,7 +462,8 @@ plane opens no session routes (WARN `conversation sessions disabled — orchestr
 start), the channel token gets `401` on `POST /v1/sessions`, and every message fails permanently: ERROR `channel
 message failed` (`error_code` `ACC_001`, `http_status` `401`), counted `inbound`/`failed`, with the failure notice of
 step 8 where that rule applies — the same signs as a wrong channel token. Nothing piles up as `pending`.
-The store schema changed (inbox `conversation_key` → `session_key` and a new `session_id` column; the
+The store schema changed (#1092 added the inbox column `replied_to` and the `rating_prompts` table, so a store
+file made before it needs the same step; #1166 changed inbox `conversation_key` → `session_key` and a new `session_id` column; the
 `conversations` table became `sessions` and `turn_watches`) and there is no migration:
 stop the gateway and **delete the store file** (the path in `AAESTRO_CHANNEL_STORE`, `/var/lib/aaestro/channels.db` in the image)
 before starting the new one. Messages still `pending` in the old file are lost, and the de-duplication of
@@ -476,15 +499,16 @@ runs of a channel session carry it):
 - `GET /v1/runs/{run_id}/gate`
 - `POST /v1/runs/{run_id}/decisions`
 - `POST /v1/runs/{run_id}/steer`
+- `POST /v1/runs/{run_id}/feedback` (reading feedback stays operator-only)
 
-For a run an operator submitted, an unknown run or a `direct-` run with no record, these four answer
+For a run an operator submitted, an unknown run or a `direct-` run with no record, these five answer
 the same `401` the channel token gets on any other operator route — whether the run exists is not
-revealed, so a leaked channel token cannot read or decide an operator's run. Run listing, drain,
+revealed, so a leaked channel token cannot read, decide or rate an operator's run. Run listing, drain,
 cancel, resume, fork and checkpoints stay closed to the channel token. **Run submission
 (`POST /v1/runs`), direct invoke (`POST /v1/agents/{name}/invoke`) and the deployment list
 (`GET /v1/deployments`) are operator-only now** — a channel reaches the graph or the agent only through its own sessions. The gateway uses the session routes for every message
 and for agent answers, the first two run routes for run results (#1081) and gate notices (#1083)
-and the decisions route for approver buttons; steer is still unused (#1084).
+the decisions route for approver buttons and the feedback route for ratings and comments (#1092); steer is still unused (#1084).
 
 What that scope still allows: it can create a session on **any** graph or agent (and deployment) the
 control plane accepts for a session target, post messages that start runs of its own sessions, and read
@@ -500,15 +524,15 @@ Rules:
   `submitted_by`; the session's `created_by=channel` tells who it belongs to. The run record keeps the submitter (`submitted_by`:
   `operator` | `channel`) from its first write; resume does not overwrite it. A fork run is the
   operator's (fork is operator-only), and a record without the field is the operator's.
-- Decision and steer audit lines carry `submitted_by` (who submitted the run) and `requested_by`
-  (`channel` | `operator`, the token that asked). This includes the lines for refused request bodies
+- Decision, steer and rating audit lines carry `submitted_by` (who submitted the run) and `requested_by`
+  (`channel` | `operator`, the token that asked). For decisions and steers this includes the lines for refused request bodies
   (body that is not JSON or has duplicate keys, a bad `by` or `gate_id`). When the run has no record
   (an operator request for an unknown run), only `requested_by` is logged. The values (`reason`,
-  steer text) are not logged. For a decision,
+  steer text, rating comment) are not logged. For a decision,
   `requested_by` is `system` when the gate was closed by expiry (`approval_timeout_s`) and `operator`
   when a drain of the waiting run closed it. A steer also logs an INFO line `run steer queued` on
   acceptance, with the same fields as the refusal line.
-- When the channel token is refused (`401`) on one of the four run routes for an operator's run or an
+- When the channel token is refused (`401`) on one of the five run routes for an operator's run or an
   unknown run, the control plane logs WARN `channel run access refused` with `requested_by=channel`
   and `reason`. The run id from the path is an unverified caller string and is not logged.
 - A control plane without a control token logs a warning when a channel token is set: every caller
@@ -526,13 +550,15 @@ Rules:
    `message.mpim`, and invite the bot to the channels it should listen in.
 4. Replies are plain text (markup disabled, `&`, `<`, `>` escaped) in the original thread. A direct message
    outside a thread (and a button press in one) is answered at the top level, not in a thread: the whole chat is one session,
-   and a thread under the message would be another session.
+   and a thread under the message would be another session. The `Rating recorded` answer to a rating button is
+   posted at the **top level of the channel** too, not in the run's thread: Slack threads have one level, so only a
+   message outside a thread can have replies of its own, and those replies are the comments (section 3, step 11).
 5. To receive button presses, turn on **Interactivity & Shortcuts** in the app settings (with Socket
    Mode no Request URL is needed). Presses arrive as `interactive` envelopes, are acknowledged like
    messages, and the sender must be on the allow list (`CHAN_001` otherwise). Button labels are at most
    64 characters (and at most 75 after Slack escaping of `&`, `<`, `>`) and values at most 64 bytes;
    longer ones are refused, not cut, before sending (`VAL_002`). A press by an approver
-   (`spec.users.approvers`) decides the gate (section 3, step 10); any other press is ignored.
+   (`spec.users.approvers`) decides the gate (section 3, step 10), a rating press by any allowed user rates the run (step 11); any other press is ignored.
 
 Slack messages that are skipped without a trace in the store: edits, deletions, joins and other
 subtypes, messages from bots (including the gateway's own replies), and empty text. If Socket Mode
@@ -602,9 +628,21 @@ is disabled for the app, startup fails with `CFG_002`.
   kept in memory, so after a gateway restart every run is polled every 5 seconds again for a minute. An
   approval notice, a run end or a resend can be up to 60 seconds late for a run watched that long.
 - Approval buttons only approve or reject; editing state from a conversation is not offered.
+- Ratings (#1092):
+  - 7 days after the completion message was sent, a press gets no reply (WARN only); 7 days after the `Rating
+    recorded` message, a reply to it is an ordinary message and starts a new request.
+  - If the gateway dies, or cannot write its store, after the control plane accepted a rating or comment and before
+    the message is closed, the recovery sends it again and it is stored twice.
+  - A comment is stored as one more rating with the same value, so a count of ratings includes the ones that carry a
+    comment (`comment_chars` above 0). Pressing several times stores every press.
+  - If the gateway dies right after sending the `Rating recorded` message, or cannot record it (WARN `channel rating
+    prompt not recorded`), a reply to that message starts a new request.
+  - `aaestro` does not check that a graph declares `human_rating`: with `feedback_prompt` on such a graph the buttons
+    appear and the press is answered `This run does not take ratings.`.
+  - Agent targets have no ratings (`deliver` is for graph targets).
 - Finished rows are pruned: right after start and then hourly, rows older than 7 days are deleted — `done`
   inbox rows, `sent` / `failed` / `closed` run deliveries, and `sent` / `failed` gate notices (a notice of a
-  run still watched is kept), `sent` / `failed` / `closed` turn watches, and `sessions` map rows that were not used for 7 days and whose
+  run still watched is kept), `rating_prompts` rows (which `Rating recorded` message belongs to which rating), `sent` / `failed` / `closed` turn watches, and `sessions` map rows that were not used for 7 days and whose
   conversation has no `pending` message (the next message of that conversation opens a new session). The run delivery and turn watch rows are
   kept while a message older than that is still `pending`, because the check before closing it (Pending
   recovery) can put its watch on again. A running gateway settles a message an hour after receiving it, so
