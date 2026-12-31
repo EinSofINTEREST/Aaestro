@@ -329,8 +329,8 @@ def started_drivers(runs: RunService) -> list[asyncio.Task[Any]]:
     started: list[asyncio.Task[Any]] = []
     real = runs._drive  # noqa: SLF001
 
-    def drive(run_id: str, driver: Any, *args: Any) -> None:
-        real(run_id, driver, *args)
+    def drive(run_id: str, driver: Any, *args: Any, **kwargs: Any) -> None:
+        real(run_id, driver, *args, **kwargs)
         started.append(runs.drivers[run_id])
 
     runs._drive = drive  # type: ignore[method-assign]  # noqa: SLF001
@@ -711,9 +711,9 @@ async def test_resume_failing_after_a_renewal_lets_go_of_the_renewed_lease(make_
     reopened: list[float] = []
     real_drive = runs._drive  # noqa: SLF001
 
-    def drive(run_id: str, driver: Any, *args: Any) -> None:
+    def drive(run_id: str, driver: Any, *args: Any, **kwargs: Any) -> None:
         reopened.append(store.get(run_id).lease_until)  # 가져온 직후 · 구동 전의 임대
-        real_drive(run_id, driver, *args)
+        real_drive(run_id, driver, *args, **kwargs)
 
     runs._drive = drive  # type: ignore[method-assign]  # noqa: SLF001
     started = started_drivers(runs)
