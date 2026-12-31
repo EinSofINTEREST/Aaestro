@@ -407,7 +407,7 @@ makes one account.
 | Section | What it shows |
 |---|---|
 | 초대 목록 | every code by id — `unused`, `used`, `expired` or `revoked`, when it was issued and expires, who used it and when. An `unused` code has **폐기** |
-| 가입 계정 | every signed-up account with its status and signup time. **비활성화** ends the account's sessions at once and refuses its logins; **활성화** lets it log in again |
+| 가입 계정 | every signed-up account with its status and signup time. **비활성화** ends the account's sessions at once and refuses its logins; **활성화** lets it log in again. A damaged row shows 손상됨 in the status cell; a row with a damaged name shows as (이름 없음) with no buttons, and one with a damaged status offers both buttons |
 
 Operator accounts from the account file are not listed and cannot be deactivated here. The API
 behind the tab is [invites and accounts](api.md#login-sessions-web-ui).
