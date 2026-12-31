@@ -207,6 +207,47 @@ async def test_the_task_id_rides_on_each_tool_call_post_of_a_real_sdk_session(st
     assert all(task is None for method, task in seen if method != "tools/call")
 
 
+async def test_the_measured_request_size_matches_what_the_sdk_sends():
+    """전송 전에 잰 크기가 실제 SDK 본문과 어긋나면 상한이 새거나 멀쩡한 호출을 막는다 (#1243)."""
+    from mcp.server.mcpserver import MCPServer
+
+    from aaestro.protocols.mcp.sdk import SdkHttpClient
+    from aaestro.protocols.mcp.session import _request_size
+
+    server = MCPServer("corp")
+
+    @server.tool()
+    async def search(q: str, n: float) -> str:
+        return "found"
+
+    inner = server.streamable_http_app(json_response=True)
+    sent: list[bytes] = []
+
+    async def record(request: httpx2.Request) -> None:
+        sent.append(request.content)
+
+    def opener(*, url, headers):
+        from mcp.client.streamable_http import streamable_http_client
+
+        client = httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=inner), event_hooks={"request": [record]}
+        )
+        return streamable_http_client(url, http_client=client)
+
+    arguments = {"q": '한글 😀 "quoted"\n', "n": 1.5}
+    async with inner.router.lifespan_context(inner):
+        sdk = SdkHttpClient(_connect=opener)
+        connection = await sdk.connect(url="http://127.0.0.1:8000/mcp", headers={})
+        try:
+            await sdk.call(connection, "search", arguments)
+        finally:
+            await sdk.disconnect(connection)
+
+    [body] = [b for b in sent if b and json.loads(b).get("method") == "tools/call"]
+    extra_id_digits = len(str(json.loads(body)["id"])) - 1
+    assert len(body) == _request_size("search", arguments) + extra_id_digits
+
+
 def test_a_session_without_the_stamp_hook_is_left_alone_with_one_warning():
     """SDK 가 비공개 훅을 바꾸면 헤더 없이 돈다 — 조용히 넘어가지 않는다."""
     import structlog.testing

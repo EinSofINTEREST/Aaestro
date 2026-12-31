@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
@@ -20,6 +21,7 @@ from aaestro.core.errors import (
     ErrorCategory,
     ErrorCode,
     require_encodable,
+    require_within,
 )
 from aaestro.observability.circuit import CircuitTelemetry
 from aaestro.protocols.mcp.errors import (
@@ -101,6 +103,19 @@ class Transport(Protocol):
     async def close(self, connection: Connection) -> None:
         """연결과 자식 프로세스를 정리한다 — 좀비 금지."""
         ...
+
+
+def _request_size(tool: str, arguments: Mapping[str, Any]) -> int:
+    """SDK 가 보낼 ``tools/call`` 본문의 바이트 수 — httpx2 ``json=`` 과 같은 인코딩."""
+    # shortcut: id 자릿수와 SDK 가 `_meta` 에 넣는 값 (수백 바이트) 은 세지 않는다 — 그 틈의 요청은
+    # 프록시가 413 으로 답한다, SDK 가 만든 요청을 전송 전에 볼 공개 훅이 생기면 그것으로 잰다
+    message = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": tool, "arguments": arguments, "_meta": {}},
+    }
+    return len(json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode())
 
 
 async def _sleep(delay: float) -> None:
@@ -243,19 +258,31 @@ class McpSession:
             The tool result — its content is untrusted input.
 
         Raises:
-            AaestroError: VALIDATION/``VAL_002`` (``not_encodable``) before any call when the
-                arguments cannot be sent as JSON, MCP/``MCP_002`` if the tool is not bound,
+            AaestroError: VALIDATION/``VAL_002`` before any call when the arguments cannot be
+                sent as JSON (``not_encodable``) or the request exceeds the egress proxy's
+                body cap (``too_large``), MCP/``MCP_002`` if the tool is not bound,
                 ``MCP_003`` on execution failure, ``MCP_004`` if the transport
                 is gone and reconnection failed.
         """
         assert self.breaker is not None  # noqa: S101 — __post_init__ 가 보장
         # 보낼 수 없는 인자는 서버 장애가 아니다 — SDK 쓰기에서 터지면 세션이 끊기고 breaker 가 센다
+        where = {"mcp_server": self.name, "tool": tool, "field": "arguments"}
         require_encodable(
             arguments,
             message="mcp tool arguments are not encodable",
             agent=self.agent,
-            details={"mcp_server": self.name, "tool": tool, "field": "arguments"},
+            details=where,
         )
+        # 프록시를 거치는 HTTP 전송만 상한을 갖는다
+        limit = getattr(self.transport, "max_body_bytes", None)
+        if limit is not None:
+            require_within(
+                _request_size(tool, arguments),
+                limit,
+                message="mcp tool arguments are too large",
+                agent=self.agent,
+                details=where,
+            )
         if not self.breaker.can_attempt():
             raise transport_lost(self.agent, self.name, reason="circuit open")
 

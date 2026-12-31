@@ -360,6 +360,22 @@ def test_without_the_hold_or_without_the_proxy_the_limit_is_unchanged(env):
     assert client.ask_hold_s is None
 
 
+@pytest.mark.parametrize(
+    ("env", "limit"),
+    [({MCP_PROXY_URL_ENV: "http://egress:8081/mcp"}, 4 * 1024 * 1024), ({}, None)],
+    ids=["via-proxy", "direct"],
+)
+def test_a_remote_server_is_capped_only_behind_the_proxy(env, limit):
+    """배선이 빠지면 프록시가 413 으로 끊을 호출을 그대로 보낸다 (#1243)."""
+    manifest = with_servers(REMOTE)
+
+    client = build_mcp_client(manifest, environ=env)
+
+    assert client is not None
+    transport = client.transports.for_spec(manifest.spec.mcp.servers[0])
+    assert transport.max_body_bytes == limit
+
+
 @pytest.mark.parametrize("raw", ["", "abc", "0", "-5", "nan", "inf"])
 def test_a_malformed_ask_hold_fails_startup_naming_only_the_key(raw):
     env = {**PROXY_ENV, "AAESTRO_ACCESS_ASK_TIMEOUT_S": raw}

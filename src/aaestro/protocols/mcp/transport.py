@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 import structlog
 from tenacity import AsyncRetrying, RetryCallState, retry_if_exception, stop_after_attempt
 
+from aaestro.body_limit import EGRESS_MCP_BODY_MAX_BYTES
 from aaestro.core.errors import AaestroError
 from aaestro.core.manifest import McpTransport, sidecar_host, sidecar_url
 from aaestro.observability.logging import LogField
@@ -170,6 +171,11 @@ class HttpTransport:
     """프록시에 내미는 에이전트 신원 — 서버 자격은 프록시가 붙인다."""
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
     """사이드카 대기 — 06 은 테스트가 실제로 자는 것을 금지한다."""
+
+    @property
+    def max_body_bytes(self) -> int | None:
+        """프록시의 MCP 본문 상한 — 프록시를 거치지 않으면 None (제한 없음)."""
+        return None if self.proxy_url is None else EGRESS_MCP_BODY_MAX_BYTES
 
     def url_for(self, spec: McpServerSpec) -> str:
         """서버의 접속 URL — 프록시가 있으면 그 종단, 없으면 사이드카 이름 또는 선언된 URL."""

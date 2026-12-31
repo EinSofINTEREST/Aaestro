@@ -6,13 +6,16 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from aaestro.core.agent import HealthState
 from aaestro.core.errors import AaestroError, ErrorCategory
 from aaestro.core.manifest import McpServerSpec
 from aaestro.protocols.mcp.session import McpSession, ToolResult
-from tests.fixtures.fake_mcp import FakeTransport
+from aaestro.protocols.mcp.transport import HttpTransport, StdioTransport
+from tests.fixtures.fake_mcp import FakeHttpClient, FakeStdioClient, FakeTransport
 
 
 def stdio_spec(**overrides) -> McpServerSpec:
@@ -347,3 +350,119 @@ async def test_unencodable_arguments_are_val_002_before_the_call_and_not_counted
     assert session.connected
     # 여섯 번 거절한 뒤에도 circuit 은 닫혀 있다 — 정상 호출이 그대로 간다
     assert (await session.call_tool("read_file", {"path": "a.txt"})).content == "ok"
+
+
+# --- 이그레스 프록시의 본문 상한 (#1243) ------------------------------------------------
+
+
+class RecordingHttpClient(FakeHttpClient):
+    """보낸 호출을 기록한다."""
+
+    def __init__(self) -> None:
+        super().__init__(["search"])
+        self.calls: list[dict] = []
+
+    async def call(self, connection, tool, arguments):
+        self.calls.append(arguments)
+        return await super().call(connection, tool, arguments)
+
+
+def http_session(client: FakeHttpClient, *, proxy_url: str | None) -> McpSession:
+    transport = HttpTransport(
+        agent="researcher", client=client, proxy_url=proxy_url, identity="cred"
+    )
+    spec = McpServerSpec.model_validate(
+        {"name": "corp", "transport": "streamable-http", "url": "https://mcp.example.com"}
+    )
+    return make_session(transport, spec=spec)
+
+
+def wire_size(arguments: dict) -> int:
+    message = (
+        '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search","arguments":'
+        + json.dumps(arguments, ensure_ascii=False, separators=(",", ":"))
+        + ',"_meta":{}}}'
+    )
+    return len(message.encode())
+
+
+async def test_arguments_over_the_proxy_cap_are_val_002_before_the_call_and_not_counted(
+    monkeypatch,
+):
+    client = RecordingHttpClient()
+    session = http_session(client, proxy_url="http://egress:8081/mcp")
+    await session.initialize()
+    arguments = {"q": "SECRET-ARG 한글"}
+    limit = wire_size(arguments) - 1
+    monkeypatch.setattr("aaestro.protocols.mcp.transport.EGRESS_MCP_BODY_MAX_BYTES", limit)
+
+    # breaker 의 기본 임계는 5 다 — 세었다면 다음 정상 호출이 막힌다
+    for _ in range(5):
+        with pytest.raises(AaestroError) as exc_info:
+            await session.call_tool("search", arguments)
+        err = exc_info.value
+        assert (err.code, err.category, err.retryable) == (
+            "VAL_002",
+            ErrorCategory.VALIDATION,
+            False,
+        )
+        assert err.details == {
+            "mcp_server": "corp",
+            "tool": "search",
+            "field": "arguments",
+            "kind": "too_large",
+            "size_bytes": limit + 1,
+            "limit": limit,
+        }
+        assert "SECRET-ARG" not in repr(err.payload())
+
+    assert client.calls == []
+    assert len(client.connections) == 1 and session.slept == []
+    assert session.breaker._failures == 0
+    assert (await session.call_tool("search", {"q": "x"})).content == "search"
+
+
+async def test_an_oversized_call_does_not_spend_the_half_open_attempt(monkeypatch):
+    """breaker 보다 먼저 잰다 — 뒤에 재면 열린 circuit 의 유일한 시험 호출을 써 버린다."""
+    client = RecordingHttpClient()
+    session = http_session(client, proxy_url="http://egress:8081/mcp")
+    await session.initialize()
+    monkeypatch.setattr("aaestro.protocols.mcp.transport.EGRESS_MCP_BODY_MAX_BYTES", 100)
+    session.breaker.can_attempt = lambda: pytest.fail("asked the breaker")
+
+    with pytest.raises(AaestroError) as exc_info:
+        await session.call_tool("search", {"q": "x" * 100})
+
+    assert exc_info.value.code == "VAL_002"
+
+
+async def test_a_call_of_exactly_the_proxy_cap_is_sent(monkeypatch):
+    client = RecordingHttpClient()
+    session = http_session(client, proxy_url="http://egress:8081/mcp")
+    await session.initialize()
+    arguments = {"q": "한글"}
+    monkeypatch.setattr(
+        "aaestro.protocols.mcp.transport.EGRESS_MCP_BODY_MAX_BYTES", wire_size(arguments)
+    )
+
+    await session.call_tool("search", arguments)
+
+    assert client.calls == [arguments]
+
+
+async def test_servers_outside_the_proxy_have_no_cap(monkeypatch):
+    monkeypatch.setattr("aaestro.protocols.mcp.transport.EGRESS_MCP_BODY_MAX_BYTES", 1)
+    direct = http_session(FakeHttpClient(["search"]), proxy_url=None)
+    stdio = make_session(
+        StdioTransport(agent="researcher", client=FakeStdioClient(["search"]), environ={})
+    )
+
+    for session in (direct, stdio):
+        await session.initialize()
+        assert (await session.call_tool("search", {"q": "x"})).content == "search"
+
+
+def test_the_proxy_transport_carries_the_proxy_cap():
+    transport = HttpTransport(agent="a", client=FakeHttpClient(), proxy_url="http://egress/mcp")
+
+    assert transport.max_body_bytes == 4 * 1024 * 1024

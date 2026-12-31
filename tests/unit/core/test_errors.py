@@ -18,6 +18,7 @@ from aaestro.core.errors import (
     ErrorCode,
     RetryPolicy,
     require_encodable,
+    require_within,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -312,6 +313,21 @@ def test_require_encodable_refuses_nesting_too_deep_for_the_encoder():
     assert exc_info.value.code == ErrorCode.VAL_002
     assert exc_info.value.details == {"kind": "not_encodable"}
     assert exc_info.value.__context__ is None
+
+
+def test_require_within_refuses_only_a_body_over_the_limit():
+    require_within(10, 10, message="unused")
+
+    with pytest.raises(AaestroError) as exc_info:
+        require_within(11, 10, message="body is too large", details={"field": "body"})
+
+    err = exc_info.value
+    assert (err.category, err.code, err.retryable) == (
+        ErrorCategory.VALIDATION,
+        ErrorCode.VAL_002,
+        False,
+    )
+    assert err.details == {"field": "body", "kind": "too_large", "size_bytes": 11, "limit": 10}
 
 
 def test_require_encodable_passes_plain_json():
