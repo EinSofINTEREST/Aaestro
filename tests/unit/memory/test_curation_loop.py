@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import shutil
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -35,10 +36,11 @@ from aaestro.memory.curation import (
 from aaestro.memory.embedding import HashEmbedder
 from aaestro.memory.http import TokenRegistry, create_app, on_worker, store_worker
 from aaestro.memory.index import IndexRegistry
+from aaestro.memory.providers import BASE_URL_ENV
 from aaestro.memory.recall import Recall
 from aaestro.memory.service import MemoryService, aware_utc, build_token
 from aaestro.memory.store import SqliteMemoryStore, TombstoneOp
-from aaestro.modules.memoryset import CurationSpec, MemoryKind
+from aaestro.modules.memoryset import ChunkSpec, CurationSpec, MemoryKind
 from tests.fixtures.fake_decision import FakeDecisionModel
 from tests.fixtures.store_contract import SPACE_LOCAL, make_entry
 
@@ -615,6 +617,53 @@ def test_curation_questions_follow_the_configured_decisionset_root(tmp_path):
     deployment = build_deployment(moved, root=root)
 
     assert deployment.curation_targets
+
+
+def test_embedding_policy_follows_the_configured_memoryset_root(tmp_path, monkeypatch):
+    """``registry.roots.memorysets`` 를 옮겨도 임베딩 정책과 정리 대상을 그곳에서 읽는다."""
+    root = tmp_path / "moved-root"
+    (root / "modules").mkdir(parents=True)
+    for name in ("agents", "groups", "configs"):
+        (root / name).symlink_to(REPO_ROOT / name, target_is_directory=True)
+    for kind in ("skillsets", "promptsets", "memorysets", "decisionsets", "skillpacks"):
+        (root / "modules" / kind).symlink_to(REPO_ROOT / "modules" / kind, target_is_directory=True)
+    # 기본 루트 (저장소 정책) 와 값이 모두 다른 사본 — 어느 쪽을 읽었는지 결과로 갈린다
+    moved_sets = root / "elsewhere" / "memorysets"
+    shutil.copytree(REPO_ROOT / "modules" / "memorysets", moved_sets)
+    for path in moved_sets.rglob("memoryset.yaml"):
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        index = data["spec"]["index"]
+        index["embedding"].update(model="moved-embedding", dimensions=8)
+        index["chunk"] = {"max_tokens": 123, "overlap_tokens": 17}
+        if "curation" in data["spec"]:
+            data["spec"]["curation"]["trigger_entries"] = 77
+        path.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
+    (root / "graphs").mkdir()
+    config = _config(mode="record")
+    roots = {**config.registry.roots.model_dump(), "memorysets": "./elsewhere/memorysets"}
+    moved = config.model_copy(
+        update={
+            "registry": config.registry.model_copy(
+                update={"roots": type(config.registry.roots)(**roots)}
+            )
+        }
+    )
+    monkeypatch.setenv(BASE_URL_ENV, "http://embeddings.invalid")
+    chunks: list[ChunkSpec] = []
+    real_create_app = bootstrap.create_app
+
+    def capture(*args: Any, **kwargs: Any) -> Any:
+        chunks.append(kwargs["chunk"])
+        return real_create_app(*args, **kwargs)
+
+    monkeypatch.setattr(bootstrap, "create_app", capture)
+
+    deployment = build_deployment(moved, root=root)
+
+    embedder = deployment.indexer.embedder
+    assert (embedder.model, embedder.dimensions) == ("moved-embedding", 8)
+    assert chunks == [ChunkSpec(max_tokens=123, overlap_tokens=17)]
+    assert {t.policy.trigger_entries for t in deployment.curation_targets} == {77}
 
 
 async def test_a_cancel_while_closing_the_decision_client_still_closes_access(monkeypatch):
