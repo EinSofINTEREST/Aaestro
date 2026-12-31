@@ -684,7 +684,7 @@ async def execute(self, task: TaskRequest) -> TaskResult:
     - **관측**: 메트릭 `aaestro_conversation_compactions_total{agent, stage, trigger, status}` (05), 스트림 이벤트 `compaction`
       (`CompactionEvent` — `stage` · `trigger` · `turn` · `tokens_before` · `tokens_after` (추정) · `cleared` · `folded_messages`, 대화 · 요약문 ·
       에러 문구는 싣지 않는다. 성공한 단계만 — 임계 경로는 그 턴의 모델 호출 앞 턴 경계, 복구 경로는 그 호출이 성공한 뒤 출력 전이고 종료 이벤트 뒤에는
-      없다. 보는 것은 direct 스트림뿐이다 — 그래프 노드 · A2A 수신 · CLI · Web UI Run 탭은 스트림을 쓰지 않는다), INFO `conversation compacted`,
+      없다. 스트림을 읽는 것은 direct 스트림뿐이다), 진행 중 태스크 표의 `compactions` · `last_compaction` (Steering 9, #1237 — 수치와 닫힌 어휘만, 같은 단계 기준 (성공한 단계만). 스트림을 읽지 않는 호출자 — 그래프 노드 · A2A 수신 · CLI `agent-tasks` · Web UI Run 탭 — 도 이 표로 본다. 진행 중에만 있다: 끝난 태스크의 컴팩션은 TaskResult · run 타임라인에 남지 않고 로그 · 메트릭이 남는다), INFO `conversation compacted`,
       WARN `conversation compaction failed` · 멈춤 WARN. 본문은 싣지 않는다.
     - **한계**: 기본 루프만 대상이다 (커스텀 entrypoint · echo 제외). 기본 켜짐이라 기본 루프 에이전트의 동작이 모듈 version bump
       없이 바뀐다 — 프레임워크 버전으로 추적한다 (04 Promptset Rules 5 의 프레임워크 렌더 규칙과 같은 결). 비운 `ask_peer` 결과
@@ -761,7 +761,8 @@ if pending_steers:                                   # 턴 경계 — tool 결�
      peer, run id 가 `direct-` 면 direct, 나머지 graph), `a2a_caller`, `run_id`, `node_id`, `graph`, `started_at`,
      `turn` (0 부터, steer 이벤트의 `turn` 과 같다), `max_turns`, `phase` (`waiting` | `model` | `tools` | null),
      `last_tool` (이름만 — 인자는 싣지 않는다), `steerable`, `unsteerable` (`executor_unsupported` |
-     `decision_task` | `turn_limit` | `queue_full` | `not_started`), `pending_steers`
+     `decision_task` | `turn_limit` | `queue_full` | `not_started`), `pending_steers`, `compactions` (정수, 기본 0 — 그 실행에서 대화에
+     반영된 컴팩션 단계 수, Loop Rules 12 · #1237), `last_compaction` (없으면 null — `{stage, trigger, turn, tokens_before, tokens_after}`)
    - `POST /v1/tasks/{ref}/steer` 의 `id` 는 선택이다 — 없으면 202 이고 레코드를 남기지 않는다 (`GET /v1/steers/{id}` 로 결말을 볼 수 없다)
    - `POST /v1/tasks/{ref}/steer` 의 실패: 모르는 `ref` 는 `NF_001` (404), 기존 steer 상한 사유 · 형식이 틀린
      `ref` / `id` · 이미 쓴 `id` (`details` `field: id`, `reason: duplicate`) 는 `VAL_002` (400), steer 를 모르는
