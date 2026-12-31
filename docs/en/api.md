@@ -209,7 +209,7 @@ other absent route.
 | `POST /v1/invites` | `{ttl_s?}` → `201` `{id, code, expires_at}`. `ttl_s` is an integer, default 7 days, at most 30 days; anything else is `VAL_002`. |
 | `GET /v1/invites` | → `{invites: [{id, created_at, expires_at, state, used_by, used_at}]}`. `state` is `unused`, `used`, `expired` or `revoked`; the code and its hash are never listed. |
 | `POST /v1/invites/{id}/revoke` | → `200` `{id, state}`. |
-| `GET /v1/accounts` | → `{accounts: [{name, status, created_at}]}`. |
+| `GET /v1/accounts` | → `{accounts: [{name, status, created_at, damaged}]}`. A column that cannot be read is `null` and marks only its row `damaged: true`. |
 | `POST /v1/accounts/{name}/deactivate` · `/activate` | → `200` `{name, status}`. |
 
 - The code appears only in the `POST /v1/invites` answer; the server keeps its hash. The `id` (16 hex)
@@ -227,6 +227,15 @@ other absent route.
   transitions answer `200` even when the status does not change; a name not in the store — an
   operator in the account file included — is `NF_001`. A row with a damaged session generation
   answers `500` `STOR_003` and nothing changes — fix that row in the account store file.
+- A damaged account row (a name that is not text, a status other than `active` / `inactive`, or a
+  creation time that is not a finite number) does not fail the list or other accounts' limits. A row
+  with a damaged name shows only as a nameless damaged row. It, and a damaged creation time (which
+  activating or deactivating does not repair), have to be fixed in the account store file. A damaged
+  status is repaired by activating or deactivating; deactivating also ends older sessions, while
+  activating alone does not raise the session generation.
+- A damaged invite row (a time that is not a finite number, an `id` or `used_by` that is not text) makes
+  the list — and a revoke or signup that reads the damaged column — answer `500` `STOR_003` without the
+  stored value; nothing is written.
 - Deactivating does not drain runs or tear down deployments; what the user submitted stays
   (cleanup is #1115).
 - Logs: `invite issued` and `invite revoked` carry the invite `id`, `account status changed` carries
@@ -338,6 +347,8 @@ direct requests, tasks, steer and `?deployment=` selectors stay operator-only.
 
   A name not in the account store is `NF_001`. The log `account limits changed` carries `username`, the overridden key names
   and `operator_key`.
+  A damaged limits row (not a JSON object of valid limits, or an `operator_key` other than 0 / 1) answers
+  `500` `STOR_003` without the stored value; `PUT` replaces the row.
   A changed limit takes effect from that account's next deployment or the next control plane restart (reattach): the container
   start check uses the limits read then, never the store itself.
 - **Validation scope.** A user's deployment is validated like their saves and drafts (#1108): only their own agents and graphs

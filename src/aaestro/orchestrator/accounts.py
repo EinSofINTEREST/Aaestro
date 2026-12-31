@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import secrets
 import sqlite3
 import threading
@@ -25,7 +26,7 @@ from typing import Any
 import structlog
 
 from aaestro.config import UserLimits
-from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, raise_detached
 from aaestro.core.sqlite import sqlite_transient
 from aaestro.orchestrator.owners import OPERATOR
 
@@ -88,6 +89,10 @@ OWNER_KINDS = frozenset({"agent", "graph"})
 GROUP_ROLES = frozenset({"owner", "member"})
 """그룹 멤버의 역할 (#1108) — 표를 채우는 HTTP 경로는 #1159 의 몫이다."""
 
+_ACCOUNT_ROW = "account row"
+_INVITE_ROW = "invite row"
+_LIMITS_ROW = "account limits"
+
 log = structlog.get_logger(__name__)
 
 
@@ -113,6 +118,14 @@ class IssuedInvite:
     id: str
     code: str
     expires_at: float
+
+
+def _decode_text(raw: bytes) -> str | bytes:
+    """깨진 UTF-8 은 bytes 로 넘긴다 — sqlite 가 올리면 메시지에 행의 값이 실린다."""
+    try:
+        return raw.decode()
+    except UnicodeDecodeError:
+        return raw
 
 
 def _code_hash(code: str) -> str:
@@ -155,17 +168,36 @@ class SqliteAccountStore:
                 "SELECT id, created_at, expires_at, used_by, used_at, revoked_at "
                 "FROM invites ORDER BY created_at"
             ).fetchall()
-        return [
-            {
-                "id": invite_id,
-                "created_at": created_at,
-                "expires_at": expires_at,
-                "state": str(_state(expires_at, used_at, revoked_at, now)),
-                "used_by": used_by,
-                "used_at": used_at,
-            }
-            for invite_id, created_at, expires_at, used_by, used_at, revoked_at in rows
-        ]
+        return [self._invite_view(row, now) for row in rows]
+
+    def _invite_view(self, row: tuple[Any, ...], now: float) -> dict[str, Any]:
+        invite_id, created_at, expires_at, used_by, used_at, revoked_at = row
+        state = self._invite_state(expires_at, used_at, revoked_at, now)
+        return {
+            "id": self._column(invite_id, str, _INVITE_ROW),
+            "created_at": self._timestamp(created_at),
+            "expires_at": expires_at,
+            "state": str(state),
+            "used_by": None if used_by is None else self._column(used_by, str, _INVITE_ROW),
+            "used_at": used_at,
+        }
+
+    def _invite_state(
+        self, expires_at: object, used_at: object, revoked_at: object, now: float
+    ) -> InviteState:
+        return _state(
+            self._timestamp(expires_at),
+            None if used_at is None else self._timestamp(used_at),
+            None if revoked_at is None else self._timestamp(revoked_at),
+            now,
+        )
+
+    def _timestamp(self, value: object) -> float:
+        """초대 행의 시각 — 유한한 실수만. ``inf`` 는 영원히 만료되지 않는다."""
+        seconds = _finite(value)
+        if seconds is None:
+            raise self._undecodable(_INVITE_ROW)
+        return seconds
 
     def revoke_invite(self, invite_id: str) -> InviteState | None:
         """Mark an unused invite revoked; return its state before, or None when unknown.
@@ -180,18 +212,27 @@ class SqliteAccountStore:
             if row is None:
                 return None
             expires_at, used_at, revoked_at = row
-            state = _state(expires_at, used_at, revoked_at, now)
+            state = self._invite_state(expires_at, used_at, revoked_at, now)
             if state is InviteState.UNUSED:
                 conn.execute("UPDATE invites SET revoked_at = ? WHERE id = ?", (now, invite_id))
         return state
 
     def list_accounts(self) -> list[dict[str, Any]]:
-        """Every signed-up account — never the password hash."""
+        """Every signed-up account — never the password hash.
+
+        읽을 수 없는 열은 None 이고 그 행만 ``damaged`` 다 — 한 행이 목록을 막지 않는다 (#1259).
+        """
         with self._reading() as conn:
             rows = conn.execute(
                 "SELECT name, status, created_at FROM accounts ORDER BY created_at"
             ).fetchall()
-        return [{"name": n, "status": s, "created_at": c} for n, s, c in rows]
+        return [_account_view(*row) for row in rows]
+
+    def exists(self, name: str) -> bool:
+        """Whether an account of this name is stored — reads no other column."""
+        with self._reading() as conn:
+            row = conn.execute("SELECT 1 FROM accounts WHERE name = ?", (name,)).fetchone()
+        return row is not None
 
     def set_status(self, name: str, status: str) -> int | None:
         """Set an account active or inactive; the session generation after it, None when missing.
@@ -242,18 +283,18 @@ class SqliteAccountStore:
             raise self._undecodable()
         return True
 
-    def _column[T](self, value: object, kind: type[T]) -> T:
-        """계정 행의 값 — 타입이 다르면 저장소 읽기 실패다. 변환하지 않는다."""
+    def _column[T](self, value: object, kind: type[T], row: str = _ACCOUNT_ROW) -> T:
+        """저장된 값 — 타입이 다르면 저장소 읽기 실패다. 변환하지 않는다."""
         if not isinstance(value, kind):
-            raise self._undecodable()
+            raise self._undecodable(row)
         return value
 
-    def _undecodable(self) -> AaestroError:
+    def _undecodable(self, row: str = _ACCOUNT_ROW) -> AaestroError:
         # 행의 값은 싣지 않는다
         return AaestroError(
             category=ErrorCategory.STORAGE,
             code=ErrorCode.STOR_003,
-            message="account row could not be decoded",
+            message=f"{row} could not be decoded",
             details={"path": str(self.path)},
         )
 
@@ -285,7 +326,7 @@ class SqliteAccountStore:
                 "WHERE code_hash = ? AND used_at IS NULL AND revoked_at IS NULL",
                 (digest,),
             ).fetchone()
-            if invite is None or invite[0] <= now:
+            if invite is None or self._timestamp(invite[0]) <= now:
                 return SignupOutcome.INVALID_CODE
             taken = conn.execute("SELECT 1 FROM accounts WHERE name = ?", (name,)).fetchone()
             if taken is not None or name in reserved:
@@ -333,7 +374,7 @@ class SqliteAccountStore:
             row = conn.execute(
                 "SELECT owner FROM owners WHERE kind = ? AND key = ?", (kind, key)
             ).fetchone()
-        return None if row is None else str(row[0])
+        return None if row is None else self._column(row[0], str)
 
     def owned_keys(self, kind: str, owner: str) -> frozenset[str]:
         """Keys of one kind recorded as ``owner``'s (#1108) — rows only, so never operator keys."""
@@ -342,7 +383,7 @@ class SqliteAccountStore:
             rows = conn.execute(
                 "SELECT key FROM owners WHERE kind = ? AND owner = ?", (kind, owner)
             ).fetchall()
-        return frozenset(str(row[0]) for row in rows)
+        return frozenset(self._column(row[0], str) for row in rows)
 
     def add_group_member(self, group: str, account: str, role: str = "member") -> None:
         """Make ``account`` a member of ``group`` (#1108); an existing row keeps its role."""
@@ -370,7 +411,7 @@ class SqliteAccountStore:
             rows = conn.execute(
                 "SELECT group_key FROM group_members WHERE account = ?", (account,)
             ).fetchall()
-        return frozenset(str(row[0]) for row in rows)
+        return frozenset(self._column(row[0], str) for row in rows)
 
     def approve_external(
         self, agent: str, fingerprint: str, targets: list[dict[str, str]], decided_by: str
@@ -395,7 +436,7 @@ class SqliteAccountStore:
             row = conn.execute(
                 "SELECT fingerprint FROM external_approvals WHERE agent = ?", (agent,)
             ).fetchone()
-        return None if row is None else str(row[0])
+        return None if row is None else self._column(row[0], str)
 
     def set_limits(self, name: str, overrides: dict[str, Any], *, operator_key: bool) -> bool:
         """Replace one account's limit overrides and operator-key grant (#1109).
@@ -415,29 +456,20 @@ class SqliteAccountStore:
 
     def limit_overrides(self, name: str) -> tuple[dict[str, Any], bool]:
         """One account's limit overrides and operator-key grant — ``({}, False)`` without a row."""
-        with self._reading() as conn:
-            row = conn.execute(
-                "SELECT limits, operator_key FROM account_limits WHERE name = ?", (name,)
-            ).fetchone()
+        row = self._limits_row(name)
         if row is None:
             return {}, False
-        try:
-            overrides = json.loads(row[0])
-            if not isinstance(overrides, dict):
-                raise ValueError("limits row is not an object")
-        except ValueError as err:
-            # 손상된 행도 저장소 읽기 실패다 — 값은 싣지 않는다
-            raise AaestroError(
-                category=ErrorCategory.STORAGE,
-                code=ErrorCode.STOR_003,
-                message="account limits could not be decoded",
-                details={"path": str(self.path)},
-            ) from err
-        return overrides, bool(row[1])
+        overrides = self._overrides(row[0])
+        operator_key = self._column(row[1], int, _LIMITS_ROW)
+        if operator_key not in (0, 1):  # bool() 은 손상된 값을 허용으로 읽는다
+            raise self._undecodable(_LIMITS_ROW)
+        return overrides, operator_key == 1
 
     def user_limits(self, name: str) -> UserLimits:
         """The effective limits of one account — its overrides over ``default_limits`` (#1109)."""
-        return self.effective_limits(self.limit_overrides(name)[0])
+        row = self._limits_row(name)
+        # operator_key 는 보지 않는다 — 재부착이 기동 때 읽어, 무관한 열의 손상이 기동을 막는다
+        return self.effective_limits({} if row is None else self._overrides(row[0]))
 
     def effective_limits(self, overrides: dict[str, Any]) -> UserLimits:
         """Apply limit overrides over ``default_limits`` — no store read.
@@ -445,14 +477,25 @@ class SqliteAccountStore:
         한 번 읽은 조정 값에서 실제 상한을 낸다 — 두 번 읽으면 그 사이의 PUT 이 섞인다.
         """
         try:
-            return UserLimits.model_validate({**self.default_limits.model_dump(), **overrides})
-        except ValueError as err:
-            raise AaestroError(
-                category=ErrorCategory.STORAGE,
-                code=ErrorCode.STOR_003,
-                message="account limits could not be decoded",
-                details={"path": str(self.path)},
-            ) from err
+            return UserLimits.model_validate(
+                {**self.default_limits.model_dump(), **overrides}, strict=True
+            )
+        except ValueError:
+            raise_detached(self._undecodable(_LIMITS_ROW))
+
+    def _limits_row(self, name: str) -> tuple[Any, Any] | None:
+        with self._reading() as conn:
+            row: tuple[Any, Any] | None = conn.execute(
+                "SELECT limits, operator_key FROM account_limits WHERE name = ?", (name,)
+            ).fetchone()
+        return row
+
+    def _overrides(self, raw: object) -> dict[str, Any]:
+        try:
+            overrides = json.loads(self._column(raw, str, _LIMITS_ROW))
+        except (ValueError, RecursionError):  # 깊은 중첩은 RecursionError 다
+            raise_detached(self._undecodable(_LIMITS_ROW))
+        return self._column(overrides, dict, _LIMITS_ROW)
 
     def operator_key_allowed(self, name: str) -> bool:
         """Whether one account may deploy agents that use operator keys (#1109) — 기본 False."""
@@ -465,6 +508,7 @@ class SqliteAccountStore:
                 conn = sqlite3.connect(
                     str(self.path), isolation_level=None, check_same_thread=False
                 )
+                conn.text_factory = _decode_text
                 conn.executescript(_SCHEMA)
             except sqlite3.Error as err:
                 # 반쯤 초기화된 연결을 남기면 재시도가 스키마 없는 연결을 받는다
@@ -525,6 +569,19 @@ class SqliteAccountStore:
             retryable=sqlite_transient(err),
             details={"path": str(self.path)},
         )
+
+
+def _finite(value: object) -> float | None:
+    return value if isinstance(value, float) and math.isfinite(value) else None
+
+
+def _account_view(name: object, status: object, created_at: object) -> dict[str, Any]:
+    view = {
+        "name": name if isinstance(name, str) else None,
+        "status": status if status in (ACTIVE, INACTIVE) else None,
+        "created_at": _finite(created_at),
+    }
+    return {**view, "damaged": None in view.values()}
 
 
 def _check_owner_kind(kind: str) -> None:

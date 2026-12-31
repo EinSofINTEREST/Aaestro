@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import sqlite3
 import threading
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import pytest
@@ -18,7 +19,7 @@ from aaestro.orchestrator.accounts import (
 from aaestro.orchestrator.owners import OPERATOR
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
     from pathlib import Path
 
 HASH = "scrypt$16384$8$1$c2FsdA==$ZGlnZXN0ZGlnZXN0ZGlnZXN0"
@@ -74,6 +75,51 @@ def corrupt_row(store: SqliteAccountStore, name: str, column: str, value: object
             ),
         }[column]
         conn.execute(sql, (value, name))
+
+
+def assert_no_value(err: BaseException) -> None:
+    """원인 사슬 끝까지 행의 값이 없고, 사슬 자체가 없다 (#1259)."""
+    assert (err.__cause__, err.__context__) == (None, None)
+    seen: list[BaseException] = [err]
+    for link in seen:
+        seen += [n for n in (link.__cause__, link.__context__) if n and n not in seen]
+        assert MARKER not in f"{link!s} {link!r} {getattr(link, 'details', '')}"
+
+
+def assert_undecodable(call: Callable[[], object], message: str) -> None:
+    with pytest.raises(AaestroError) as caught:
+        call()
+
+    err = caught.value
+    assert (err.code, err.retryable, err.message) == (ErrorCode.STOR_003, False, message)
+    assert_no_value(err)
+
+
+@dataclass(frozen=True)
+class BadText:
+    """UTF-8 이 아닌 바이트를 TEXT 로 저장한다."""
+
+    raw: bytes = b"\xff" + MARKER.encode()
+
+
+def damage(store: SqliteAccountStore, table: str, column: str, value: object) -> None:
+    """제약 · affinity 가 값을 바꾸지 않게 제약 없는 표로 바꾼 뒤 모든 행의 한 열을 덮는다."""
+    with contextlib.closing(sqlite3.connect(store.path)) as conn, conn:
+        if value is None or isinstance(value, int | float):
+            conn.executescript(
+                f"CREATE TABLE loose AS SELECT * FROM {table};"  # noqa: S608 — 테스트 상수
+                f"DROP TABLE {table}; ALTER TABLE loose RENAME TO {table};"
+            )
+        bad = isinstance(value, BadText)
+        slot = "CAST(? AS TEXT)" if bad else "?"
+        sql = f"UPDATE {table} SET {column} = {slot}"  # noqa: S608 — 테스트 상수
+        conn.execute(sql, (value.raw if bad else value,))
+
+
+def dump(store: SqliteAccountStore, table: str) -> bytes:
+    with contextlib.closing(sqlite3.connect(store.path)) as conn:
+        conn.text_factory = bytes
+        return repr(conn.execute(f"SELECT * FROM {table}").fetchall()).encode()  # noqa: S608
 
 
 def test_create_with_a_fresh_code_returns_created_and_stores_the_account(store):
@@ -299,9 +345,7 @@ def test_reads_of_a_corrupted_row_raise_stor_003_without_the_value(store, column
 
         err = caught.value
         assert (err.code, err.retryable) == (ErrorCode.STOR_003, False)
-        if column != "session_epoch_text":  # 깨진 UTF-8 은 sqlite 오류 변환이라 원인이 남는다
-            assert (err.__cause__, err.__context__) == (None, None)
-        assert MARKER not in f"{err} {err.details}"
+        assert_no_value(err)
 
 
 @pytest.mark.parametrize("value", [MARKER, 1.5, b"1"], ids=["text", "float", "blob"])
@@ -325,3 +369,165 @@ def test_reads_of_an_inactive_account_with_a_corrupted_hash_return_none(store):
     corrupt_row(store, "alice", "password_hash", b"x")
 
     assert (store.credentials("alice"), store.session_epoch("alice")) == (None, None)
+
+
+# --- 손상된 상한 · 운영자 키 · 초대 · 소유 행 (#1259) ------------------------------------
+
+LIMITS_MESSAGE = "account limits could not be decoded"
+INVITE_MESSAGE = "invite row could not be decoded"
+ACCOUNT_MESSAGE = "account row could not be decoded"
+UNREADABLE_LIMITS = [
+    pytest.param(MARKER, id="not-json"),
+    pytest.param(f'"{MARKER}"', id="not-object"),
+    pytest.param('{"a":' * 100_000, id="too-deep"),
+    pytest.param(b"{}", id="blob"),
+    pytest.param(BadText(), id="bad-utf8"),
+    pytest.param(5, id="number"),
+    pytest.param(None, id="null"),
+]
+INVALID_LIMITS = [  # JSON 객체이지만 상한이 아니다
+    pytest.param('{"agents": true}', id="bool-count"),
+    pytest.param('{"agents": "3"}', id="string-count"),
+    pytest.param('{"agents": 1.0}', id="float-count"),
+    pytest.param(f'{{"cpu": "{MARKER}"}}', id="bad-cpu"),
+    pytest.param(f'{{"{MARKER}": 1}}', id="unknown-key"),
+]
+BAD_OPERATOR_KEYS = [
+    pytest.param(MARKER, id="text"),
+    pytest.param("", id="empty"),
+    pytest.param(b"0", id="blob"),
+    pytest.param(2, id="two"),
+    pytest.param(-1, id="negative"),
+    pytest.param(0.5, id="float"),
+    pytest.param(None, id="null"),
+    pytest.param(BadText(), id="bad-utf8"),
+]
+
+
+def with_limits(store: SqliteAccountStore) -> None:
+    store.create("alice", HASH, store.issue_invite().code, max_accounts=10)
+    store.set_limits("alice", {"agents": 3}, operator_key=False)
+
+
+@pytest.mark.parametrize("value", UNREADABLE_LIMITS)
+def test_reads_of_unreadable_limits_raise_stor_003(store, value):
+    with_limits(store)
+    damage(store, "account_limits", "limits", value)
+
+    for read in (store.limit_overrides, store.user_limits, store.operator_key_allowed):
+        assert_undecodable(lambda read=read: read("alice"), LIMITS_MESSAGE)
+
+
+@pytest.mark.parametrize("value", INVALID_LIMITS)
+def test_user_limits_of_invalid_values_raise_stor_003(store, value):
+    with_limits(store)
+    damage(store, "account_limits", "limits", value)
+
+    assert_undecodable(lambda: store.user_limits("alice"), LIMITS_MESSAGE)
+
+
+@pytest.mark.parametrize("value", BAD_OPERATOR_KEYS)
+def test_damaged_operator_key_raises_but_limits_stay_readable(store, value):
+    with_limits(store)
+    damage(store, "account_limits", "operator_key", value)
+
+    for read in (store.limit_overrides, store.operator_key_allowed):
+        assert_undecodable(lambda read=read: read("alice"), LIMITS_MESSAGE)
+    # 재부착이 기동 때 읽는다 — 무관한 열의 손상이 기동을 막지 않는다
+    assert store.user_limits("alice").agents == 3
+
+
+INVITE_DAMAGE = [
+    *(
+        pytest.param(column, value, id=f"{column}-{kind}")
+        for column in ("created_at", "expires_at", "used_at", "revoked_at")
+        for kind, value in (
+            ("text", MARKER),
+            ("blob", MARKER.encode()),
+            ("inf", float("inf")),
+            ("bad-utf8", BadText()),
+        )
+    ),
+    pytest.param("created_at", None, id="created_at-null"),
+    pytest.param("expires_at", None, id="expires_at-null"),
+    pytest.param("used_by", MARKER.encode(), id="used_by-blob"),
+    pytest.param("used_by", BadText(), id="used_by-bad-utf8"),
+    pytest.param("id", MARKER.encode(), id="id-blob"),
+    pytest.param("id", BadText(), id="id-bad-utf8"),
+]
+
+
+@pytest.mark.parametrize(("column", "value"), INVITE_DAMAGE)
+def test_damaged_invite_raises_and_writes_nothing(store, column, value):
+    invite = store.issue_invite()
+    damage(store, "invites", column, value)
+    before = dump(store, "invites")
+    calls = [store.list_invites]
+    if column in ("expires_at", "used_at", "revoked_at"):
+        calls.append(lambda: store.revoke_invite(invite.id))
+    if column == "expires_at":
+        calls.append(lambda: store.create("alice", HASH, invite.code, max_accounts=10))
+
+    for call in calls:
+        assert_undecodable(call, INVITE_MESSAGE)
+    assert dump(store, "invites") == before
+    assert store.count() == 0
+
+
+DAMAGED_LISTING = [
+    pytest.param("name", MARKER.encode(), id="name-blob"),
+    pytest.param("name", b"alice", id="name-utf8-blob"),
+    pytest.param("name", BadText(), id="name-bad-utf8"),
+    pytest.param("name", None, id="name-null"),
+    pytest.param("status", MARKER, id="status-unknown"),
+    pytest.param("status", b"active", id="status-utf8-blob"),
+    pytest.param("status", BadText(), id="status-bad-utf8"),
+    pytest.param("status", None, id="status-null"),
+    pytest.param("created_at", MARKER, id="created_at-text"),
+    pytest.param("created_at", MARKER.encode(), id="created_at-blob"),
+    pytest.param("created_at", BadText(), id="created_at-bad-utf8"),
+    pytest.param("created_at", None, id="created_at-null"),
+    pytest.param("created_at", float("inf"), id="created_at-inf"),
+]
+
+
+@pytest.mark.parametrize(("column", "value"), DAMAGED_LISTING)
+def test_list_accounts_marks_only_the_damaged_row(store, clock, column, value):
+    store.create("alice", HASH, store.issue_invite().code, max_accounts=10)
+    damage(store, "accounts", column, value)  # 모든 행을 덮으므로 bob 은 뒤에 만든다
+    store.create("bob", HASH, store.issue_invite().code, max_accounts=10)
+
+    rows = store.list_accounts()
+
+    healthy = {"name": "bob", "status": "active", "created_at": clock.now, "damaged": False}
+    assert healthy in rows
+    rows.remove(healthy)
+    whole = {"name": "alice", "status": "active", "created_at": clock.now}
+    assert rows == [{**whole, column: None, "damaged": True}]
+
+
+def test_exists_matches_only_the_stored_name(store):
+    store.create("alice", HASH, store.issue_invite().code, max_accounts=10)
+
+    assert (store.exists("alice"), store.exists("bob")) == (True, False)
+
+
+@pytest.mark.parametrize("value", [MARKER.encode(), BadText()], ids=["blob", "bad-utf8"])
+@pytest.mark.parametrize(
+    ("table", "column", "read"),
+    [
+        ("owners", "owner", lambda s: s.recorded_owner("agent", "01a")),
+        ("owners", "key", lambda s: s.owned_keys("agent", "alice")),
+        ("group_members", "group_key", lambda s: s.member_groups("alice")),
+        ("external_approvals", "fingerprint", lambda s: s.external_approval("01a")),
+    ],
+    ids=["owner", "owned-key", "group", "fingerprint"],
+)
+def test_damaged_text_column_raises_stor_003(store, table, column, read, value):
+    store.create("alice", HASH, store.issue_invite().code, max_accounts=10)
+    store.record_owner("agent", "01a", "alice")
+    store.add_group_member("research", "alice")
+    store.approve_external("01a", "print", [], "operator")
+    damage(store, table, column, value)
+
+    assert_undecodable(lambda: read(store), ACCOUNT_MESSAGE)
