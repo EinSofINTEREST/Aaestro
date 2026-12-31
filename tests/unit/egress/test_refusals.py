@@ -9,7 +9,7 @@ import httpx
 import pytest
 
 from aaestro.access.client import AskOutcome
-from aaestro.access.model import AskStatus
+from aaestro.access.model import AskStatus, ResourceKind
 from aaestro.egress.connect import MAX_HEADER_BYTES
 from aaestro.egress.providers import (
     ANTHROPIC_ENDPOINTS,
@@ -243,34 +243,49 @@ async def test_mcp_http_refusal_is_typed_without_the_header(
     assert EGRESS_ERROR_CODE_HEADER not in response.headers
 
 
+class LostAtTheTool(Identities):
+    """신원 확인과 호스트 판정은 되고 도구 판정에서만 레지스트리 · 신원을 잃는다."""
+
+    def __init__(self, change: str) -> None:
+        super().__init__()
+        self.change = change
+
+    async def decide(self, credential, kind, target, mode=None):
+        if kind is ResourceKind.MCP_TOOL:
+            self.down = self.change == "down"
+            if self.change == "unknown":
+                self.identities.clear()
+        return await super().decide(credential, kind, target, mode)
+
+
 @pytest.mark.parametrize(
     ("change", "code", "message"),
     [
         ("deny", "ACC_001", "mcp_tool denied: corp/search"),
         ("reason", "ACC_001", "mcp_tool denied by an operator: corp/search (reason: too risky)"),
         ("hold", "ACC_002", "access registry could not hold the call"),
+        ("down", "ACC_002", "access registry unreachable"),
+        ("unknown", "ACC_001", "agent identity refused"),
     ],
 )
 async def test_a_json_rpc_refusal_carries_the_typed_payload_as_data(
     tmp_path, change, code, message
 ):
-    registry = Identities()
+    registry = LostAtTheTool(change)
     if change == "deny":
         registry.allowed.discard("corp/search")
-    else:
+    elif change in ("reason", "hold"):
         registry.asking.add("corp/search")
         registry.outcomes["corp/search"] = AskOutcome(AskStatus.DENIED, "too risky")
         registry.hold_down = change == "hold"
     async with client_for(termination(tmp_path, registry, Server())) as client:
         response = await post(client, body=tool_call("search", 11))
 
-    # 보류 실패는 레지스트리 클라이언트가 낸 에러의 retryable 을 그대로 옮긴다 — 대역은 False 다
-    data = typed(code, message) | ({"retryable": False} if change == "hold" else {})
     assert response.status_code == 200
     assert response.json() == {
         "jsonrpc": "2.0",
         "id": 11,
-        "error": {"code": -32001, "message": f"{code}: {message}", "data": data},
+        "error": {"code": -32001, "message": f"{code}: {message}", "data": typed(code, message)},
     }
     assert CREDENTIAL not in response.text and TOKEN not in response.text
 
