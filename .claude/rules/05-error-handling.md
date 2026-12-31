@@ -268,6 +268,8 @@ VAL_002: 필드 형식 오류 / 노드 `approval` 선언 위반 (`after` 노드�
          싣지 않고 원인 체인을 끊는다). 전송 전 거절이라 대상의 circuit breaker (peer · MCP 서버 · 결정
          provider) 가 세지 않고 재시도하지 않는다. MCP 는 tool 실패로 모델에 돌아가고 (02 Loop Rules 8),
          결정 쓰임은 unavailable (`reason="error"`) 로 원래 경로로 간다
+         이그레스 프록시의 본문 상한을 넘는 모델 요청 · 원격 MCP `tools/call` 을 agentd 가 보내기 전에 거절하는 것도
+         이 코드다 (`details.kind: too_large`, `size_bytes` · `limit`, 값 없음 — 재시도 · fallback · circuit 을 움직이지 않는다, #1243)
          사용자의 새 선언 (키 만들기 · 되살리기) 이 선언 수 상한을 넘는 것도 이 코드다 (`details`: `kind` · `count` · `limit`, #1109)
          이그레스 프록시가 거절한 형식이 틀린 요청 (HTTP 400) · 틀린 메서드 · CONNECT 가 아닌 요청 (405) · 너무 큰 헤더 (431) · 상한을 넘는 요청 본문 (413) 도 이 코드다
 

@@ -442,13 +442,23 @@ CONNECT 목적지는 거절하지 않고 **보류** 한다 — 프록시가 레�
    control plane (레지스트리) 다음 이그레스 프록시 순이고, 프록시를 올리기 전에는 사이드카를 가진 배포를 새로 만들거나
    재배포하지 않는다 — 새로 띄운 사이드카는 해시 이름뿐이라 옛 프록시 · 옛 agentd 이미지 (프록시 없는 배포) 는
    #476 이름을 계산해 닿지 못한다 (커스텀 이미지는 새 base 로 다시 굽는다). 넘겨받은 옛 이름 사이드카는 옛 구성과도 맞다
-6. **요청 본문에는 상한이 있다** (#1243): 모델 · 결정 provider 중계는 16 MiB (`egress/providers.py` `MAX_BODY_BYTES`),
-   원격 MCP 는 4 MiB (`egress/mcp.py` `MAX_BODY_BYTES`) — 모듈 상수이고 설정 키는 없다. 상한과 같은 크기는 통과한다.
-   자격 확인 (신원, provider 창구는 판정까지) 뒤에 본다 — 신원이 없는 요청은 본문과 무관하게 같은 `401` 이다. 선언한
-   `Content-Length` 가 넘으면 읽지 않고, 길이 선언이 없으면 누적이 넘는 청크에서 멈춰 `413` + `VAL_002`
-   (`connection: close`, `x-aaestro-egress-error-code` 헤더 없음) 이다. 읽다가 끊긴 요청은 `400` `VAL_002` 다.
-   구현은 control plane · agentd · Memory Service 와 같은 `body_limit.read_capped` 다. CONNECT 터널은 본문을
-   해석하지 않으므로 대상이 아니다
+6. **요청 본문에는 상한이 있다** (#1243): 모델 · 결정 provider 중계는 16 MiB, 원격 MCP 는 4 MiB
+   (`body_limit.EGRESS_PROVIDER_BODY_MAX_BYTES` · `EGRESS_MCP_BODY_MAX_BYTES` — agentd 와 같은 모듈 상수, 설정 키 없음).
+   상한과 같은 크기는 통과한다. 자격 확인 (신원, provider 창구는 판정까지) 뒤에 본다 — 신원이 없는 요청은 본문과 무관하게
+   같은 `401` 이다. 넘는 본문은 메모리에 쌓지 않고 읽어 버린 뒤 `413` + `VAL_002` (`connection: close`,
+   `x-aaestro-egress-error-code` 헤더 없음) 이다 (`egress/body.py` `read_or_drain`) — 읽지 않고 닫으면 클라이언트가
+   413 대신 연결 끊김을 본다. 버리는 한도는 총 수신량이 상한의 2배 (`DRAIN_FACTOR`) · 버리기 시작한 뒤 5초
+   (`DRAIN_TIMEOUT_S`) 다. 한도를 넘으면 더 읽지 않고 닫으므로 클라이언트는 끊김을 볼 수 있고, 선언한
+   `Content-Length` 가 2배를 넘으면 한 바이트도 읽지 않는다. 받다가 끊긴 요청은 `400` `VAL_002` 다.
+   CONNECT 터널은 본문을 해석하지 않으므로 대상이 아니다.
+   **agentd 는 보내기 전에 거절한다**: 프록시를 거치는 배포 (`AAESTRO_MCP_PROXY_URL`) 에서 모델 요청 (anthropic ·
+   openai-compat) 과 원격 MCP `tools/call` 의 직렬화한 본문이 같은 상한을 넘으면 `VAL_002` 다
+   (`details.kind: too_large`, `size_bytes` · `limit`, 값 없음). 재시도 · 모델 fallback · circuit 을 움직이지 않는다 —
+   모델 요청이면 태스크 실패, MCP 는 tool 실패로 모델에 돌아간다. 프록시 없는 배포와 stdio MCP,
+   모델 호출이 직결인 구독 자격 에이전트의 anthropic 은 재지 않는다.
+   MCP 는 JSON-RPC 메시지를 재므로 id 자릿수 · `_meta` 안의 값 (수백 바이트) 만큼 작을 수 있고 그 틈은 프록시의
+   413 이 받는다. 결정 provider 요청은 state 상한 (`max_state_chars`) · 질문 수 상한이 묶으므로 agentd 가 재지
+   않는다 (프록시의 413 은 어댑터가 영구 `DEC_003` 으로 올린다)
 
 ### 공유 프록시에서 사이드카로 옮기는 계기
 
@@ -478,6 +488,7 @@ v0.1 은 **전달 전용 공유 프록시** 하나로 시작한다. 격리 요�
 | A2A 본문 필수 필드 누락 (callee 측 거절) | `validation` | `VAL_001` | 아니오 |
 | A2A 본문 · 식별자 형식 오류 (callee 측 거절) | `validation` | `VAL_002` | 아니오 |
 | 보낼 본문을 인코딩할 수 없음 — A2A 위임 입력 · MCP tool 인자 · 결정 provider 요청 · 모델 요청 · 임베딩 요청 (caller 측 전송 전 거절 — 짝 없는 surrogate · JSON 이 아닌 값, `details.kind: not_encodable`, 값 없음, circuit breaker 에 세지 않음. MCP 는 tool 실패로 모델에 돌아가고 결정 쓰임은 unavailable 로 원래 경로) | `validation` | `VAL_002` | 아니오 |
+| 보낼 본문이 이그레스 프록시의 상한을 넘음 — 모델 요청 · 원격 MCP `tools/call` (caller 측 전송 전 거절, `details.kind: too_large`, 값 없음, circuit breaker 에 세지 않음. MCP 는 tool 실패로 모델에 돌아감) | `validation` | `VAL_002` | 아니오 |
 | 이그레스 목적지·원격 MCP 도구·모델 provider·결정 provider 판정 거부 | `forbidden` | `ACC_001` | 아니오 |
 | 판정 불가 (레지스트리 도달 불가, 캐시 없음) | `network` | `ACC_002` | 예 |
 | 강제 지점이 받은 판정 대상 (CONNECT 목적지 · 원격 MCP 도구 이름) 이 target 규칙 (1–512자, 공백 · 제어 · 서식 문자 (범주 C*) 없음) 을 어김 — 레지스트리에 묻지 않고 거절 | `validation` | `VAL_002` | 아니오 |
