@@ -1350,6 +1350,50 @@ thread 가 게이트 노드부터 이어진다 — 앞 노드는 다시 돌지 �
 없으면 아무것도 기록하지 않고 `GRAPH_001` 이다. 슬롯이 없는 만료는 게이트를 열어 두고 다음 훑기에 다시 한다
 ([modules](modules.md#노드-승인)).
 
+### `POST /v1/runs/{run_id}/feedback`, `GET /v1/runs/{run_id}/feedback`, `GET /v1/feedback`
+
+mission run 의 피드백: 그래프가 `spec.feedback` 에 선언한 신호 ([modules](modules.md#피드백-수집)) 와 사람의 평가를
+checkpoint 밖, run 저장소와 같은 sqlite 파일 (`orchestrator.run_store`, 별도 표) 에 둔다. 기록은 `feedback` 을 선언한 그래프의
+run 을 제출하거나 fork 할 때 만든다 (재개는 만들지 않는다) — 그래서 진행 중인 run 도 평가할 수 있다. run 이 `completed` ·
+`failed` · `stopped` 로 끝나면 (구동기 종료, reject, 대기 중 drain, 게이트 만료) 선언한 신호를 checkpoint 에서 읽어 저장한다.
+fork run 의 기록은 원본 checkpoint 의 횟수를 이어받으므로 fork 지점 이전 원본의 시도 · 통과가 신호에 든다. fork 준비가 실패해 `failed` 로 닫힌 run 도 종료 신호를 남긴다. 기록 쓰기 실패는 run 결과를 바꾸지 않고 WARN `run feedback not recorded` 만 남긴다. 종료 신호를 기록하는 도중 프로세스가 끝나거나 취소되면 그 run 의 신호는 빈 채로 남고 다시 기록하는 경로는 없다. 운영자 토큰만 닿는다 — 채널 토큰은 거절된다.
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"rating": "down", "by": "alice", "comment": "wrong source"}' \
+  http://127.0.0.1:8700/v1/runs/01jfz6m2h5x8a4b9pe3dq7ysvr/feedback
+```
+
+| 필드 | |
+|---|---|
+| `rating` | `up` 또는 `down`. |
+| `by` | 평가한 사람 — 감사용. 필수이고 [steer](#post-v1runsrun_idsteer) 의 `by` 와 같은 규칙 · 같은 한계 (호출자의 주장) 다. |
+| `comment` | 선택, 1000자 이하, 제어 문자 없음. 저장하되 응답 · 로그에는 싣지 않는다 — `comment_chars` (글자 수) 만 나간다. |
+
+`201`: `{"run_id", "seq"}`. 평가는 추가만 된다. `seq` 는 저장소 전체의 카운터이고 기록이 바뀔 때마다 새 값이 된다. 응답의 `seq` 는 이 평가가 만든 값이다. 그래프가
+`human_rating` 을 선언하지 않은 run 은 평가를 받지 않는다 (`NF_001`, 저장하지 않음).
+
+`GET /v1/runs/{run_id}/feedback` 은 기록 하나를 돌려준다:
+`{run_id, graph, seq, created_at, expires_at, signals, decisions, ratings}`.
+
+| 필드 | |
+|---|---|
+| `signals` | 그래프가 선언한 이름만. `retries`: `{node: {attempts, error_codes}}`. `revision_count`: `{node: {passes, max_iterations, reached}}` — 키는 `max_iterations` 를 선언한 edge 의 source 노드. `errors`: `{run, nodes}` — run 의 에러 코드와 노드별 `tool_failures` · `model_switches`. 값은 코드 · 식별자 · 수뿐이다. |
+| `decisions` | `decisions` 를 선언했을 때만, 조회 때 결정 이력에서 합친다: `{gate_id, node_id, verdict, decided_by, decided_at, patched_fields}`. `patched_fields` 는 키 이름만 — 사유 · patch 값은 없다. 선언이 없으면 `[]`. |
+| `ratings` | `human_rating` 을 선언했을 때만: 평가마다 `{rating, by, at, comment_chars}`. 아니면 `[]`. |
+
+`GET /v1/feedback?graph=&after_seq=&rating=&limit=` 은 `seq > after_seq` 인 기록을 `seq` 오름차순으로 나열한다
+(`graph` · `rating` 은 선택 필터, `limit` 은 1–200, 기본 50, `after_seq` 는 0 ~ 2^63-1 이고 벗어나면 `VAL_002`). 응답은 `{"records": [...], "next_seq"}` 이고 `next_seq` 를
+다음 `after_seq` 로 넘겨 이어 읽는다 (페이지가 비면 `after_seq` 와 같다).
+
+| 상태 | 코드 | 언제 |
+|---|---|---|
+| `404` | `NF_001` | 기록이 없다 — run 을 모르거나 그 그래프가 `feedback` 을 선언하지 않았다 (평가는 `human_rating` 을 선언하지 않았을 때도). |
+| `400` | `VAL_002` | 본문이 깨졌거나 모르는 키가 있다, `rating` 이 `up` · `down` 이 아니다, `by` 가 규칙을 어겼다, `comment` 가 너무 길거나 제어 문자가 있다. 받은 값은 싣지 않는다. |
+
+감사 로그 `run feedback rating recorded` 는 `run_id` · `graph` · `rating` · `comment_chars` 를 싣는다. `retention_days` 가 지난
+기록의 정리와 채널 평가는 이 라우트 묶음에 아직 없다.
+
 ### `POST /v1/runs/{run_id}/steer`
 
 run 이 실행 중인 태스크의 방향을 **지금까지의 작업을 버리지 않고** 바꾼다. 취소 후 재제출은
