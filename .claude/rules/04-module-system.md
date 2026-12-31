@@ -860,7 +860,7 @@ spec:
    저장한다 (`feedback.py` `run_signals`, 저장소는 `orchestrator.run_store` 와 같은 sqlite 파일). `decisions` 는 조회 때 결정 이력에서
    합치고 (`patched_fields` 는 키 이름만, `ratings` 는 `human_rating` 선언 때만 싣고 선언이 없으면 평가를 받지 않는다 `NF_001`) fork run 의 기록은 원본 checkpoint 의 횟수를 이어받으며, 기록 실패는 run 결과를 바꾸지 않는다 (WARN `run feedback not recorded`). 신호를 읽는 사이 같은 프로세스의 재개가 run 을 가져갔으면 옛 시도의 신호는 쓰지 않는다 (다른 control plane 의 재개는 알아채지 못한다). 운영자 라우트
    `POST /v1/runs/{run_id}/feedback` · `GET /v1/runs/{run_id}/feedback` · `GET /v1/feedback` 은 `docs/en/api.md` 에 있다. `retention_days`
-   정리는 후속 #1091, 채널 평가는 #1092 다
+   가 지난 기록은 `aaestro feedback-prune` 이 지운다 (`docs/en/modules.md` Feedback collection), 채널 평가는 #1092 다
 
 ### State Compaction — 필드별 압축 정책
 

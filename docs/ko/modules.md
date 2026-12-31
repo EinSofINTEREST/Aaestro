@@ -892,7 +892,13 @@ spec:
 - **반복 상한.** `GRAPH_004` 로 끝난 run 은 노드별 통과 수를 이미 checkpoint 의 `_iterations` 에 남긴다 — 순환 edge
   노드의 통과 수가 그 edge 의 `max_iterations` 와 같다.
 - **저장 · API** (#1090). run 이 끝나면 신호를 (run 을 시작할 때의 선언대로) checkpoint 밖에도 저장하고 [피드백 라우트](api.md#post-v1runsrun_idfeedback-get-v1runsrun_idfeedback-get-v1feedback)
-  로 읽고 평가한다. `retention_days` 에 따른 정리는 후속 #1091, 채널 평가는 #1092 다.
+  로 읽고 평가한다. 채널 평가는 #1092 다.
+- **정리.** 피드백 기록의 자동 정리는 없다 — 운영자가 `aaestro feedback-prune` 을 (cron 등으로) 돌려 (인자는 `--env` · `--config-dir`,
+  기계 판독 출력은 `aaestro --json feedback-prune`) `expires_at` (기록 생성 시각 + 그래프의 `retention_days`) 이 지난 기록과 그 평가를
+  `orchestrator.run_store` 파일에서 지운다. 출력의 `deleted` 는 지운 기록 수다. 끝나지 않은 (running · draining · 승인
+  결정 대기) run 의 기록은 만료돼도 남기고, run 기록이 없는 만료 기록은 지운다. `orchestrator.run_store` 가 설정되지
+  않았거나 (`CFG_001`) 읽지 못하면 (`STOR_003`) 아무것도 지우지 않고 실패한다. 만료 기록을 가진 run 을 재개하는 중에는
+  실행하지 않는다 (cron 시각을 피한다) — run 목록을 읽은 뒤 재개되면 그 기록도 지워질 수 있다.
 
 ## 표시 이름
 

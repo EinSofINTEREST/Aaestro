@@ -1393,11 +1393,11 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 
 | 상태 | 코드 | 언제 |
 |---|---|---|
-| `404` | `NF_001` | 기록이 없다 — run 을 모르거나 시작할 때 그 그래프가 `feedback` 을 선언하지 않았다 (평가는 `human_rating` 을 선언하지 않았을 때도). |
+| `404` | `NF_001` | 기록이 없다 — run 을 모르거나, 기록이 `aaestro feedback-prune` 으로 정리됐거나, 시작할 때 그 그래프가 `feedback` 을 선언하지 않았다 (평가는 `human_rating` 을 선언하지 않았을 때도). |
 | `400` | `VAL_002` | 본문이 깨졌거나 모르는 키가 있다, `rating` 이 `up` · `down` 이 아니다, `by` 가 규칙을 어겼다, `comment` 가 너무 길거나 제어 문자가 있다. 받은 값은 싣지 않는다. |
 
 감사 로그 `run feedback rating recorded` 는 `run_id` · `graph` · `rating` · `comment_chars` 를 싣는다. `retention_days` 가 지난
-기록의 정리와 채널 평가는 이 라우트 묶음에 아직 없다.
+기록은 라우트가 아니라 [`aaestro feedback-prune`](modules.md#피드백-수집) 이 지운다. 채널 평가는 이 라우트 묶음에 아직 없다.
 
 ### `POST /v1/runs/{run_id}/steer`
 
