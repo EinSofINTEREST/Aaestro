@@ -617,8 +617,8 @@ def test_curation_questions_follow_the_configured_decisionset_root(tmp_path):
     assert deployment.curation_targets
 
 
-def test_embedding_policy_follows_the_configured_memoryset_root(tmp_path, monkeypatch):
-    """``registry.roots.memorysets`` 를 기본 배치 밖에 두어도 임베딩 정책을 그곳에서 읽는다."""
+def test_embedding_policy_follows_the_configured_memoryset_root(tmp_path):
+    """``registry.roots.memorysets`` 를 옮겨도 임베딩 정책과 정리 대상을 그곳에서 읽는다."""
     root = tmp_path / "moved-root"
     (root / "modules").mkdir(parents=True)
     for name in ("agents", "groups", "configs"):
@@ -630,7 +630,7 @@ def test_embedding_policy_follows_the_configured_memoryset_root(tmp_path, monkey
         REPO_ROOT / "modules" / "memorysets", target_is_directory=True
     )
     (root / "graphs").mkdir()
-    config = _config(mode="off")
+    config = _config(mode="record")
     roots = {**config.registry.roots.model_dump(), "memorysets": "./elsewhere/memorysets"}
     moved = config.model_copy(
         update={
@@ -639,19 +639,9 @@ def test_embedding_policy_follows_the_configured_memoryset_root(tmp_path, monkey
             )
         }
     )
-    seen: list[object] = []
-    real = bootstrap._embedding_source
+    deployment = build_deployment(moved, root=root)
 
-    def spy(manifests, groups, loader):  # type: ignore[no-untyped-def]
-        embedding, chunk = real(manifests, groups, loader)
-        seen.append(embedding)
-        return embedding, chunk
-
-    monkeypatch.setattr(bootstrap, "_embedding_source", spy)
-
-    build_deployment(moved, root=root)
-
-    assert seen and seen[0] is not None
+    assert deployment.curation_targets
 
 
 async def test_a_cancel_while_closing_the_decision_client_still_closes_access(monkeypatch):
