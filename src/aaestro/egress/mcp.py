@@ -461,7 +461,14 @@ class McpTermination:
             log.warning("mcp session not issued to this agent", agent=agent, mcp_server=server,
                         resource=ResourceKind.MCP_TOOL.value, target=server)  # fmt: skip
             return _http_error(refusal(404, ErrorCode.NF_001, "unknown mcp session"))
-        address = await self._address(parts, upstream.target)
+        try:
+            address = await self._address(parts, upstream.target)
+        except (OSError, TimeoutError) as err:
+            # 해석 실패는 주소 거절이 아니라 일시 장애일 수 있다 — CONNECT 와 같이 재시도하게
+            log.warning("mcp upstream did not resolve", agent=agent,
+                        resource=ResourceKind.EGRESS.value, target=upstream.target,
+                        error_code="NET_001", exc_info=err)  # fmt: skip
+            return _http_error(refusal(502, ErrorCode.NET_001, "remote mcp server did not resolve"))
         if address is None and parts.scheme == "http":
             log.error("mcp plaintext to a public address refused", agent=agent,
                       resource=ResourceKind.EGRESS.value, target=upstream.target)  # fmt: skip
@@ -530,12 +537,12 @@ class McpTermination:
         )
 
     async def _address(self, parts: Any, target: str) -> str | None:
-        """연결할 주소 — 확인한 주소로 붙어 판정과 연결 사이에 이름이 바뀌지 못하게 한다."""
+        """연결할 주소 — 확인한 주소로 붙어 판정과 연결 사이에 이름이 바뀌지 못하게 한다.
+
+        맞는 주소가 없으면 None, 해석 실패 (OSError · TimeoutError) 는 올린다.
+        """
         port = parts.port or (443 if parts.scheme == "https" else 80)
-        try:
-            addresses = await asyncio.wait_for(self.resolver(parts.hostname, port), 10.0)
-        except (OSError, TimeoutError):
-            return None
+        addresses = await asyncio.wait_for(self.resolver(parts.hostname, port), 10.0)
         if parts.scheme == "http":
             # 평문은 **실제로 사설 주소로 풀린** 곳에만 — 목록에 있는 이름이 공인 주소로 풀려도
             # 자격이 평문으로 나가지 않게 (#305 리뷰)

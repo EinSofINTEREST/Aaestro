@@ -152,7 +152,7 @@ async def call_tool(self, name: str, args: dict[str, Any]) -> ToolResult:
 시스템 전반에서 일관된 코드를 사용한다:
 
 ```
-NET_001: Connection refused / DNS 실패 — 이그레스 프록시의 CONNECT 목적지 해석 · 연결 실패와 provider · 원격 MCP 연결 실패 (HTTP 502, retryable) 포함
+NET_001: Connection refused / DNS 실패 — 이그레스 프록시의 CONNECT 목적지 · 원격 MCP · 평문 provider 의 해석 실패와 CONNECT 목적지 · provider · 원격 MCP 의 연결 실패 (HTTP 502, retryable) 포함
 NET_002: Connection timeout
 TO_001:  Task timeout (TaskConfig.timeout_s 초과)
 TO_002:  Tool timeout
