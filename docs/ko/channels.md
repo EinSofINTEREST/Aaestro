@@ -263,6 +263,9 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
       재시도는 `GRAPH_006` 이 된다. 성공하면 스레드에 `Decision recorded: <verdict>.`, `GRAPH_006` (이미
       결정 · 대기 아님) 이면 `This approval has already been decided.` 를 보낸다. 그 밖의 실패는 로그
       (코드만) 와 `failed` 계수만 남고 응답이 없다. 버튼은 `edit` 를 제공하지 않는다.
+    - 눌림이 왔을 때 게이트웨이 저장소를 읽지 못하면 메시지를 `pending` 으로 두고 (ERROR `channel gate notice
+      not read, message left pending`) 나중에 다시 처리한다. control plane 에는 아무것도 보내지 않은
+      상태다. 그 사이 게이트가 결정됐으면 이미 결정됐다는 답이 간다.
 11. **평가** (#1092). 바인딩이 `deliver: [feedback_prompt]` 를 선언하면 `completed` 로 끝난 run 의 메시지에 👍 · 👎
     버튼 둘이 붙는다 (값 `rate-up:<run_id>` · `rate-down:<run_id>`): `run_result` 도 선언했으면 결과 글에, 아니면 고정 문구
     `The run completed. How was the result?` 에 붙는다. 실패하거나 멈춘 run 에는 버튼이 없다. 그래프가 `human_rating` 을

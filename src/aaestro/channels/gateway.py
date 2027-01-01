@@ -1301,7 +1301,7 @@ class Gateway:
         linked = f"{base}\nUI: {self._ui_url}"
         return linked if self._adapter.fits(linked) else base  # 한도를 넘으면 링크를 뺀다
 
-    async def _decide(self, message: InboundMessage, log: Any, notices: _Notices) -> str:
+    async def _decide(self, message: InboundMessage, log: Any, notices: _Notices) -> str | None:
         """Turn an approver's button press into a gate decision (#1083).
 
         버튼 값은 신뢰하지 않는 입력이다 — 이 채널이 이 대화에 알린 게이트만 결정한다. 결정 호출은
@@ -1318,7 +1318,12 @@ class Gateway:
         if verdict not in VERDICTS or identifier_problem(gate_id) is not None:
             log.warning("channel decision button is malformed")
             return FAILED
-        notice = await self._store.gate_notice(name, gate_id)
+        try:
+            notice = await self._store.gate_notice(name, gate_id)
+        except AaestroError as err:
+            # 아직 아무것도 부르지 않았다 — 눌림을 잃지 않게 재처리가 다시 본다
+            log.error("channel gate notice not read, message left pending", error_code=err.code)
+            return None
         # retry 는 플랫폼이 확실히 받지 못한 알림 — 그 버튼은 정상적으로 존재할 수 없다
         if notice is None or notice.chat != message.chat or notice.state == RETRY:
             log.warning("channel decision names a gate this chat was not told about")

@@ -298,6 +298,9 @@ connection permission. A binding may target a graph or agent of any group.
       `Decision recorded: <verdict>.`; on `GRAPH_006` (already decided, or no longer waiting) it gets
       `This approval has already been decided.`; any other failure is logged (code only) and counted
       `failed` with no reply. `edit` is not offered by buttons.
+    - If the gateway's store cannot be read when a press arrives, the message stays `pending` (ERROR
+      `channel gate notice not read, message left pending`) and is handled again later; nothing was sent
+      to the control plane. If the gate was decided meanwhile, the press gets the already-decided answer.
 11. **Ratings** (#1092). A binding that declares `deliver: [feedback_prompt]` puts two buttons, 👍 and 👎
     (values `rate-up:<run_id>` / `rate-down:<run_id>`), on the message of a run that `completed`: on the result
     when `run_result` is declared too, otherwise on the fixed text `The run completed. How was the result?`. A

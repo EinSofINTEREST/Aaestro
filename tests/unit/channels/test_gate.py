@@ -21,7 +21,7 @@ from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.observability.metrics import Metrics
 from tests.fixtures.waiting import until
 from tests.unit.channels.test_delivery import RunPlane, next_poll, submitted
-from tests.unit.channels.test_gateway import TOKEN, count, no_sleep, problem, running
+from tests.unit.channels.test_gateway import TOKEN, FailingStore, count, no_sleep, problem, running
 
 RUN = channel_message_id("ops", "c1:1")
 GATE = "a" * 32
@@ -453,3 +453,40 @@ async def test_decide_confirmation_is_sent_once_when_closing_fails_first(
 
     assert [m.text for m in adapter.sent] == [ALREADY]
     assert len(decisions(plane)) == 2
+
+
+@pytest.mark.parametrize(
+    ("answer", "reply"),
+    [
+        (None, "Decision recorded: approve."),
+        # 눌림이 기다리는 사이 다른 쪽이 결정했다
+        (problem(409, ErrorCode.GRAPH_006, ErrorCategory.GRAPH), ALREADY),
+    ],
+)
+async def test_decide_unreadable_notice_leaves_the_press_pending_until_it_is_decided(
+    store, plane, control, metrics, answer, reply
+):
+    await notify(store, plane, control, metrics)
+    value = press(f"approve:{GATE}")
+    assert await store.record("ops", value)
+    broken = FailingStore(store.path, "gate_notice")
+    adapter = FakeAdapter()
+    with capture_logs() as logs:
+        await gateway(adapter, broken, control, metrics).handle(value)
+    await broken.close()
+
+    assert decisions(plane) == [] and adapter.sent == []
+    assert count(metrics, "inbound", "failed") == 0
+    (error,) = [e for e in logs if e["log_level"] == "error"]
+    assert error["event"] == "channel gate notice not read, message left pending"
+    assert error["error_code"] == ErrorCode.STOR_003
+    assert (error["channel"], error["platform"]) == ("ops", "telegram")
+    assert [m.button for m in await store.pending("ops")] == [value.button]
+
+    plane.decision_answer = answer
+    async with running(gateway(adapter, store, control, metrics)):
+        await until(lambda: len(adapter.sent) == 1)
+
+    assert [m.text for m in adapter.sent] == [reply]
+    assert len(decisions(plane)) == 1
+    assert await store.pending("ops") == []
