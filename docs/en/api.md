@@ -1549,7 +1549,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 | Field | |
 |---|---|
 | `rating` | `up` or `down`. |
-| `by` | Who rates, for the audit trail. Required; the same rule and caveat as the `by` of a [steer](#post-v1runsrun_idsteer). |
+| `by` | Who rates, for the audit trail. Required; the same rule and caveat as the `by` of a [steer](#post-v1runsrun_idsteer). For a comment from a chat channel it is the person who replied, who may never have rated. |
 | `comment` | Optional, at most 1000 characters, no control characters. It is stored but never returned or logged — responses carry `comment_chars` only. |
 
 `201`: `{"run_id", "seq"}`. Ratings are append-only. `seq` is a store-wide counter that moves to a new value on every
@@ -1579,7 +1579,8 @@ The audit log line `run feedback rating recorded` carries `run_id`, `graph`, `ra
 `requested_by` (`operator` | `channel`, the token that asked) and `submitted_by` (who submitted the run). Records past
 `retention_days` are deleted by [`aaestro feedback-prune`](modules.md#feedback-collection), not by these routes. Ratings from
 a chat channel (`by` starts with `channel:`) come through the same `POST`: see [channels](channels.md#3-what-happens-to-a-message), step 11.
-A comment added there is one more rating with the same value and the `comment`.
+A comment added there is one more rating with the same value and the `comment`. Its `by` is the person who replied, not
+the one who rated, so counting raters by `by` also counts people who only commented (`comment_chars` above 0).
 
 ### `POST /v1/runs/{run_id}/steer`
 

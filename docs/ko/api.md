@@ -1388,7 +1388,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 | 필드 | |
 |---|---|
 | `rating` | `up` 또는 `down`. |
-| `by` | 평가한 사람 — 감사용. 필수이고 [steer](#post-v1runsrun_idsteer) 의 `by` 와 같은 규칙 · 같은 한계 (호출자의 주장) 다. |
+| `by` | 평가한 사람 — 감사용. 필수이고 [steer](#post-v1runsrun_idsteer) 의 `by` 와 같은 규칙 · 같은 한계 (호출자의 주장) 다. 채팅 채널의 코멘트에서는 답글을 단 사람이고, 그 사람은 평가한 적이 없을 수 있다. |
 | `comment` | 선택, 1000자 이하, 제어 문자 없음. 저장하되 응답 · 로그에는 싣지 않는다 — `comment_chars` (글자 수) 만 나간다. |
 
 `201`: `{"run_id", "seq"}`. 평가는 추가만 된다. `seq` 는 저장소 전체의 카운터이고 기록이 바뀔 때마다 새 값이 된다. 응답의 `seq` 는 이 평가가 만든 값이다. run 을 시작할 때 그래프가
@@ -1416,6 +1416,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 토큰) · `submitted_by` (run 의 제출 주체) 를 싣는다. `retention_days` 가 지난
 기록은 라우트가 아니라 [`aaestro feedback-prune`](modules.md#피드백-수집) 이 지운다. 채팅 채널의 평가 (`by` 가 `channel:` 로 시작)
 도 같은 `POST` 로 온다: [channels](channels.md#3-메시지에-일어나는-일) 11. 거기서 단 코멘트는 `comment` 를 실은 같은 등급의 평가 한 건이다.
+그 `by` 는 평가한 사람이 아니라 답글을 단 사람이므로, `by` 로 평가자를 세면 코멘트만 단 사람 (`comment_chars` 가 0 보다 큰 것) 도 든다.
 
 ### `POST /v1/runs/{run_id}/steer`
 

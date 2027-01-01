@@ -1368,8 +1368,8 @@ class Gateway:
             return FAILED
         log = log.bind(run_id=run_id)
         rating = RATINGS[pressed]
-        prompt = RatingPrompt(run_id, rating, message.user)
-        refusal = await self._record_rating(prompt, log)
+        prompt = RatingPrompt(run_id, rating)
+        refusal = await self._record_rating(prompt, message.user, log)
         if refusal is not None:
             outbound = OutboundMessage(message.chat, delivery.reply_to, refusal)
             notices.append(functools.partial(self._confirm_press, outbound, log))
@@ -1399,20 +1399,19 @@ class Gateway:
             reply = COMMENT_REFUSED_NOTICE
         else:
             # 허용 사용자 누구나 단다 — `by` 는 평가자가 아니라 답글을 단 사람이다
-            commenter = dataclasses.replace(prompt, user=message.user)
-            reply = await self._record_rating(commenter, log, comment)
+            reply = await self._record_rating(prompt, message.user, log, comment)
         outbound = OutboundMessage(message.chat, message.reply_to, reply or COMMENT_ACCEPTED)
         notices.append(functools.partial(self._confirm_press, outbound, log))
         return COMPLETED if reply is None else FAILED
 
     async def _record_rating(
-        self, prompt: RatingPrompt, log: Any, comment: str | None = None
+        self, prompt: RatingPrompt, user: str, log: Any, comment: str | None = None
     ) -> str | None:
         """Post one rating; None when it was recorded, else the notice to answer with.
 
         재시도하지 않는다 — 멱등 키가 없어 평가가 두 번 쌓인다.
         """
-        by = f"channel:{self._channel.name}:{prompt.user}"
+        by = f"channel:{self._channel.name}:{user}"
         try:
             await self._control.rate(prompt.run_id, prompt.rating, by, comment)
         except AaestroError as err:

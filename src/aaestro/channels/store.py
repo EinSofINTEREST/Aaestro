@@ -120,7 +120,6 @@ CREATE TABLE IF NOT EXISTS rating_prompts (
     message_id       TEXT NOT NULL,
     run_id           TEXT NOT NULL,
     rating           TEXT NOT NULL,
-    user             TEXT NOT NULL,
     created_at       TEXT NOT NULL,
     PRIMARY KEY (channel, chat, message_id)
 );
@@ -177,7 +176,6 @@ class RatingPrompt:
 
     run_id: str
     rating: str
-    user: str
 
 
 @dataclass(frozen=True)
@@ -617,14 +615,13 @@ class ChannelStore:
         self, channel: str, chat: str, message_id: str, prompt: RatingPrompt
     ) -> None:
         """Remember a sent confirmation, so that replies to it become comments."""
-        row = (channel, chat, message_id, prompt.run_id, prompt.rating, prompt.user,
-               self.clock().isoformat())  # fmt: skip
+        row = (channel, chat, message_id, prompt.run_id, prompt.rating, self.clock().isoformat())
         await self._run(
             "rating prompt could not be recorded",
             channel,
             lambda conn: conn.execute(
                 "INSERT OR REPLACE INTO rating_prompts (channel, chat, message_id, run_id, "
-                "rating, user, created_at) VALUES (?,?,?,?,?,?,?)",
+                "rating, created_at) VALUES (?,?,?,?,?,?)",
                 row,
             ),
         )
@@ -635,7 +632,7 @@ class ChannelStore:
             "rating prompt could not be read",
             channel,
             lambda conn: conn.execute(
-                "SELECT run_id, rating, user FROM rating_prompts "
+                "SELECT run_id, rating FROM rating_prompts "
                 "WHERE channel = ? AND chat = ? AND message_id = ?",
                 (channel, chat, message_id),
             ).fetchone(),

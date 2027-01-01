@@ -450,7 +450,7 @@ async def test_pending_message_keeps_what_it_replied_to_across_a_reopen(store):
 
 async def test_prune_old_rating_prompts_and_scope_them_to_channel_and_chat(aging):
     store, now = aging
-    prompt = RatingPrompt("run-1", "up", "u1")
+    prompt = RatingPrompt("run-1", "up")
     await store.add_rating_prompt("ops", "c1", "m-1", prompt)
 
     assert await store.rating_prompt("ops", "c1", "m-1") == prompt
