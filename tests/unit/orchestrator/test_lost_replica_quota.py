@@ -317,7 +317,7 @@ async def test_the_share_is_counted_once_at_every_step_of_the_hand_over(
     assert {least for _, least in seen} == {6.0}, seen
 
 
-@pytest.mark.parametrize("how", ["starting", "already lost", "limits"])
+@pytest.mark.parametrize("how", ["starting", "already lost", "limits", "after others"])
 async def test_a_record_that_cannot_be_read_again_is_counted_by_the_known_one(
     world, monkeypatch, how
 ):
@@ -325,6 +325,9 @@ async def test_a_record_that_cannot_be_read_again_is_counted_by_the_known_one(
     if how == "starting":
         world.spoil("status", "starting")
         world.spoil("agents", "[]")
+    elif how == "after others":  # 앞선 배포를 다시 붙인 뒤다 — 마지막으로 적은 기록은 남의 것이다
+        world.spoil("status", "lost")
+        world.spoil("updated_at", "2999-01-01T00:00:00+00:00")
     manager, alice = lose(world, monkeypatch, how), world.ids["alice"]
     real = manager.store.get
 
@@ -339,9 +342,63 @@ async def test_a_record_that_cannot_be_read_again_is_counted_by_the_known_one(
         patched.setattr(manager.store, "get", unavailable)
         await manager.reattach()
 
-    assert [e for e in logs if e["event"].startswith("deployment record not re-read")]
+    [warned] = [e for e in logs if e["event"].startswith("deployment record not re-read")]
+    assert warned["event"].endswith("leftover containers counted by the known one")
     assert manager.launcher.orphans_of(ALPHA, deployment=alice)
     assert least_host(manager) == 6.0
+
+
+async def test_a_reattached_deployment_that_cannot_be_read_again_claims_no_leftovers(
+    world, monkeypatch
+):
+    manager = world.manager()
+
+    def unavailable(deployment_id: str) -> Any:
+        raise AaestroError(
+            category=ErrorCategory.STORAGE, code=ErrorCode.STOR_003, message="locked"
+        )
+
+    left = manager._unattached
+
+    async def unread(record: Any) -> Any:
+        with monkeypatch.context() as patched:
+            patched.setattr(manager.store, "get", unavailable)
+            return await left(record)
+
+    monkeypatch.setattr(manager, "_unattached", unread)
+    with capture_logs() as logs:
+        await manager.reattach()
+
+    assert least_host(manager) == 6.0
+    warned = [e["event"] for e in logs if e["event"].startswith("deployment record not re-read")]
+    assert warned == ["deployment record not re-read after the reattach"] * 3
+
+
+@pytest.mark.parametrize("status", ["starting", "lost"])
+@pytest.mark.parametrize(("exited", "least"), [(False, 6.0), (True, 5.0)], ids=["up", "exited"])
+async def test_a_running_sidecar_is_counted_once_whether_or_not_its_agent_runs(
+    world, monkeypatch, status, exited, least
+):
+    """종료된 에이전트는 자기 몫만 빠진다 — 사이드카는 해체까지 한 번 세어진다."""
+    world.spoil("status", status)
+    world.spoil("agents", "[]")
+    manager, alice = world.manager(), world.ids["alice"]
+    inspect, labels = world.docker.inspect, world.docker.labels_of
+    agents = {c for c in world.containers("alice") if "aaestro.replica" in labels(c)}
+    monkeypatch.setattr(
+        world.docker,
+        "inspect",
+        lambda c: {"Running": False} if exited and c in agents else inspect(c),
+    )
+    await manager.reattach()
+
+    assert manager.get(alice).status == status
+    assert (least_host(manager), least_group(world, manager)) == (least, least)
+
+    assert (await manager.teardown(alice)).status == "stopped"
+    assert world.containers("alice") == set()
+    assert not manager.launcher.sidecars_reserved
+    assert (least_host(manager), least_group(world, manager)) == (4.0, 4.0)
 
 
 async def test_exited_containers_hold_no_quota_and_are_removed_by_the_teardown(world, monkeypatch):
@@ -385,7 +442,9 @@ async def test_a_container_whose_state_cannot_be_read_is_counted(world, monkeypa
         await manager.reattach()
 
     assert least_host(manager) == 6.0
-    assert [e for e in logs if e["event"].startswith("left agent container state unreadable")]
+    [warned] = [e for e in logs if e["event"].startswith("left agent container state unreadable")]
+    assert (warned["agent"], warned["deployment_id"]) == (ALPHA, world.ids["alice"])
+    assert warned["image"]
 
 
 async def test_one_unreadable_label_does_not_hide_the_other_containers_of_a_corrupted_row(
@@ -405,4 +464,5 @@ async def test_one_unreadable_label_does_not_hide_the_other_containers_of_a_corr
         await manager.reattach()
 
     assert least_host(manager) == 6.0
-    assert [e for e in logs if e["event"].startswith("leftover container agent unknown")]
+    [warned] = [e for e in logs if e["event"].startswith("leftover container agent unknown")]
+    assert (warned["agent"], warned["image"]) == ("unknown", "unknown")

@@ -2074,20 +2074,20 @@ class DeploymentManager:
         해체까지 quota 에 센다 (#1282). ``record`` 는 이 재부착이 아는 마지막 기록이다 — 다시 읽지
         못하면 그것으로 진행한다.
         """
+        unattached = (DeploymentStatus.STARTING, DeploymentStatus.LOST)
         stored: DeploymentRecord | None
         try:
             stored = await _settle(self.store.get, record.deployment_id)
         except Exception as err:  # noqa: BLE001 — 다른 배포의 재부착은 계속한다; 로그로 드러낸다
             self._bind_log(record).warning(
-                "deployment record not re-read; leftover containers counted by the known one",
+                "deployment record not re-read; leftover containers counted by the known one"
+                if record.status in unattached
+                else "deployment record not re-read after the reattach",
                 error_code=_code(err),
                 error=type(err).__name__,
             )
             stored = record
-        if stored is None or stored.status not in (
-            DeploymentStatus.STARTING,
-            DeploymentStatus.LOST,
-        ):
+        if stored is None or stored.status not in unattached:
             return None
         if stored.unreadable:
             # 이름이 손상됐을 수 있다 — 해체와 같이 라벨로 채운다
@@ -2119,7 +2119,9 @@ class DeploymentManager:
                 log.warning(
                     "leftover container agent unknown; label not read",
                     deployment_id=deployment_id,
+                    agent="unknown",
                     container_id=container_id[:12],
+                    image="unknown",
                     error=type(err).__name__,
                 )
         return names
@@ -2127,13 +2129,12 @@ class DeploymentManager:
     async def _restore_left_sidecars(
         self, record: DeploymentRecord, declarations: Mapping[str, AgentManifest | None]
     ) -> None:
-        """LOST 배포에 남은 사이드카를 quota 에 다시 센다 (#910).
+        """붙이지 않은 배포 (`_unattached`) 에 남은 사이드카를 quota 에 다시 센다 (#910).
 
+        에이전트가 종료됐어도 사이드카는 떠 있을 수 있다 — 에이전트 자리에 얹혀 세어지지 않는다.
         재시작으로 사라진 예약 (`sidecars_reserved`) 을 되살린다. #1041 이 이미 잡은 키는 launcher
         가 건드리지 않는다. 해체가 사이드카를 지우면 놓는다 (`release_sidecars`).
         """
-        if record.status != DeploymentStatus.LOST:
-            return
         for name, manifest in declarations.items():
             await self.launcher.restore_sidecars(record.deployment_id, name, manifest)
 

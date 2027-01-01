@@ -695,7 +695,7 @@ class AgentLauncher:
         self._orphans[handle.container_id] = orphan
         if manifests:
             self.release_launch(handle.agent, deployment=deployment, replica=replica)
-        exited = await self._exited(handle.container_id)
+        exited = await self._exited(handle.container_id, handle.agent, handle.image, deployment)
         held = (
             None
             if exited
@@ -724,14 +724,17 @@ class AgentLauncher:
             image=handle.image,
         )
 
-    async def _exited(self, container_id: str) -> bool:
+    async def _exited(self, container_id: str, agent: str, image: str, deployment: str) -> bool:
         """종료된 컨테이너인가 — 상태를 읽지 못하면 False (과소 계산보다 세는 쪽이 안전하다)."""
         try:
             state = await asyncio.to_thread(self.engine.client.inspect, container_id)
         except Exception as err:  # noqa: BLE001 — 세는 쪽으로 닫는다; 로그로 드러낸다
             log.warning(
                 "left agent container state unreadable; counted as running",
+                deployment_id=deployment,
+                agent=agent,
                 container_id=container_id[:12],
+                image=image,
                 error=type(err).__name__,
             )
             return False
@@ -1881,8 +1884,9 @@ class AgentLauncher:
     async def restore_sidecars(
         self, deployment: str, agent: str, manifest: AgentManifest | None
     ) -> None:
-        """재시작 뒤 LOST 배포에 남은 사이드카를 다시 예약한다 (#910) — quota 로 거절하지 않는다.
+        """재시작 뒤 붙이지 않은 배포 (LOST · STARTING) 에 남은 사이드카를 다시 예약한다 (#910).
 
+        quota 로 거절하지 않는다.
         해체 (`McpSidecars.stop`) 와 같이 에이전트 · 역할 라벨로 찾고, 배포 라벨이 이 배포인 것만
         센다. 몫은 실제 한도의 합과 선언 (``manifest``) 중 성분별로 큰 쪽이다 — 한도를 읽지 못한
         사이드카는 선언 몫으로만 들고, 선언도 없으면 세지 못한다. 이미 예약 · 넘겨받은 몫이 있으면

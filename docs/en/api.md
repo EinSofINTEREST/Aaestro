@@ -1044,7 +1044,7 @@ deployment `lost` rather than `stopped`, and tearing it down again looks again. 
 keeps counting toward the host and group quota until it is removed, even after every replica has
 stopped and while the deployment is `lost`: the launcher reserves its share per (deployment, agent), the
 larger of the limit read at reattach and the declared share. The reservation lives in memory, so after
-a control plane restart the reattach counts again the sidecars a `lost` deployment left behind (found by
+a control plane restart the reattach counts again the sidecars a `lost` or `starting` deployment left behind (found by
 agent and role label, carrying this deployment's label), until a teardown removes them. This holds
 whether the deployment was already `lost` or this reattach marked it `lost`; a record without agent
 names takes them from its graph. A leftover sidecar whose limit cannot be read counts by its declared
