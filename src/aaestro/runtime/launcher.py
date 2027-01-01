@@ -81,6 +81,14 @@ def _excess(held: tuple[float, int], manifest: AgentManifest) -> ResourceTotals:
     )
 
 
+def _largest(parts: Sequence[ResourceTotals]) -> ResourceTotals:
+    """성분별 최댓값."""
+    return ResourceTotals(
+        cpu_cores=max(p.cpu_cores for p in parts),
+        memory_bytes=max(p.memory_bytes for p in parts),
+    )
+
+
 @dataclass
 class LaunchedAgent:
     """A started agent and the client that can reach it.
@@ -134,7 +142,9 @@ class _Orphan:
     held: tuple[float, int] | None = None
     """재부착 때 읽은 실제 (CPU 코어, 메모리 바이트) 한도 — 선언보다 큰 만큼 더 센다 (#649)."""
     exited: bool = False
-    """재부착 때 실행 중이 아니었다 — 자원을 쥐지 않으니 세지 않고 해체까지 추적만 한다 (#1282)."""
+    """재부착 때 실행 중이 아니었다 — 자원을 쥐지 않으니 세지 않고 해체까지 추적만 한다 (#1282).
+
+    선언한 사이드카는 떠 있을 수 있다 — 그 몫은 남은 사이드카를 다 찾을 때까지 센다."""
 
 
 @dataclass(frozen=True)
@@ -684,7 +694,7 @@ class AgentLauncher:
 
         실제 한도를 읽어 선언보다 크면 그만큼 더 센다 (#649). 읽지 못하면 선언으로 세고, 선언도
         없으면 몫 없이 추적만 한다 (WARN) — `restore_sidecars` 와 같은 결이다 (#1282). 종료된
-        컨테이너는 세지 않고 추적만 하며, 상태를 읽지 못하면 센다.
+        컨테이너는 선언한 사이드카 몫만 쥐고 추적하며, 상태를 읽지 못하면 센다.
 
         같은 레플리카의 선예약 (`prereserve`) 은 여기서 놓는다 — 몫을 세기 시작하는 그 순간이라
         두 번 세지도, 빠뜨리지도 않는다.
@@ -878,10 +888,18 @@ class AgentLauncher:
             slots.setdefault((dep, name), []).append([held])
         for dep, helds in self._settling.values():
             slots.setdefault((dep, helds[0].name), []).append(helds)
+        reserved_sidecars = dict(self.sidecars_reserved)
         for orphan in self._orphans.values():
-            if orphan.exited or not orphan.manifests:
+            if not orphan.manifests:
                 continue  # 선언이 없으면 자리로 셀 수 없다 — 아래에서 실제 한도로 센다
             owner = (orphan.deployment, orphan.handle.agent)
+            if orphan.exited:
+                # 사이드카는 떠 있을 수 있다 — 찾기 전 (`_count_orphans_alone`) 에는 선언 몫을 센다
+                parts = [sidecar_demand(held) for held in orphan.manifests]
+                if owner in reserved_sidecars:
+                    parts.append(reserved_sidecars[owner][0])
+                reserved_sidecars[owner] = (_largest(parts), orphan.manifests[0].group)
+                continue
             slots.setdefault(owner, []).append(list(orphan.manifests))
             if orphan.held is not None:
                 excess[owner] = excess.get(owner, ResourceTotals()).plus(
@@ -908,8 +926,8 @@ class AgentLauncher:
             sidecars = [sidecar_demand(held) for held in helds]
             if owner in self.sidecars_held:
                 sidecars.append(self.sidecars_held[owner])
-            if owner in self.sidecars_reserved:
-                sidecars.append(self.sidecars_reserved[owner][0])
+            if owner in reserved_sidecars:
+                sidecars.append(reserved_sidecars[owner][0])
             demand = ResourceTotals(
                 cpu_cores=max(r.cpu_cores for r in each) * len(owned)
                 + max(s.cpu_cores for s in sidecars),
@@ -922,7 +940,7 @@ class AgentLauncher:
                 members = members.plus(demand)
             if mine(owner[0]):
                 users = users.plus(demand)
-        for owner, (reserved, member_of) in self.sidecars_reserved.items():
+        for owner, (reserved, member_of) in reserved_sidecars.items():
             if owner in slots:
                 continue  # 위에서 그 자리의 사이드카 몫과 함께 셌다
             host = host.plus(reserved)
@@ -1867,10 +1885,7 @@ class AgentLauncher:
             parts.append(held)
         if key in self.sidecars_reserved:
             parts.append(self.sidecars_reserved[key][0])
-        total = ResourceTotals(
-            cpu_cores=max(p.cpu_cores for p in parts),
-            memory_bytes=max(p.memory_bytes for p in parts),
-        )
+        total = _largest(parts)
         if total.cpu_cores or total.memory_bytes:
             self.sidecars_reserved[key] = (total, manifest.group)
 
@@ -1892,9 +1907,10 @@ class AgentLauncher:
         사이드카는 선언 몫으로만 들고, 선언도 없으면 세지 못한다. 이미 예약 · 넘겨받은 몫이 있으면
         건드리지 않는다. 남은 사이드카가 없으면 잡지 않는다. 재부착이 요청을 받기 전에 끝나므로 같은
         프로세스의 해체와 겹치지 않는다는 전제다.
-        shortcut: 배포 라벨이 없는 옛 사이드카 (#476 이전) 는 세지 않는다 (로그 없음). 라벨 · 목록을
-        읽지 못한 것 (WARN) 은 되살리지 않는다 — 에이전트가 실행 중이면 그 선언 몫이 대신 세고,
-        종료됐거나 선언도 읽지 못했을 때만 과소 계산이다. 그런 배포가 남는 동안만이다.
+        shortcut: 배포 라벨이 없는 옛 사이드카 (#476 이전) 는 세지 않는다 (로그 없음). 목록을
+        읽지 못하면 아무것도, 라벨을 읽지 못하면 그 사이드카만 되살리지 못한다 (WARN) — 남은
+        에이전트 컨테이너 (종료된 것 포함) 의 선언 몫이 대신 센다. 그 컨테이너가 없거나 선언도
+        읽지 못했을 때만 과소 계산이다. 그런 배포가 남는 동안만이다.
         """
         key = (deployment, agent)
         if key in self.sidecars_reserved or key in self.sidecars_held:
@@ -1930,7 +1946,7 @@ class AgentLauncher:
             total = total.plus(ResourceTotals(cpu_cores=held[0], memory_bytes=held[1]))
         if unlabeled:
             log.warning(
-                "left mcp sidecar labels unreadable; share not restored",
+                "left mcp sidecar labels unreadable; those sidecars not restored",
                 deployment_id=deployment,
                 agent=agent,
             )

@@ -1052,9 +1052,11 @@ share (with a warning). An agent whose manifest cannot be read counts by its sid
 the host total only (with a warning); if neither can be read, that sidecar is not counted. A sidecar
 with no deployment label (before #476) is skipped without a log line. As long as one sidecar of the agent is
 left, the whole declared sidecar share counts (or the actual limits, if larger), including sidecars already removed; the
-share is zero only when all of them are gone. If the sidecar list or a sidecar's label cannot be read, the reservation is
-not restored (with a warning, `share not restored`): while the agent's own container runs, its declared sidecar share
-counts instead; if that container has exited or the manifest cannot be read either, the unread sidecars are not counted.
+share is zero only when all of them are gone. If the sidecar list cannot be read, nothing is
+restored (with a warning, `share not restored`). If one sidecar's label cannot be read, only that one is skipped (with a
+warning, `those sidecars not restored`) and the others are restored as above. In both cases the agent's own leftover
+container, running or exited, keeps the declared sidecar share; it and a restored reservation count once, as the larger
+of the two. Without such a container, or if the manifest cannot be read either, the unread sidecars are not counted.
 A sidecar from before
 deployment ids (`aaestro-<agent>--mcp-<server>`, before #476 names) is removed, with its network, only if its label
 names this deployment, or it has no label and this deployment is the only live one that declares the
@@ -3394,7 +3396,7 @@ applies the budget of the `caller → callee` connection in the caller's graph a
   interrupted while `starting`, or one that is `lost`, whether it already was or this reattach marked it — are left
   in place. They are found by agent label and kept only when their
   `aaestro.deployment` label names that deployment. The ones running at the reattach count toward the host and group quota and the
-  deployer's limits until they are removed; an exited one holds no share, so after a host restart the `lost` deployments'
+  deployer's limits until they are removed; an exited one holds no share of its own (its sidecars still count), so after a host restart the `lost` deployments'
   exited agents do not block a redeploy. The state is read once, and one that cannot be read counts as running (WARN
   `left agent container state unreadable; counted as running`). Running or not, their A2A port
   (label `aaestro.a2a_port`) is reserved, and the next stop of the agent (a teardown) or the next
