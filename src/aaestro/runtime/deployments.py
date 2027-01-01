@@ -48,7 +48,6 @@ from aaestro.core.errors import (
     ErrorCategory,
     ErrorCode,
     RetryPolicy,
-    raise_detached,
 )
 from aaestro.core.identifiers import new_ulid
 from aaestro.core.manifest import MANIFEST_ENV, agent_name
@@ -285,10 +284,11 @@ class DeploymentStore(Protocol):
     def name_owner(self, name: str) -> NameRow | None: ...
     def drop_names(self, deployment_id: str) -> None: ...
 
-    def replace_names(self, deployment_id: str, rows: Sequence[NameRow]) -> None:
-        """Swap all of a deployment's rows for ``rows`` atomically — 실패하면 전과 같다 (#1261).
+    def repair_names(self, deployment_id: str, rows: Sequence[NameRow]) -> None:
+        """Drop a deployment's undecodable rows and add ``rows`` whose key is missing, atomically.
 
-        다른 키가 이미 쥔 이름은 건너뛴다.
+        읽히는 행은 그대로 둔다 — 넘겨받은 옛 이름은 다시 만들 수 없다. 실패하면 전과 같고, 다른
+        키가 이미 쥔 이름은 건너뛴다 (#1261).
         """
         ...
 
@@ -357,9 +357,8 @@ class InMemoryDeploymentStore(InMemoryNames):
             self.upsert(record)
             return True
 
-    def replace_names(self, deployment_id: str, rows: Sequence[NameRow]) -> None:
+    def repair_names(self, deployment_id: str, rows: Sequence[NameRow]) -> None:
         with self._lock:
-            self.drop_names(deployment_id)
             for row in rows:
                 if self.name_owner(row.name) is None:
                     self.ensure_name(row)
@@ -510,12 +509,7 @@ class SqliteDeploymentStore:
         record = _row(row)
         if not record.unreadable or record.declared:
             return record
-        try:
-            names = self.names_of(record.deployment_id)
-        except AaestroError as err:
-            if err.details.get("kind") != "row":
-                raise  # 이름 표의 전체 장애다 — 이 행의 손상이 아니다
-            return record
+        names = self._read_names("deployment_id = ?", record.deployment_id, readable_only=True)
         return replace(record, declared=tuple(dict.fromkeys(r.agent for r in names)))
 
     def ensure_name(self, row: NameRow) -> str:
@@ -562,24 +556,35 @@ class SqliteDeploymentStore:
                 "container names could not be dropped", err, deployment_id=deployment_id
             ) from err
 
-    def replace_names(self, deployment_id: str, rows: Sequence[NameRow]) -> None:
+    def repair_names(self, deployment_id: str, rows: Sequence[NameRow]) -> None:
         """한 트랜잭션 — ``with conn`` 이 커밋하고, 어떤 예외든 (커밋 실패 포함) 되돌린다."""
         try:
             with self._lock, self._connect() as conn:
                 conn.execute("BEGIN IMMEDIATE")
+                stored = conn.execute(
+                    "SELECT * FROM container_names WHERE deployment_id = ?", (deployment_id,)
+                ).fetchall()
                 conn.execute(
                     "DELETE FROM container_names WHERE deployment_id = ?", (deployment_id,)
                 )
+                # 읽히는 행이 먼저다 — 같은 키의 새 행은 IGNORE 로 건너뛴다
+                kept = [row for r in stored if (row := _name_row(r)) is not None]
                 conn.executemany(
                     "INSERT OR IGNORE INTO container_names VALUES (?,?,?,?,?)",
-                    [(r.name, r.deployment_id, r.agent, r.kind.value, r.member) for r in rows],
+                    [
+                        (r.name, r.deployment_id, r.agent, r.kind.value, r.member)
+                        for r in (*kept, *rows)
+                    ],
                 )
         except sqlite3.Error as err:
             raise _storage_error(
-                "container names could not be replaced", err, deployment_id=deployment_id
+                "container names could not be repaired", err, deployment_id=deployment_id
             ) from err
 
-    def _read_names(self, where: str, value: str) -> Sequence[NameRow]:
+    def _read_names(
+        self, where: str, value: str, *, readable_only: bool = False
+    ) -> Sequence[NameRow]:
+        """``readable_only`` 면 손상된 행을 건너뛰고, 아니면 하나라도 있을 때 ``STOR_003`` 이다."""
         try:
             with self._lock:
                 rows = (
@@ -589,19 +594,24 @@ class SqliteDeploymentStore:
                 )
         except sqlite3.Error as err:
             raise _storage_error("container names could not be read", err) from err
-        try:
-            return [
-                NameRow(
-                    name=_text(r["name"]),
-                    deployment_id=_text(r["deployment_id"]),
-                    agent=_text(r["agent"]),
-                    kind=NameKind(r["kind"]),
-                    member=_text(r["member"]),
-                )
-                for r in rows
-            ]
-        except ValueError:  # NameKind 의 메시지는 행의 값을 싣는다
-            raise_detached(_undecodable_names())
+        found = [row for r in rows if (row := _name_row(r)) is not None]
+        if len(found) < len(rows) and not readable_only:
+            raise _undecodable_names()
+        return found
+
+
+def _name_row(row: sqlite3.Row) -> NameRow | None:
+    """이름 표의 행 하나 — 읽지 못하면 None (예외의 메시지는 행의 값을 싣는다)."""
+    try:
+        return NameRow(
+            name=_text(row["name"]),
+            deployment_id=_text(row["deployment_id"]),
+            agent=_text(row["agent"]),
+            kind=NameKind(row["kind"]),
+            member=_text(row["member"]),
+        )
+    except ValueError:
+        return None
 
 
 def _write(conn: sqlite3.Connection, record: DeploymentRecord) -> None:
@@ -1654,7 +1664,7 @@ class DeploymentManager:
             record = replace(record, declared=tuple(dict.fromkeys([*record.declared, *labeled])))
         # 기동 도중 끊긴 배포는 agents 가 비어 있다 — 선언된 이름이 컨테이너를 찾는 유일한 단서다
         names = list(dict.fromkeys([*record.declared, *(a.name for a in record.agents)]))
-        await self._rebuild_damaged_names(record, names)
+        await self._repair_names(record, names)
         return await self._stop(record, names)
 
     async def _labeled_names(self, deployment_id: str) -> list[str]:
@@ -1675,18 +1685,20 @@ class DeploymentManager:
                 deployment_id=deployment_id,
             ) from err
 
-    async def _rebuild_damaged_names(self, record: DeploymentRecord, names: Sequence[str]) -> None:
-        """이름 표에 손상된 행이 있으면 해시 이름으로 한 번에 갈아 끼운다 (#1261).
+    async def _repair_names(self, record: DeploymentRecord, names: Sequence[str]) -> None:
+        """기록이나 이름 표가 손상됐으면 손상 · 누락된 키를 해시 이름으로 한 번에 채운다 (#1261).
 
-        두면 네트워크 · 레플리카 조회가 매번 실패해 해체가 끝나지 않고, 그 행을 지우는 자리에 닿지
-        못한다. 이름은 키에서 계산되므로 네트워크 · 포트 · 정리 중인 기동을 그대로 다시 찾는다.
-        갈아 끼우지 못하면 신원만 회수하고 올린다 — 표는 그대로라 다음 해체가 다시 한다.
+        손상된 행을 두면 네트워크 · 레플리카 조회가 매번 실패해 해체가 끝나지 않고, 그 행을 지우는
+        자리에 닿지 못한다. 행이 없으면 정리가 옛 이름의 네트워크를 겨냥해 실제 것을 남긴다. 읽히는
+        행은 그대로 둔다 — 넘겨받은 옛 이름일 수 있다.
+        채우지 못하면 신원만 회수하고 올린다 — 표는 그대로라 다음 해체가 다시 한다.
         shortcut: 기록에 없는 레플리카의 정리 중인 기동은 세지 못한다, 그 정리는 엔진이 끝까지 돈다.
         """
         deployment_id = record.deployment_id
         try:
             await _settle(self.store.names_of, deployment_id)
-            return
+            if not record.unreadable:
+                return
         except AaestroError as err:
             if err.details.get("kind") != "row":
                 return  # 쿼리 실패는 이름을 쓰는 뒤의 단계가 각자의 닫는 쪽으로 처리한다
@@ -1701,7 +1713,7 @@ class DeploymentManager:
             for kind, agent, member in keys
         ]
         try:
-            await _settle(self.store.replace_names, deployment_id, rows)
+            await _settle(self.store.repair_names, deployment_id, rows)
         except AaestroError:
             self._revoke_identities(deployment_id)
             raise

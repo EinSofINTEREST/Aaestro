@@ -442,8 +442,26 @@ async def test_teardown_finds_containers_by_label_when_no_name_is_readable(world
     assert MARKER not in torn.text
     assert world.containers("alice") == set()
     assert world.containers("operator") == others
+    assert hashed_name(NameKind.NETWORK, alice, ALPHA) in world.docker.removed_networks
     assert manager.store.names_of(alice) == []
     assert len(errors(logs, ROW_EVENT)) == 1
+
+
+async def test_teardown_reads_agents_from_the_name_rows_that_are_still_readable(world):
+    """컨테이너가 없으면 라벨도 없다 — 남은 네트워크 행이 에이전트를 아는 유일한 단서다."""
+    for column in ("agents", "declared"):
+        world.spoil(column, BAD_TEXT)
+    world.spoil_names("kind", BAD_TEXT)
+    for container in world.containers("alice"):
+        world.docker.remove(container)
+    manager, alice = world.manager(), world.ids["alice"]
+
+    async with running(manager) as client:
+        assert manager.in_use("agent", ALPHA)
+        torn = await client.delete(f"/v1/deployments/{alice}")
+
+    assert torn.json()["status"] == "stopped", torn.text
+    assert hashed_name(NameKind.NETWORK, alice, ALPHA) in world.docker.removed_networks
 
 
 @pytest.mark.parametrize("how", ["list", "read", "unlabeled"])
@@ -557,6 +575,27 @@ async def test_a_corrupted_name_row_does_not_keep_an_intact_deployment_from_stop
             assert network in world.docker.removed_networks
 
 
+@pytest.mark.parametrize("record", ["intact", "damaged"])
+@pytest.mark.parametrize("kind", ["agent", "sidecar"])
+async def test_a_damaged_name_row_leaves_the_names_of_readable_rows_alone(world, kind, record):
+    """재부착이 넘겨받은 옛 이름은 해시로 다시 만들 수 없다 — 다른 행의 손상이 지우면 안 된다."""
+    former = "aaestro-former--mcp"
+    world.spoil_names("name", former, kind="network")
+    world.spoil_names("member", BAD_TEXT, kind=kind)
+    if record == "damaged":
+        for column in ("agents", "declared"):
+            world.spoil(column, BAD_TEXT)
+    manager, alice = world.manager(), world.ids["alice"]
+
+    async with running(manager) as client:
+        torn = await client.delete(f"/v1/deployments/{alice}")
+
+    assert torn.json()["status"] == "stopped", torn.text
+    assert former in world.docker.removed_networks
+    assert world.containers("alice") == set()
+    assert manager.store.names_of(alice) == []
+
+
 async def test_teardown_ends_when_a_damaged_row_also_holds_a_name_to_rebuild(world):
     world.spoil_names("deployment_id", MARKER.encode(), kind="network")
     world.spoil_names("kind", BAD_TEXT)
@@ -626,16 +665,19 @@ async def test_teardown_cut_right_after_the_name_rebuild_is_finished_by_a_new_pr
 
 
 @pytest.mark.parametrize("make", [InMemoryDeploymentStore, None], ids=["memory", "sqlite"])
-def test_replace_names_swaps_one_deployments_rows_and_skips_a_taken_name(tmp_path, make):
+def test_repair_names_adds_missing_keys_keeps_recorded_ones_and_skips_a_taken_name(tmp_path, make):
     store = make() if make else SqliteDeploymentStore(path=tmp_path / "names.db")
     other = NameRow("aaestro-taken", "dep-2", ALPHA, NameKind.AGENT, "0")
-    store.ensure_name(NameRow("aaestro-old", "dep-1", ALPHA, NameKind.AGENT, "0"))
+    old = NameRow("aaestro-old", "dep-1", ALPHA, NameKind.AGENT, "0")
+    store.ensure_name(old)
     store.ensure_name(other)
     new = NameRow("aaestro-new", "dep-1", ALPHA, NameKind.NETWORK)
+    same_key = NameRow("aaestro-hash", "dep-1", ALPHA, NameKind.AGENT, "0")
+    taken = NameRow("aaestro-taken", "dep-1", ALPHA, NameKind.AGENT, "1")
 
-    store.replace_names("dep-1", [NameRow("aaestro-taken", "dep-1", ALPHA, NameKind.AGENT), new])
+    store.repair_names("dep-1", [same_key, taken, new])
 
-    assert store.names_of("dep-1") == [new]
+    assert sorted(store.names_of("dep-1"), key=lambda r: r.name) == [new, old]
     assert store.names_of("dep-2") == [other]
 
 
