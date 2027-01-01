@@ -762,13 +762,13 @@ def _refusals(metrics, reason: str) -> float | None:
 
 async def test_an_oversized_body_is_refused_as_malformed(injected):
     """상한을 넘는 본문은 SDK 에 닿지 않고 -32600 으로 거절된다 — ``malformed`` 로 센다."""
+    from aaestro.core.body_caps import A2A_BODY_MAX_BYTES
     from aaestro.observability.metrics import Metrics
-    from aaestro.protocols.a2a.server import MAX_BODY_BYTES
 
     metrics = Metrics()
     app = build_a2a_app(manifest(PLANNER), invoke, metrics=metrics)
 
-    answer = await _raw(app, b" " * (MAX_BODY_BYTES + 1))
+    answer = await _raw(app, b" " * (A2A_BODY_MAX_BYTES + 1))
 
     assert answer.json()["error"]["code"] == -32600
     assert answer.headers["connection"] == "close"
@@ -788,8 +788,8 @@ async def _unreached(scope, receive, send):  # pragma: no cover - 닿으면 실�
 
 async def test_a_declared_oversized_body_is_refused_before_reading(injected):
     """``Content-Length`` 가 상한을 넘으면 본문을 한 바이트도 읽지 않는다."""
+    from aaestro.core.body_caps import A2A_BODY_MAX_BYTES
     from aaestro.observability.metrics import Metrics
-    from aaestro.protocols.a2a.server import MAX_BODY_BYTES
 
     metrics, sent = Metrics(), []
 
@@ -799,7 +799,7 @@ async def test_a_declared_oversized_body_is_refused_before_reading(injected):
     async def send(message):
         sent.append(message)
 
-    declared = str(MAX_BODY_BYTES + 1).encode()
+    declared = str(A2A_BODY_MAX_BYTES + 1).encode()
     scope = {
         "type": "http",
         "method": "POST",
@@ -815,11 +815,11 @@ async def test_a_declared_oversized_body_is_refused_before_reading(injected):
 
 async def test_a_chunked_oversized_body_is_refused_once_it_passes_the_limit(injected):
     """길이를 선언하지 않은 본문은 누적이 상한을 넘는 순간 멈춘다 — 남은 청크는 읽지 않는다."""
+    from aaestro.core.body_caps import A2A_BODY_MAX_BYTES
     from aaestro.observability.metrics import Metrics
-    from aaestro.protocols.a2a.server import MAX_BODY_BYTES
 
     metrics, sent = Metrics(), []
-    half = b" " * (MAX_BODY_BYTES // 2 + 1)
+    half = b" " * (A2A_BODY_MAX_BYTES // 2 + 1)
     chunks = iter([half, half, b"never read"])
     read = 0
 
@@ -842,11 +842,11 @@ async def test_a_chunked_oversized_body_is_refused_once_it_passes_the_limit(inje
 
 async def test_a_body_at_the_limit_reaches_the_sdk(injected):
     """상한과 같은 본문은 거절하지 않는다 — 경계는 '넘으면' 이다."""
+    from aaestro.core.body_caps import A2A_BODY_MAX_BYTES
     from aaestro.observability.metrics import Metrics
-    from aaestro.protocols.a2a.server import MAX_BODY_BYTES
 
     metrics, reached = Metrics(), []
-    body = b"{}" + b" " * (MAX_BODY_BYTES - 2)
+    body = b"{}" + b" " * (A2A_BODY_MAX_BYTES - 2)
 
     async def downstream(scope, receive, send):
         reached.append((await receive())["body"])

@@ -40,6 +40,7 @@ from aaestro.core.agent import (
     TaskResult,
     steer_issuer_problem,
 )
+from aaestro.core.body_caps import CONTROL_PLANE_BODY_MAX_BYTES
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.identifiers import IdentifierProblem, identifier_problem, new_ulid
 from aaestro.core.manifest import NAME_PATTERN, AgentManifest, ModelOverride
@@ -69,7 +70,7 @@ from aaestro.orchestrator.accounts import (
     SignupOutcome,
     SqliteAccountStore,
 )
-from aaestro.orchestrator.bodies import DEFAULT_BODY_LIMIT, guard_body
+from aaestro.orchestrator.bodies import guard_body
 from aaestro.orchestrator.bodies import parsed as _parsed
 from aaestro.orchestrator.feedback_api import mount_feedback
 from aaestro.orchestrator.login import (
@@ -204,7 +205,7 @@ def _guard_except_cancel(admit: Callable[[Request], Any]) -> Callable[[Request],
         outcome = admit(request)
         if inspect.isawaitable(outcome):
             await outcome
-        await read_capped(request, DEFAULT_BODY_LIMIT)
+        await read_capped(request, CONTROL_PLANE_BODY_MAX_BYTES)
 
     return check
 

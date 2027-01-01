@@ -35,6 +35,7 @@ from aaestro.access.model import (
 )
 from aaestro.artifacts.delivery import delivered_store
 from aaestro.core.agent import is_delivered_value
+from aaestro.core.body_caps import DELIVER_BODY_MAX_BYTES
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.identifiers import identifier_problem
 from aaestro.http_auth import admit_first, presented_token, require_token
@@ -59,10 +60,6 @@ MAX_WAIT_S = 30.0
 DELIVER_ROUTE = "/v1/access/a2a/deliver"
 TICKET_HASH_PATTERN = r"^[0-9a-f]{64}$"
 """표 해시 (sha256 hex) — 레지스트리 ``credential_hash`` 의 모양."""
-DELIVER_BODY_LIMIT = 4 * 1024 * 1024
-"""deliver 본문 상한 — 피호출자의 응답 ``output`` 을 싣는다. agentd Control API 본문 상한
-(``agentd.server.MAX_BODY_BYTES``) 과 같은 값이다 (control plane 이 agentd 를 import 하지 않게 따로
-두고 테스트가 묶는다)."""
 
 
 def _check_target(value: str) -> str:
@@ -361,7 +358,7 @@ def mount_access(
 
     # 응답 전달 — 본문이 응답 하나를 싣으므로 상한만 다르다 (자격 확인은 같은 피호출자 신원)
     deliveries = APIRouter(
-        route_class=admit_first(then_guard(_live_agent(registry), limit=DELIVER_BODY_LIMIT))
+        route_class=admit_first(then_guard(_live_agent(registry), limit=DELIVER_BODY_MAX_BYTES))
     )
 
     @deliveries.post(DELIVER_ROUTE)
@@ -795,4 +792,4 @@ async def _own_original(own: DeliveredArtifactStore | None, ref: Any) -> bytes |
         raise
 
 
-__all__ = ["DELIVER_BODY_LIMIT", "DELIVER_ROUTE", "mount_access"]
+__all__ = ["DELIVER_ROUTE", "mount_access"]

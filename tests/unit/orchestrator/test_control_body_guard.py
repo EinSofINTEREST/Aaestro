@@ -9,8 +9,9 @@ import structlog
 from aaestro.access.registry import AccessRegistry
 from aaestro.access.store import InMemoryAccessStore
 from aaestro.catalog import Catalog
+from aaestro.core.body_caps import CONTROL_PLANE_BODY_MAX_BYTES
 from aaestro.materials import MAX_FILE_BYTES, MAX_FILES, MAX_PATH_CHARS
-from aaestro.orchestrator.bodies import DEFAULT_BODY_LIMIT, MATERIALS_BODY_LIMIT
+from aaestro.orchestrator.bodies import MATERIALS_BODY_LIMIT
 from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.runstore import InMemoryRunStore
 from tests.fixtures.access import STEWARD, access_workspace
@@ -62,8 +63,12 @@ async def test_unique_keys_still_reach_the_route(api):
 
 
 async def test_body_at_the_limit_passes_and_one_more_byte_is_413(api):
-    at = await api.post(STEER, content=padded(DEFAULT_BODY_LIMIT), headers={**JSON, **AUTH})
-    over = await api.post(STEER, content=padded(DEFAULT_BODY_LIMIT + 1), headers={**JSON, **AUTH})
+    at = await api.post(
+        STEER, content=padded(CONTROL_PLANE_BODY_MAX_BYTES), headers={**JSON, **AUTH}
+    )
+    over = await api.post(
+        STEER, content=padded(CONTROL_PLANE_BODY_MAX_BYTES + 1), headers={**JSON, **AUTH}
+    )
 
     assert at.status_code != 413
     assert over.status_code == 413
@@ -72,7 +77,7 @@ async def test_body_at_the_limit_passes_and_one_more_byte_is_413(api):
 
 async def test_chunked_body_without_content_length_is_capped(api):
     async def chunks():
-        for _ in range(DEFAULT_BODY_LIMIT // 1024 + 2):
+        for _ in range(CONTROL_PLANE_BODY_MAX_BYTES // 1024 + 2):
             yield b"a" * 1024
 
     response = await api.post(STEER, content=chunks(), headers={**JSON, **AUTH})
@@ -81,7 +86,7 @@ async def test_chunked_body_without_content_length_is_capped(api):
 
 
 async def test_without_a_token_a_huge_body_is_401_not_413(api):
-    response = await api.post(STEER, content=padded(DEFAULT_BODY_LIMIT * 2), headers=JSON)
+    response = await api.post(STEER, content=padded(CONTROL_PLANE_BODY_MAX_BYTES * 2), headers=JSON)
 
     assert response.status_code == 401
 
@@ -103,8 +108,8 @@ async def test_enforcer_route_is_guarded_after_its_credential(tmp_path):
     path, headers = "/v1/access/decisions", {**JSON, "authorization": "Bearer e"}
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://cp") as c:
         dup = await c.post(path, content=b'{"a": 1, "a": 2}', headers=headers)
-        big = await c.post(path, content=padded(DEFAULT_BODY_LIMIT + 1), headers=headers)
-        anon = await c.post(path, content=padded(DEFAULT_BODY_LIMIT + 1), headers=JSON)
+        big = await c.post(path, content=padded(CONTROL_PLANE_BODY_MAX_BYTES + 1), headers=headers)
+        anon = await c.post(path, content=padded(CONTROL_PLANE_BODY_MAX_BYTES + 1), headers=JSON)
 
     assert (dup.status_code, big.status_code, anon.status_code) == (400, 413, 401)
 
@@ -160,7 +165,7 @@ async def test_a_duplicate_key_with_an_odd_name_still_answers_valid_json(api, ke
 
 async def test_413_closes_the_connection(api):
     response = await api.post(
-        STEER, content=padded(DEFAULT_BODY_LIMIT + 1), headers={**JSON, **AUTH}
+        STEER, content=padded(CONTROL_PLANE_BODY_MAX_BYTES + 1), headers={**JSON, **AUTH}
     )
 
     assert response.headers["connection"] == "close"
@@ -212,7 +217,7 @@ def _nested(depth: int) -> bytes:
             b'{"SECRETKEY": "SECRET1", "SECRETKEY": "SECRET2"}', 400, "SECRET", id="duplicate"
         ),
         pytest.param(_nested(100_000), 400, "SECRET", id="nested"),
-        pytest.param(b"x" * (DEFAULT_BODY_LIMIT + 1), 413, "xxxx", id="too-large"),
+        pytest.param(b"x" * (CONTROL_PLANE_BODY_MAX_BYTES + 1), 413, "xxxx", id="too-large"),
         pytest.param(
             b'{"text": "SECRET\\xff"}'.replace(b"\\xff", b"\xff"), 400, "SECRET", id="utf8"
         ),

@@ -36,6 +36,7 @@ from aaestro.core.agent import (
     TaskStatus,
     TraceContext,
 )
+from aaestro.core.body_caps import A2A_BODY_MAX_BYTES
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.identifiers import MAX_IDENTIFIER_CHARS, identifier_problem
 from aaestro.protocols.a2a.errors import depth_exceeded, not_allowed, undecidable
@@ -766,11 +767,6 @@ SDK 가 낸 같은 코드 (예: -32602) 도 든다.
 guard 의 거절은 이 코드를 내지 않는다 (``_refused`` · ``_admit`` 은 -32004) — 두 번 세지 않는다.
 """
 
-MAX_BODY_BYTES: Final = 1024 * 1024
-"""A2A 요청 본문 상한 (바이트, #744) — 호출자 확인 **전에** 읽는 본문이라 자격 없는 peer 가
-요청마다 쥘 수 있는 메모리의 상한이기도 하다. 넘으면 다 읽기 전에 -32600 으로 거절한다
-(``malformed``)."""
-
 
 class SdkRefusalCounter:
     """Counts the JSON-RPC errors the SDK answers before the guard sees the request.
@@ -791,12 +787,12 @@ class SdkRefusalCounter:
             await self._app(scope, receive, send)
             return
         declared = dict(scope.get("headers") or []).get(b"content-length", b"").decode("latin-1")
-        if declared_over(declared, MAX_BODY_BYTES):
+        if declared_over(declared, A2A_BODY_MAX_BYTES):
             # 다 읽기 전에 거절한다 — 선언된 길이만으로 충분하다
             await self._too_large(send)
             return
         try:
-            body = await collect_capped(_chunks(receive), MAX_BODY_BYTES)
+            body = await collect_capped(_chunks(receive), A2A_BODY_MAX_BYTES)
         except BodyTooLarge:
             await self._too_large(send)
             return
@@ -945,7 +941,6 @@ def encode_result(result: TaskResult) -> str:
 
 __all__ = [
     "DEFAULT_MAX_DEPTH",
-    "MAX_BODY_BYTES",
     "MAX_IDENTIFIER_CHARS",
     "GuardedExecutor",
     "GuardedRequestHandler",

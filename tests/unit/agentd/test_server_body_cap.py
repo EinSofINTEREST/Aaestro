@@ -7,13 +7,14 @@ import json
 
 import pytest
 
-from aaestro.agentd.server import MAX_BODY_BYTES, AgentRuntime, create_app
+from aaestro.agentd.server import AgentRuntime, create_app
 from aaestro.core.agent import TaskResult
+from aaestro.core.body_caps import AGENTD_BODY_MAX_BYTES
 from aaestro.core.events import DoneEvent
 from tests.fixtures.builders import make_task
 
 TOKEN = "agent-token"
-LIMIT = MAX_BODY_BYTES
+LIMIT = AGENTD_BODY_MAX_BYTES
 ROUTES = ["/v1/invoke", "/v1/stream"]
 
 

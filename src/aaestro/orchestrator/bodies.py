@@ -11,6 +11,7 @@ from fastapi import Request
 from pydantic import BaseModel, ValidationError
 
 from aaestro.body_limit import read_capped
+from aaestro.core.body_caps import CONTROL_PLANE_BODY_MAX_BYTES
 from aaestro.core.errors import (
     AaestroError,
     ErrorCategory,
@@ -20,9 +21,6 @@ from aaestro.core.errors import (
     raise_detached,
 )
 from aaestro.materials import MAX_FILE_BYTES, MAX_FILES, MAX_PATH_CHARS
-
-DEFAULT_BODY_LIMIT = 1024 * 1024
-"""JSON 본문 상한 (바이트) — 재료 업로드 외의 본문은 선언 · 요청이라 1 MiB 면 넉넉하다."""
 
 MATERIALS_BODY_LIMIT = MAX_FILES * (6 * MAX_FILE_BYTES + 12 * MAX_PATH_CHARS) + 1024 * 1024
 """재료 업로드의 상한 — 내용은 UTF-8 바이트 기준이라 JSON 이스케이프 (`\\u00XX`) 가 바이트당 최대 6.
@@ -36,7 +34,7 @@ def _body_limit(request: Request) -> int:
     # 라우트 매칭 뒤에 도는 가드라 매칭된 템플릿으로 가른다 — root_path 접두사에 영향받지 않는다
     route = request.scope.get("route")
     is_materials = request.method == "PUT" and getattr(route, "path", None) == MATERIALS_ROUTE
-    return MATERIALS_BODY_LIMIT if is_materials else DEFAULT_BODY_LIMIT
+    return MATERIALS_BODY_LIMIT if is_materials else CONTROL_PLANE_BODY_MAX_BYTES
 
 
 class _DuplicateKey(Exception):  # noqa: N818 — 파싱을 끊는 내부 신호
@@ -127,4 +125,4 @@ def parsed[T: BaseModel](body: Any, model: type[T]) -> T:
         )
 
 
-__all__ = ["DEFAULT_BODY_LIMIT", "MATERIALS_BODY_LIMIT", "guard_body", "parsed", "then_guard"]
+__all__ = ["MATERIALS_BODY_LIMIT", "guard_body", "parsed", "then_guard"]

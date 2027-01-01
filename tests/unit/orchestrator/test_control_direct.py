@@ -1095,14 +1095,14 @@ async def test_the_cancel_route_ignores_its_body_content(body):
 
 
 async def test_the_cancel_route_keeps_the_body_limit_and_the_token(agent, dispatcher):
-    from aaestro.orchestrator.bodies import DEFAULT_BODY_LIMIT
+    from aaestro.core.body_caps import CONTROL_PLANE_BODY_MAX_BYTES
 
     app = create_app(InMemoryRunStore(), token=CONTROL, direct=dispatcher)
     path = f"/v1/runs/{DIRECT_RUN_PREFIX}never/cancel"
     async with api_for(app) as api:
         unauthenticated = await api.post(path, content=b'{"a": 1, "a": 2}')
     async with api_for(app, CONTROL) as api:
-        oversized = await api.post(path, content=b" " * (DEFAULT_BODY_LIMIT + 1))
+        oversized = await api.post(path, content=b" " * (CONTROL_PLANE_BODY_MAX_BYTES + 1))
 
     assert unauthenticated.status_code == 401
     assert (oversized.status_code, oversized.json()["error"]["code"]) == (413, "VAL_002")

@@ -31,14 +31,15 @@ SOCKET_BUFFER = 32 * 1024
 """커널 버퍼를 작게 고정한다 — 본문이 버퍼에 다 들어가면 읽지 않고 닫아도 413 이 보인다."""
 CREDENTIAL = "cred-researcher"
 SURFACES = ["/anthropic/v1/messages", "/decision/jev/v1/systemone", "/mcp/corp"]
+CAPS = ((providers, "EGRESS_PROVIDER_BODY_MAX_BYTES"), (mcp, "EGRESS_MCP_BODY_MAX_BYTES"))
 # 아래 fixture 가 덮기 전의 선언 값
-DECLARED = (providers.MAX_BODY_BYTES, mcp.MAX_BODY_BYTES)
+DECLARED = tuple(getattr(module, name) for module, name in CAPS)
 
 
 @pytest.fixture(autouse=True)
 def small_limit(monkeypatch):
-    for module in (providers, mcp):
-        monkeypatch.setattr(module, "MAX_BODY_BYTES", LIMIT)
+    for module, name in CAPS:
+        monkeypatch.setattr(module, name, LIMIT)
 
 
 @pytest.fixture
@@ -331,8 +332,8 @@ async def post(url: str, size: int, *, chunked: bool) -> httpx.Response:
 
 @pytest.fixture
 def socket_limit(monkeypatch, small_limit):
-    for module in (providers, mcp):
-        monkeypatch.setattr(module, "MAX_BODY_BYTES", SOCKET_LIMIT)
+    for module, name in CAPS:
+        monkeypatch.setattr(module, name, SOCKET_LIMIT)
 
 
 @pytest.mark.usefixtures("socket_limit")

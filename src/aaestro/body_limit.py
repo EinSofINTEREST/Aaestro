@@ -17,13 +17,6 @@ from starlette.requests import ClientDisconnect
 
 from aaestro.http_errors import FRAMEWORK_BODY_PARSE_DETAIL
 
-EGRESS_PROVIDER_BODY_MAX_BYTES = 16 * 1024 * 1024
-"""이그레스 프록시의 모델 · 결정 provider 중계 본문 상한 (#1243) — 긴 대화 · 첨부를 싣는다.
-
-agentd 가 보내기 전에 같은 값으로 잰다. agentd 이미지에는 ``egress`` 가 없어 여기 둔다."""
-EGRESS_MCP_BODY_MAX_BYTES = 4 * 1024 * 1024
-"""이그레스 프록시의 원격 MCP 본문 상한 (#1243) — agentd Control API 본문 상한과 같은 크기."""
-
 
 def declared_over(declared: str, limit: int) -> bool:
     """``Content-Length`` 가 상한을 넘는가 — 없거나 숫자가 아니면 읽으며 센다."""

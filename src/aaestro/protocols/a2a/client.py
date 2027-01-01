@@ -271,7 +271,10 @@ class A2AClient:
             # 이를 실패로 세면 멀쩡한 peer 가 도달 불가(A2A_002)로 차단된다
             # 단, 종결 상태 없이 끊긴 응답 (details.cutoff) 은 답이 아니라 끊김이라 센다 (#729)
             # 표 발급 실패는 레지스트리 장애라 peer 의 breaker 에 세지 않는다
-            peer_fault = err.code != ErrorCode.A2A_003 or err.details.get("cutoff")
+            # VALIDATION 은 보내기 전 거절 (본문 상한) 이라 peer 에 닿지도 않았다 (#1263)
+            peer_fault = err.category is not ErrorCategory.VALIDATION and (
+                err.code != ErrorCode.A2A_003 or err.details.get("cutoff")
+            )
             if peer_fault and not (ticket_failures and ticket_failures[-1] is err):
                 breaker.record_failure()
             log.error(

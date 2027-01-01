@@ -24,7 +24,8 @@ from aaestro.artifacts.delivery import DeliveredArtifactStore, delivered_store
 from aaestro.artifacts.scope import DELIVERED_SCOPE
 from aaestro.catalog import Catalog
 from aaestro.core.agent import DELIVERED_KEYS, TRUNCATED_KEYS
-from aaestro.orchestrator.access_api import DELIVER_BODY_LIMIT, DELIVER_ROUTE
+from aaestro.core.body_caps import DELIVER_BODY_MAX_BYTES
+from aaestro.orchestrator.access_api import DELIVER_ROUTE
 from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.runstore import InMemoryRunStore
 from aaestro.protocols.a2a.server import _config
@@ -256,9 +257,7 @@ async def test_identifiers_are_checked_and_not_echoed(api, registry, field):
     assert "evil" not in answered.text
 
 
-async def test_the_body_cap_is_4_mib_and_matches_agentd(api, registry):
-    from aaestro.agentd.server import MAX_BODY_BYTES
-
+async def test_the_body_cap_is_4_mib(api, registry):
     callee, ticket = call(registry, PLAIN)
     # 1 MiB (control plane 기본 상한) 를 넘어도 이 라우트는 받는다
     fits = await api.post(
@@ -268,11 +267,11 @@ async def test_the_body_cap_is_4_mib_and_matches_agentd(api, registry):
     )
     over = await api.post(
         DELIVER_ROUTE,
-        content=b'{"output": "' + b"x" * DELIVER_BODY_LIMIT + b'"}',
+        content=b'{"output": "' + b"x" * DELIVER_BODY_MAX_BYTES + b'"}',
         headers=bearer(callee) | {"Content-Type": "application/json"},
     )
 
-    assert DELIVER_BODY_LIMIT == MAX_BODY_BYTES
+    assert DELIVER_BODY_MAX_BYTES == 4 * 1024 * 1024
     assert fits.status_code == 200, fits.text[:200]
     assert over.status_code == 413
     assert over.json()["error"]["code"] == "VAL_002"

@@ -5,8 +5,9 @@ from __future__ import annotations
 import httpx
 import pytest
 
+from aaestro.core.body_caps import MEMORY_BODY_MAX_BYTES
 from aaestro.memory.client import HttpMemoryAccess
-from aaestro.memory.http import MAX_BODY_BYTES, TokenRegistry, create_app
+from aaestro.memory.http import TokenRegistry, create_app
 from aaestro.memory.index import IndexRegistry
 from aaestro.memory.recall import Recall
 from aaestro.memory.service import MemoryService, build_token
@@ -15,7 +16,7 @@ from tests.fixtures.keys import RESEARCHER as RESEARCHER_KEY
 from tests.unit.memory.test_admin import OPERATOR, _stack
 
 CHUNK = b"x" * 65536
-TOTAL_CHUNKS = (MAX_BODY_BYTES // len(CHUNK)) * 4
+TOTAL_CHUNKS = (MEMORY_BODY_MAX_BYTES // len(CHUNK)) * 4
 
 # 본문을 받는 라우트 전부 — 에이전트 라우트 (AdmitFirstRoute) 와 운영자 라우트 (OperatorFirstRoute)
 AGENT_ROUTES = [
@@ -50,7 +51,7 @@ def _headers(access, route: str) -> dict[str, str]:
 @pytest.mark.parametrize(("method", "route"), AGENT_ROUTES + OPERATOR_ROUTES)
 async def test_declared_oversize_body_is_413_val_002(served, method, route):
     response = await served.client.request(
-        method, route, content=b"x" * (MAX_BODY_BYTES + 1), headers=_headers(served, route)
+        method, route, content=b"x" * (MEMORY_BODY_MAX_BYTES + 1), headers=_headers(served, route)
     )
 
     assert response.status_code == 413
@@ -81,7 +82,7 @@ async def test_oversize_body_without_credential_is_401_first(served, method, rou
     response = await served.client.request(
         method,
         route,
-        content=b"x" * (MAX_BODY_BYTES + 1),
+        content=b"x" * (MEMORY_BODY_MAX_BYTES + 1),
         headers={"authorization": "Bearer wrong"},
     )
 
@@ -99,7 +100,7 @@ async def test_a_body_under_the_cap_still_works(served):
 
 
 @pytest.mark.parametrize(
-    "body", [b"x" * (MAX_BODY_BYTES + 1), b"\xff\xfe{}"], ids=["oversize", "bad_utf8"]
+    "body", [b"x" * (MEMORY_BODY_MAX_BYTES + 1), b"\xff\xfe{}"], ids=["oversize", "bad_utf8"]
 )
 async def test_a_refused_body_is_audited_like_a_malformed_one(body):
     store = SqliteMemoryStore()
@@ -131,7 +132,7 @@ async def test_a_refused_body_is_audited_like_a_malformed_one(body):
 
 
 @pytest.mark.parametrize(
-    "body", [b"x" * (MAX_BODY_BYTES + 1), b"\xff\xfe{}"], ids=["oversize", "bad_utf8"]
+    "body", [b"x" * (MEMORY_BODY_MAX_BYTES + 1), b"\xff\xfe{}"], ids=["oversize", "bad_utf8"]
 )
 async def test_a_refused_body_on_a_route_outside_the_op_vocabulary_is_not_audited(body):
     store = SqliteMemoryStore()
@@ -153,7 +154,7 @@ async def test_a_refused_body_on_a_route_outside_the_op_vocabulary_is_not_audite
         )
 
         assert (response.status_code, len(service.audit_log) - before) == (
-            413 if len(body) > MAX_BODY_BYTES else response.status_code,
+            413 if len(body) > MEMORY_BODY_MAX_BYTES else response.status_code,
             0,
         )
     finally:
