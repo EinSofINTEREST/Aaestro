@@ -1032,10 +1032,11 @@ only if no other live deployment declares that agent. A container whose labels c
 not removed either: the deployment stays `lost` and the next teardown looks again. The teardown of a `lost`
 deployment, damaged record or not, does not rely on the recorded agent names alone: it adds the agents the
 control plane still holds for that deployment (containers it failed to remove, starts still being cleaned up,
-sidecar shares) and those of the containers labeled `aaestro.deployment=<id>`, and looks at both again at the end.
+sidecar shares), those of the containers labeled `aaestro.deployment=<id>` and those in the readable `container_names` rows.
 Agents found this way are written to the record before anything is removed, so a teardown cut short still leaves their
-names for the next one; if that write fails, nothing is removed and the request fails with `STOR_003`.
-Whatever is left is named in `error` (`agent containers not removed: <agents>`). When an undamaged record's
+names for the next one. If the names cannot be read or written, only the deployment's identities are revoked: nothing is
+removed, the deployment stays `lost` and the request fails with `STOR_003`. At the end the teardown looks at the held agents
+and the labels again; whatever is left is added to the record and named in `error` (`agent containers not removed: <agents>`). When an undamaged record's
 containers or labels cannot be read at the end, or one has no `aaestro.agent` label, the teardown still removes what
 it knows and the deployment stays `lost`; if nothing else is known to be left, `error` is
 `deployment containers could not be listed`. Remove a container without that label by hand, then tear down again. The MCP sidecars

@@ -1650,7 +1650,7 @@ class DeploymentManager:
             await asyncio.wait({starting})
         # 되감기가 적은 FAILED · LOST 를 해체의 결과가 덮는다 — 이름은 그 기록에서 읽는다
         record = await self.fetch(deployment_id)
-        unnamed: set[str] = set()
+        found: set[str] = set()
         if starting is None and record.status in (
             DeploymentStatus.STOPPED,
             DeploymentStatus.FAILED,
@@ -1660,27 +1660,29 @@ class DeploymentManager:
             await _settle(self.store.drop_names, deployment_id)
             return record
         if record.status == DeploymentStatus.LOST:
-            # 기록의 이름이 모자랄 수 있다 — 손상됐거나, 앞선 해체가 이름을 다 모르고 새로 썼다.
-            # 합친 이름을 기록에 싣는다 — 일부가 남아 LOST 로 새로 써도 다음 해체가 찾는다 (#1261)
+            # 기록의 이름이 모자랄 수 있다 — 손상됐거나, 앞선 해체가 이름을 다 모르고 새로 썼다
+            # (#1261)
             found = self.launcher.agents_held(deployment_id)
             try:
                 found |= await self._labeled_names(deployment_id)
             except AaestroError:
                 if record.unreadable:
                     raise  # 무엇을 띄웠는지 모른다 — 아니면 `_stop` 이 끝에 다시 묻는다
-            unnamed = found - {*record.declared, *(a.name for a in record.agents)}
-            record = replace(
-                record, declared=tuple(dict.fromkeys([*record.declared, *sorted(found)]))
-            )
         # 기동 도중 끊긴 배포는 agents 가 비어 있다 — 선언된 이름이 컨테이너를 찾는 유일한 단서다
-        names = list(dict.fromkeys([*record.declared, *(a.name for a in record.agents)]))
-        await self._repair_names(record, names)
-        if unnamed:
-            # 지우기 **전에** 적는다 — 컨테이너만 지우고 끊기면 라벨도 없어 다음 해체가 그
-            # 에이전트의 네트워크를 찾지 못한다 (#1283)
+        known = [*record.declared, *(a.name for a in record.agents)]
+        await self._repair_names(record, list(dict.fromkeys([*known, *sorted(found)])))
+        if record.status == DeploymentStatus.LOST:
+            # 여기서 올라가도 강제 지점은 닫는다
             self._revoke_identities(deployment_id)
-            await _settle(self._put, replace(record, updated_at=_now()))
-        return await self._stop(record, names)
+            # 컨테이너가 없으면 이름 표의 행이 에이전트를 아는 마지막 단서다 — 해체가 끝나면
+            # 지워지므로 지금 읽는다. 손상된 행은 위에서 빠졌다 (#1283)
+            found |= {row.agent for row in await _settle(self.store.names_of, deployment_id)}
+            record = _with_names(record, found)
+            if found - set(known):
+                # 지우기 **전에** 적는다 — 컨테이너만 지우고 끊기면 라벨도 없어 다음 해체가 그
+                # 에이전트의 네트워크를 찾지 못한다 (#1283)
+                await _settle(self._put, replace(record, updated_at=_now()))
+        return await self._stop(record, list(dict.fromkeys([*known, *sorted(found)])))
 
     async def _labeled_names(self, deployment_id: str) -> set[str]:
         """이 배포의 라벨을 단 컨테이너의 에이전트 — 기록이 빠뜨린 이름을 찾는다 (#1261).
@@ -1722,9 +1724,9 @@ class DeploymentManager:
                 return
         except AaestroError as err:
             if err.details.get("kind") != "row":
-                if not record.unreadable:
+                if record.status != DeploymentStatus.LOST:
                     return  # 쿼리 실패는 이름을 쓰는 뒤의 단계가 각자의 닫는 쪽으로 처리한다
-                # 누락된 행을 채우지 않고 지나가면 다음 해체가 에이전트를 읽을 곳이 없다
+                # 기록의 이름이 모자랄 수 있는데 표를 모른 채 지우면 행만 아는 네트워크를 남긴다
                 self._revoke_identities(deployment_id)
                 raise
         keys = [
@@ -1791,6 +1793,8 @@ class DeploymentManager:
             except AaestroError:
                 unlisted = True  # 남았을 수 있다 — 다음 해체가 다시 본다
             left = list(dict.fromkeys([*left, *sorted(held)]))
+            # 사유에만 적으면 운영자가 그 컨테이너를 직접 지운 뒤의 해체가 네트워크를 모른다 (#1283)
+            record = _with_names(record, held)
         touched: list[DeploymentRecord] = []
         if left or unlisted:
             reason = (
@@ -3632,6 +3636,11 @@ class DeploymentManager:
 
     def _bind_log(self, record: DeploymentRecord) -> Any:
         return log.bind(deployment_id=record.deployment_id, graph=record.graph)
+
+
+def _with_names(record: DeploymentRecord, names: set[str]) -> DeploymentRecord:
+    """찾은 에이전트를 ``declared`` 에 더한 기록 — LOST 로 남으면 다음 해체가 그 이름을 쓴다."""
+    return replace(record, declared=tuple(dict.fromkeys([*record.declared, *sorted(names)])))
 
 
 def _label_int(value: str | None) -> int | None:
