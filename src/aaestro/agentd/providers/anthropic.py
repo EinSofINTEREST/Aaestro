@@ -31,10 +31,13 @@ from aaestro.core.errors import (
     ErrorCode,
     raise_detached,
     require_encodable,
+    require_within,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+
+    import httpx2
 
     from aaestro.core.manifest import ModelConfig
 
@@ -97,6 +100,25 @@ def _is_context_overflow(err: anthropic.BadRequestError) -> bool:
     return any(phrase in text for phrase in _OVERFLOW_PHRASES)
 
 
+class _CappedAnthropic(anthropic.AsyncAnthropic):
+    """본문이 상한을 넘는 요청을 보내지 않는 SDK 클라이언트."""
+
+    def __init__(self, *, agent: str, max_body_bytes: int) -> None:
+        # provider SDK 재시도와 중복되면 backoff 가 곱해진다 (05 Retry Layering)
+        super().__init__(max_retries=0)
+        self._agent = agent
+        self._max_body_bytes = max_body_bytes
+
+    async def _prepare_request(self, request: httpx2.Request) -> None:
+        # 본문은 SDK 가 만든다 — 밖에서 다시 직렬화하면 실제 크기와 어긋난다
+        require_within(
+            len(request.content),
+            self._max_body_bytes,
+            message="model request is too large",
+            agent=self._agent,
+        )
+
+
 @dataclass
 class AnthropicModel:
     """The ``Model`` implementation backed by the Anthropic SDK.
@@ -108,11 +130,17 @@ class AnthropicModel:
     config: ModelConfig
     agent: str
     client: Any = None
+    max_body_bytes: int | None = None
+    """이그레스 프록시의 본문 상한 — 프록시를 거치지 않으면 None (제한 없음)."""
 
     def __post_init__(self) -> None:
-        if self.client is None:
+        if self.client is not None:
+            return
+        if self.max_body_bytes is None:
             # provider SDK 재시도와 중복되면 backoff 가 곱해진다 (05 Retry Layering)
             self.client = anthropic.AsyncAnthropic(max_retries=0)
+        else:
+            self.client = _CappedAnthropic(agent=self.agent, max_body_bytes=self.max_body_bytes)
 
     async def run(
         self, system: str, messages: Sequence[Message], tools: Sequence[Any]
@@ -141,8 +169,9 @@ class AnthropicModel:
                 context exceeded, MODEL/``LLM_003`` provider server error (5xx),
                 TIMEOUT/``NET_002`` request timed out, NETWORK/``NET_001``
                 connection failed, MODEL/``LLM_004`` if the response cannot be
-                interpreted, FORBIDDEN/``ACC_001`` · NETWORK/``ACC_002`` if the egress
-                proxy refused the call (``egress_refusal``).
+                interpreted, VALIDATION/``VAL_002`` if the request cannot be encoded or
+                exceeds ``max_body_bytes``, FORBIDDEN/``ACC_001`` · NETWORK/``ACC_002``
+                if the egress proxy refused the call (``egress_refusal``).
             anthropic.APIStatusError: Configuration errors (unknown model,
                 invalid arguments) propagate unchanged — 프레임워크가 고칠 수
                 있는 실패가 아닙니다.

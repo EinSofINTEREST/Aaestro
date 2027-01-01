@@ -28,7 +28,13 @@ from aaestro.agentd.executor import (
 )
 from aaestro.agentd.providers.egress_refusal import egress_refusal
 from aaestro.core.agent import ModelUsage
-from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, require_encodable
+from aaestro.core.errors import (
+    AaestroError,
+    ErrorCategory,
+    ErrorCode,
+    require_encodable,
+    require_within,
+)
 from aaestro.core.markers import TOOL_ERROR_MARK
 
 if TYPE_CHECKING:
@@ -166,6 +172,7 @@ class OpenAICompatModel:
         base_url: API base URL up to, not including, ``/v1``.
         credential: Bearer value — the agent identity behind the egress proxy.
         client: Injected HTTP client; one is created when omitted.
+        max_body_bytes: The egress proxy's body cap — None when calls do not pass the proxy.
     """
 
     config: ModelConfig
@@ -173,6 +180,7 @@ class OpenAICompatModel:
     base_url: str
     credential: str
     client: httpx.AsyncClient | None = None
+    max_body_bytes: int | None = None
 
     def __post_init__(self) -> None:
         if self.config.effort is not None:
@@ -218,8 +226,9 @@ class OpenAICompatModel:
                 context exceeded, MODEL/``LLM_003`` provider server error (5xx),
                 TIMEOUT/``NET_002`` request timed out, NETWORK/``NET_001``
                 connection failed, MODEL/``LLM_004`` if the response cannot be
-                interpreted, FORBIDDEN/``ACC_001`` · NETWORK/``ACC_002`` if the egress
-                proxy refused the call (``egress_refusal``).
+                interpreted, VALIDATION/``VAL_002`` if the request cannot be encoded or
+                exceeds ``max_body_bytes``, FORBIDDEN/``ACC_001`` · NETWORK/``ACC_002``
+                if the egress proxy refused the call (``egress_refusal``).
             httpx.HTTPStatusError: Configuration errors (bad credentials, unknown
                 model, invalid arguments) propagate unchanged — 프레임워크가 고칠 수
                 있는 실패가 아닙니다.
@@ -249,12 +258,21 @@ class OpenAICompatModel:
 
     async def _send(self, request: dict[str, Any]) -> httpx.Response:
         assert self.client is not None  # noqa: S101 — __post_init__ 이 채운다
-        try:
-            return await self.client.post(
-                f"{self.base_url.rstrip('/')}/{CHAT_COMPLETIONS_PATH}",
-                json=request,
-                headers={"authorization": f"Bearer {self.credential}"},
+        outgoing = self.client.build_request(
+            "POST",
+            f"{self.base_url.rstrip('/')}/{CHAT_COMPLETIONS_PATH}",
+            json=request,
+            headers={"authorization": f"Bearer {self.credential}"},
+        )
+        if self.max_body_bytes is not None:
+            require_within(
+                len(outgoing.content),
+                self.max_body_bytes,
+                message="model request is too large",
+                agent=self.agent,
             )
+        try:
+            return await self.client.send(outgoing)
         # TimeoutException 은 TransportError 의 하위 클래스라 먼저 잡는다
         except httpx.TimeoutException as err:
             raise _model_error(

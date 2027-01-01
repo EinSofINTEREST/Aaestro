@@ -608,7 +608,8 @@ async def execute(self, task: TaskRequest) -> TaskResult:
    대화 컴팩션 단계가 반영됐을 때는 compaction 이벤트 (Loop Rules 12)
 6. **Model Failover**: 모델 호출의 재시도가 소진되면 `spec.model.fallbacks` 중 실패 부류가
    `on` 에 든 다음 모델로 같은 턴을 보낸다 — 전환 주체는 agentd (05 Retry Layering).
-   circuit open 인 모델은 건너뛴다
+   circuit open 인 모델은 건너뛴다. 프록시의 본문 상한을 넘는 모델 요청은 보내기 전에 `VAL_002` 로 태스크가
+   실패하고 재시도 · fallback 하지 않는다 ([03](03-protocol-integration.md) Egress, #1243)
 7. **System Prefix**: 모델 호출의 시스템 자리는 프레임워크의 고정 경계 지시가 promptset `system`
    렌더보다 먼저 온다 ([04](04-module-system.md) Promptset Rules 6) — 매 턴 같은 문자열이다
 8. **Tool Failure Is a Result**: tool 호출의 실패 (skill 예외 `SKILL_001`, MCP `MCP_00x`, tool

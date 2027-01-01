@@ -401,12 +401,23 @@ def build_tool_registry(
     return registry
 
 
+def _provider_body_cap(environ: Mapping[str, str]) -> int | None:
+    """이그레스 프록시의 모델 본문 상한 — 프록시가 없는 배포면 None."""
+    from aaestro.body_limit import EGRESS_PROVIDER_BODY_MAX_BYTES
+    from aaestro.protocols.mcp.transport import MCP_PROXY_URL_ENV
+
+    # runtime 이 프록시 배포에만 넣는 배선 — base URL 은 직접 접속 배포도 쓰므로 신호가 못 된다
+    return EGRESS_PROVIDER_BODY_MAX_BYTES if environ.get(MCP_PROXY_URL_ENV) else None
+
+
 def _anthropic_adapter(config: ModelConfig, agent: str, environ: Mapping[str, str]) -> Model:
     """Anthropic 어댑터 — base URL 과 키는 SDK 가 env 에서 직접 읽는다."""
     # 쓰는 provider 의 것만 올린다 — SDK import 가 기동 경로 전체에 얹히지 않게
     from aaestro.agentd.providers.anthropic import AnthropicModel
 
-    return AnthropicModel(config=config, agent=agent)
+    # 구독 자격 에이전트는 프록시 배포여도 base URL 이 없다 — 프록시가 종단하지 않는다
+    cap = _provider_body_cap(environ) if environ.get("ANTHROPIC_BASE_URL") else None
+    return AnthropicModel(config=config, agent=agent, max_body_bytes=cap)
 
 
 def _openai_compat_adapter(config: ModelConfig, agent: str, environ: Mapping[str, str]) -> Model:
@@ -431,7 +442,13 @@ def _openai_compat_adapter(config: ModelConfig, agent: str, environ: Mapping[str
             agent=agent,
             details={"provider": config.provider, "settings": missing},
         )
-    return OpenAICompatModel(config=config, agent=agent, base_url=base_url, credential=credential)
+    return OpenAICompatModel(
+        config=config,
+        agent=agent,
+        base_url=base_url,
+        credential=credential,
+        max_body_bytes=_provider_body_cap(environ),
+    )
 
 
 MODEL_ADAPTERS: Final[Mapping[str, Callable[[ModelConfig, str, Mapping[str, str]], Model]]] = (

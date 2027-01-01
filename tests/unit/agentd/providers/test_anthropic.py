@@ -410,10 +410,13 @@ async def test_timeout_is_retryable_timeout_net_002():
 # --- 재시도 계층 --------------------------------------------------------------
 
 
-def test_sdk_retries_are_disabled():
+@pytest.mark.parametrize("max_body_bytes", [None, 1024], ids=["direct", "via-proxy"])
+def test_sdk_retries_are_disabled(max_body_bytes):
     """provider 도 재시도하면 backoff 가 곱해져 rate limit 을 더 오래 문다."""
     provider = AnthropicModel(
-        config=ModelConfig(provider="anthropic", name=MODEL), agent="researcher"
+        config=ModelConfig(provider="anthropic", name=MODEL),
+        agent="researcher",
+        max_body_bytes=max_body_bytes,
     )
 
     assert provider.client.max_retries == 0

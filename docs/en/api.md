@@ -2822,11 +2822,31 @@ envelope of [Errors](#errors) and carries a code. The header goes only with the 
 |---|---|---|
 | `ACC_001` | `403`; `401` (provider listener, remote MCP), `407` (CONNECT) | refused by decision or policy; missing or refused identity |
 | `ACC_002` | `503` | no decision — the registry is unreachable |
-| `VAL_002` | `400`, `405`, `431` | malformed request, wrong method, headers too large |
+| `VAL_002` | `400`, `405`, `413`, `431` | malformed request or one cut off while its body was read, wrong method, body over the cap (below), headers too large |
 | `NF_001` | `404` | unknown provider, remote MCP server or MCP session |
 | `NET_001` | `502` (retryable) | a CONNECT destination, remote MCP server or plain-`http` provider does not resolve; a destination, provider or remote MCP server cannot be connected to |
 | `CFG_001` | `502` | plain `http` refused; the remote MCP server echoed the proxy's credential |
 | `CFG_002` | `502` | the declared MCP credential is not provided to the proxy |
+
+Request bodies are capped (#1243): 16 MiB for model and decision provider calls and 4 MiB for remote
+MCP servers. There is no setting; a body of exactly the cap is accepted. The cap is checked after the
+caller is identified — on the provider listener, after the decision too — so a request without an
+identity gets the same `401` whatever its body. A larger body is read and discarded without being kept
+in memory, then answered `413` with `VAL_002` and `connection: close`, without the
+`x-aaestro-egress-error-code` header. Discarding is bounded: up to twice the cap received in total, and
+5 seconds from when discarding starts. Past either bound the proxy stops reading and closes, so the
+client may see a dropped connection instead of the `413`; a declared `Content-Length` above twice the
+cap is refused without reading a byte. A request cut off while its body was being received is `400`
+`VAL_002`. CONNECT tunnels are not affected: the proxy does not interpret what goes through them.
+
+In a deployment that goes through the proxy, the agent measures model requests (`anthropic`,
+`openai-compat`) and remote MCP `tools/call` requests against the same caps and does not send one that
+is over: it is `VAL_002` with `details` `kind: too_large`, `size_bytes` and `limit` (no values), and
+moves neither retries, the model fallback nor a circuit breaker. An oversized model request fails the
+task; an oversized MCP call is a tool failure returned to the model. Deployments without the proxy,
+stdio MCP servers and the direct model calls of subscription-credential agents are not measured. The MCP measurement can be a few hundred bytes short of what is
+sent; the proxy's `413` covers that gap. Decision provider requests are bounded by the state and
+question limits and are not measured by the agent.
 
 Upgrading: the control plane and the web UI ship in one image and change together (reload pages that
 were already open). The egress proxy and agentd images can be upgraded in either order — agentd reads

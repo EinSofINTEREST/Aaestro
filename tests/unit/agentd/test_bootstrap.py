@@ -462,6 +462,32 @@ def test_model_factory_openai_compat_without_settings_raises_cfg_001(environ, mi
     assert "cred" not in str(error.details)
 
 
+PROXY = {"AAESTRO_MCP_PROXY_URL": "http://egress:8081/mcp"}
+ANTHROPIC_PROXY = {"ANTHROPIC_BASE_URL": "http://egress:8081/anthropic"}
+
+
+@pytest.mark.parametrize(
+    ("provider", "environ", "limit"),
+    [
+        ("openai-compat", {**COMPAT_ENV, **PROXY}, 16 * 1024 * 1024),
+        ("openai-compat", COMPAT_ENV, None),
+        ("anthropic", {**ANTHROPIC_PROXY, **PROXY}, 16 * 1024 * 1024),
+        ("anthropic", ANTHROPIC_PROXY, None),
+        # 구독 자격 에이전트 — 프록시 배포지만 모델 요청은 프록시가 종단하지 않는다
+        ("anthropic", PROXY, None),
+    ],
+)
+def test_model_factory_caps_the_request_only_when_the_proxy_terminates_it(
+    monkeypatch, provider, environ, limit
+):
+    """배선이 빠지면 프록시가 413 으로 끊을 요청을 그대로 보낸다 (#1243)."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-not-a-key")
+
+    model = model_factory("researcher", environ)(ModelConfig(provider=provider, name="m"))
+
+    assert model.max_body_bytes == limit
+
+
 @pytest.mark.parametrize("provider", ["openai", "OpenAI-Compat", "anthropic ", ""])
 def test_model_factory_unknown_provider_raises_cfg_001_instead_of_a_default(provider):
     """모르는 provider 가 조용히 anthropic 으로 떨어지면 다른 모델이 답한다."""

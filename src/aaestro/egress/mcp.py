@@ -43,9 +43,11 @@ from aaestro.access.model import (
     ask_summary_of,
     target_is_valid,
 )
+from aaestro.body_limit import EGRESS_MCP_BODY_MAX_BYTES
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.manifest import McpTransport, sidecar_host, sidecar_url
 from aaestro.core.tools import MCP_TASK_HEADER, decode_task_claim
+from aaestro.egress.body import read_or_drain
 from aaestro.egress.connect import (
     UNKNOWN_IDENTITY,
     EgressMode,
@@ -78,6 +80,8 @@ CLIENT_GONE: Refusal = refusal(
 DENIED_RPC_CODE = -32001
 """JSON-RPC 서버 정의 에러 대역 — 도구 판정 거부. 메시지에 aaestro 코드를 싣는다."""
 
+MAX_BODY_BYTES = EGRESS_MCP_BODY_MAX_BYTES
+"""요청 본문 상한 — 도구 인자는 agentd Control API 본문 상한과 같은 크기면 된다."""
 UPSTREAM_TIMEOUT = httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0)
 """읽기는 끝을 두지 않는다 — MCP 의 서버 알림 스트림(GET)은 세션 내내 열려 있다."""
 
@@ -316,7 +320,7 @@ class McpTermination:
             return _http_error(
                 refusal(404, ErrorCode.NF_001, "no such remote mcp server declared for this agent")
             )
-        body = await request.body()
+        body = await read_or_drain(request, MAX_BODY_BYTES)
         # 본문 형식은 레지스트리에 묻기 전에 전부 본다 — 틀린 요청은 판정을 만들지 않는다 (#790)
         calls = self._tool_calls(agent, server, body)
         if isinstance(calls, Response):
