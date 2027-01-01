@@ -89,6 +89,11 @@ DEFAULT_ROOT = "/app"
 """관측 설정 — 컨테이너 안이라 env 로 받는다 (01 Multi-Environment Support)."""
 log = structlog.get_logger(__name__)
 
+# 회상 질의는 태스크 입력 전체라 Memory Service 의 본문 상한을 넘을 수 있다 (#1269).
+# 질의는 나누지 않고 통째로 임베딩된다 — 글자당 토큰이 많은 글도 임베딩 입력 상한
+# (약 8k 토큰) 안에 들게 한다
+RECALL_QUERY_MAX_CHARS = 2000
+
 
 def load_manifest(path: Path) -> AgentManifest:
     """Load and validate the agent manifest.
@@ -655,6 +660,15 @@ def _task_recall(
         # run 은 태스크마다 다르다 — 클라이언트에 두면 동시 태스크끼리 섞인다 (#610).
         # A2A 태스크는 레지스트리가 호출자의 run 참여를 확인했을 때만 run 을 싣는다 (#765)
         query = json.dumps(task.input, ensure_ascii=False)
+        if len(query) > RECALL_QUERY_MAX_CHARS:
+            log.warning(
+                "recall query truncated",
+                agent=manifest.name,
+                task_id=task.task_id,
+                original_chars=len(query),
+                limit=RECALL_QUERY_MAX_CHARS,
+            )
+            query = query[:RECALL_QUERY_MAX_CHARS]
         run_id = task.memory_run_id
         if refine is None:
             context = str(await recall_for_task(query, policy=policy, run_id=run_id))

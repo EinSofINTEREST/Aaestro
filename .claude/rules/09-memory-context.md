@@ -420,7 +420,9 @@ agentd 가 태스크 프롬프트를 구성할 때:
 지시가 그 자리를 가리킨다, #446).
 
 1. **Auto-recall**: 태스크 진입 시 task input 기반 1회 자동 검색 — memoryset 의
-   `recall` 설정 (k, min_score, budget_tokens) 적용
+   `recall` 설정 (k, min_score, budget_tokens) 적용. 검색 질의는 태스크 입력의 JSON 이고 앞 2000자
+   (`RECALL_QUERY_MAX_CHARS`) 까지만 쓴다 — 큰 입력이 Memory Service 의 본문 상한을 넘어 태스크를 실패시키지
+   않게 (#1269). 자르면 WARN `recall query truncated` (`original_chars` · `limit`, 질의 내용은 싣지 않는다)
    - **회상 필터** (선택, manifest `spec.decision.recall_filter`): 검색 상위 k 를 결정 모델에
      "이 기억이 지금 태스크에 직접 쓸모가 있는가"(predicate) 로 **한 요청에** 묻고, `reject`
      는 뺀다. `uncertain` 은 `keep`(기본) — 검색 점수가 이미 통과시킨 것을 결정 모델이
