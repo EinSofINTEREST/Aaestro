@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import ssl
 from pathlib import Path
 from typing import Annotated
 
@@ -26,7 +27,7 @@ from aaestro.access.client import DEPLOYMENT_UNREPORTED, AskOutcome, DecisionSou
 from aaestro.access.model import MAX_CREDENTIAL_CHARS, MAX_TARGET_CHARS, AskStatus
 from aaestro.catalog import Catalog
 from aaestro.egress.connect import EgressMode
-from aaestro.egress.mcp import McpTermination, McpUpstreams
+from aaestro.egress.mcp import McpTermination, McpUpstreams, failure_fields
 from aaestro.egress.providers import create_provider_app
 from aaestro.egress.redact import REDACTED
 from tests.fixtures.keys import RESEARCHER, WRITER
@@ -1253,6 +1254,92 @@ async def test_a_broken_mcp_stream_still_closes_the_upstream_response(tmp_path, 
         await asyncio.wait_for(call_through_break(client, post), 5)
 
     assert stream.closed, "upstream 응답이 닫히지 않았다"
+
+
+@pytest.mark.parametrize(
+    "location", ["http://evil.example:leaked/", "leaked:path", "http://xn--a.com/leaked"]
+)
+async def test_an_unparsable_location_is_a_502_logged_without_the_value(tmp_path, location):
+    """httpx 는 리다이렉트를 따르지 않아도 ``location`` 을 풀고 예외에 값을 싣는다 (#1285)."""
+    http = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(302, headers={"location": location})
+        )
+    )
+    target = termination(tmp_path, Identities(), Server(), http=http)
+    with structlog.testing.capture_logs() as logs:
+        async with client_for(target) as client:
+            response = await post(client)
+
+    assert "leaked" not in str(logs) + response.text
+    assert response.status_code == 502
+    (unreachable,) = [e for e in logs if e["event"] == "mcp upstream unreachable"]
+    assert unreachable["cause"] in ("RemoteProtocolError", "InvalidURL", "InvalidCodepoint")
+    assert unreachable["error_code"] == "NET_001"
+    assert unreachable["target"] == "mcp.corp.example"
+    assert "exc_info" not in unreachable
+
+
+def refused_connection(request: httpx.Request) -> httpx.Response:
+    """httpx 의 연결 실패처럼 사슬 끝에 진짜 원인이 있다 — 문자열마다 받은 값이 들었다고 본다."""
+    try:
+        try:
+            raise ConnectionRefusedError(111, "leaked")
+        except OSError as err:
+            raise OSError("leaked") from err
+    except OSError:
+        raise httpx.ConnectError("leaked")  # noqa: B904 — __context__ 로만 이어진 고리
+
+
+async def test_an_unreachable_server_is_logged_with_its_root_cause_but_no_text(tmp_path):
+    http = httpx.AsyncClient(transport=httpx.MockTransport(refused_connection))
+    target = termination(tmp_path, Identities(), Server(), http=http)
+    with structlog.testing.capture_logs() as logs:
+        async with client_for(target) as client:
+            response = await post(client)
+
+    assert response.status_code == 502
+    (unreachable,) = [e for e in logs if e["event"] == "mcp upstream unreachable"]
+    assert unreachable["cause"] == "ConnectError"
+    assert unreachable["root_cause"] == "ConnectionRefusedError"
+    assert unreachable["errno"] == 111
+    assert unreachable["error_code"] == "NET_001"
+    assert "leaked" not in str(logs)
+
+
+def test_a_multi_address_failure_is_logged_by_its_first_refusal():
+    """주소가 둘 이상이면 anyio 가 실패를 묶는다 — 묶음 이름은 원인이 아니다 (#1285)."""
+    err, attempts = httpx.ConnectError("x"), OSError("all attempts failed")
+    refused = [ConnectionRefusedError(111, "::1"), ConnectionRefusedError(111, "127.0.0.1")]
+    err.__cause__, attempts.__cause__ = attempts, ExceptionGroup("attempts", refused)
+
+    assert failure_fields(err) == {
+        "cause": "ConnectError",
+        "root_cause": "ConnectionRefusedError",
+        "errno": 111,
+    }
+
+
+def test_a_tls_failure_is_logged_without_its_ssl_code_as_an_errno():
+    """SSL 코드는 OS errno 가 아니다 — 2 를 실으면 ENOENT 로 읽힌다 (#1285)."""
+    err = httpx.ConnectError("x")
+    err.__cause__ = ssl.SSLWantReadError(2, "want read")
+
+    assert failure_fields(err) == {"cause": "ConnectError", "root_cause": "SSLWantReadError"}
+
+
+async def test_a_cyclic_cause_chain_still_ends(tmp_path):
+    def fail(request: httpx.Request) -> httpx.Response:
+        outer, inner = httpx.ConnectError("outer"), OSError("inner")
+        outer.__cause__, inner.__cause__ = inner, outer
+        raise outer
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(fail))
+    target = termination(tmp_path, Identities(), Server(), http=http)
+    async with client_for(target) as client:
+        response = await post(client)
+
+    assert response.status_code == 502
 
 
 async def test_a_remote_mcp_server_that_breaks_mid_stream_is_logged_by_its_name(tmp_path):

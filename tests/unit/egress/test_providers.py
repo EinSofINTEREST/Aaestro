@@ -908,6 +908,71 @@ async def test_a_broken_stream_still_closes_the_upstream_response(path):
     assert stream.closed, "upstream 응답이 닫히지 않았다"
 
 
+async def call_logged(handler) -> tuple[httpx.Response, dict, str]:
+    """upstream 대역으로 한 번 부르고 (응답, "unreachable" 로그, 모든 로그의 글) 을 돌려준다."""
+    registry = Registry()
+    registry.allowed.add("anthropic")
+    app = create_provider_app(
+        registry,
+        {
+            "anthropic": Upstream(
+                base_url="https://api.anthropic.com",
+                target="anthropic",
+                api_key=KEY,
+                endpoints=ANTHROPIC_ENDPOINTS,
+                request_headers=ANTHROPIC_REQUEST_HEADERS,
+            )
+        },
+        http=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    with capture_logs() as logs:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://egress"
+        ) as client:
+            response = await call(client)
+    (unreachable,) = [e for e in logs if e["event"] == "provider upstream unreachable"]
+    return response, unreachable, str(logs)
+
+
+@pytest.mark.parametrize(
+    "location", ["http://evil.example:leaked/", "leaked:path", "http://xn--a.com/leaked"]
+)
+async def test_an_unparsable_location_is_a_502_logged_without_the_value(location):
+    """httpx 는 리다이렉트를 따르지 않아도 ``location`` 을 풀고 예외에 값을 싣는다 (#1285)."""
+    response, unreachable, logs = await call_logged(
+        lambda request: httpx.Response(302, headers={"location": location})
+    )
+
+    assert "leaked" not in logs + response.text
+    assert response.status_code == 502
+    assert unreachable["cause"] in ("RemoteProtocolError", "InvalidURL", "InvalidCodepoint")
+    assert unreachable["error_code"] == "NET_001"
+    assert unreachable["target"] == "anthropic"
+    assert "exc_info" not in unreachable
+
+
+def refused_connection(request: httpx.Request) -> httpx.Response:
+    """httpx 의 연결 실패처럼 사슬 끝에 진짜 원인이 있다 — 문자열마다 받은 값이 들었다고 본다."""
+    try:
+        try:
+            raise ConnectionRefusedError(111, "leaked")
+        except OSError as err:
+            raise OSError("leaked") from err
+    except OSError:
+        raise httpx.ConnectError("leaked")  # noqa: B904 — __context__ 로만 이어진 고리
+
+
+async def test_an_unreachable_provider_is_logged_with_its_root_cause_but_no_text():
+    response, unreachable, logs = await call_logged(refused_connection)
+
+    assert response.status_code == 502
+    assert unreachable["cause"] == "ConnectError"
+    assert unreachable["root_cause"] == "ConnectionRefusedError"
+    assert unreachable["errno"] == 111
+    assert unreachable["error_code"] == "NET_001"
+    assert "leaked" not in logs
+
+
 async def test_an_upstream_that_breaks_mid_stream_is_logged_as_that_upstream_not_internal():
     """#980 — 200 의 일부를 보낸 뒤 upstream 이 끊기면 프록시 내부 오류 (ERROR INTERNAL_001) 가
     아니라 어느 provider 인지 남는다. 예외는 다시 올라간다 — 연결은 서버가 끊는다."""
