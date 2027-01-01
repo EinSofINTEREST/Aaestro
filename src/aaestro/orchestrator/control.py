@@ -30,7 +30,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from aaestro.body_limit import read_capped
+from aaestro.body_limit import BodyCap
 from aaestro.catalog import not_found
 from aaestro.config import UserLimits
 from aaestro.core.agent import (
@@ -69,7 +69,7 @@ from aaestro.orchestrator.accounts import (
     SignupOutcome,
     SqliteAccountStore,
 )
-from aaestro.orchestrator.bodies import DEFAULT_BODY_LIMIT, guard_body
+from aaestro.orchestrator.bodies import body_limit, guard_body
 from aaestro.orchestrator.bodies import parsed as _parsed
 from aaestro.orchestrator.feedback_api import RATING_ROUTE, mount_feedback
 from aaestro.orchestrator.login import (
@@ -204,7 +204,7 @@ def _guard_except_cancel(admit: Callable[[Request], Any]) -> Callable[[Request],
         outcome = admit(request)
         if inspect.isawaitable(outcome):
             await outcome
-        await read_capped(request, DEFAULT_BODY_LIMIT)
+        await request.body()
 
     return check
 
@@ -768,6 +768,7 @@ def create_app(
         _patterns(channel_api) + _patterns(channel_runs) + _patterns(channel_sessions),
     )
     user_routes = _patterns(user_api)
+    app.add_middleware(BodyCap, limit=body_limit)
     if before_routing is not None:
         # 라우팅보다도 먼저 — 없는 경로 404 · 틀린 메서드 405 + `Allow` 로 라우트 표가 새지 않게.
         # 여기서는 청중을 가리고 그 청중이 닿는 경로인지만 본다. 라우트별 검사가 다시 좁힌다

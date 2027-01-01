@@ -11,9 +11,9 @@ import yaml
 
 from aaestro.authoring import Author
 from aaestro.catalog import Catalog
+from aaestro.core.body_caps import CONTROL_PLANE_BODY_MAX_BYTES
 from aaestro.core.errors import ErrorCode
 from aaestro.materials import MAX_FILE_BYTES, MAX_FILES, InMemoryMaterialStore
-from aaestro.orchestrator.bodies import DEFAULT_BODY_LIMIT
 from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.runstore import InMemoryRunStore
 from tests.fixtures.keys import KEY_1
@@ -196,7 +196,7 @@ async def test_escaped_control_characters_fit_the_body_cap(api):
 @pytest.mark.parametrize("path", ["/v1/agents/materials", "/v1/graphs/materials"])
 async def test_the_materials_cap_does_not_reach_look_alike_paths(api, path):
     """이름이 materials 인 에이전트 · 그래프 경로는 일반 1 MiB 상한을 쓴다."""
-    body = b'{"x": "' + b"a" * (DEFAULT_BODY_LIMIT + 1) + b'"}'
+    body = b'{"x": "' + b"a" * (CONTROL_PLANE_BODY_MAX_BYTES + 1) + b'"}'
 
     response = await api.put(path, content=body, headers={"content-type": "application/json"})
 
@@ -207,7 +207,7 @@ async def test_the_materials_cap_follows_the_route_under_a_root_path(workspace):
     """``root_path`` 접두사가 붙어도 재료 상한을 쓴다 — 경로 문자열이 아니라 라우트로 가른다."""
     author = Author(catalog=Catalog.under(workspace), materials=InMemoryMaterialStore())
     app = create_app(InMemoryRunStore(), catalog=Catalog.under(workspace), author=author)
-    big = "x" * (DEFAULT_BODY_LIMIT + 1024)
+    big = "x" * (CONTROL_PLANE_BODY_MAX_BYTES + 1024)
     transport = httpx.ASGITransport(app=app, root_path="/cp")
     async with httpx.AsyncClient(transport=transport, base_url="http://cp") as client:
         response = await client.put(

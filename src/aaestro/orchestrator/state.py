@@ -51,7 +51,7 @@ MAX_NODE_OUTPUT_BYTES = 1024 * 1024
 """Upper bound on one node's state update, in serialized JSON bytes (1 MiB).
 
 노드 출력 하나 (``merge_output`` 의 갱신) 를 JSON 으로 직렬화한 UTF-8 바이트 상한이다 (#793).
-근거: Agent Control API 본문 상한은 4 MiB (``agentd.server.MAX_BODY_BYTES``) 이고, 직렬화
+근거: Agent Control API 본문 상한은 4 MiB (``core.body_caps.AGENTD_BODY_MAX_BYTES``) 이고, 직렬화
 바이트로 재므로 JSON 이스케이프가 이미 들어 있다 — 한 노드가 상한 크기의 출력 셋 (3 MiB) 과
 TaskRequest 봉투를 읽어도 4 MiB 안에 든다. 여러 노드 출력의 누적은 막지 않는다 —
 ``input_budget`` 과 ``state.compaction`` 의 몫이다.

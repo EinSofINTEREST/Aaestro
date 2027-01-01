@@ -16,6 +16,7 @@ import httpx
 from pydantic import ValidationError
 
 from aaestro.core.agent import DIRECT_RUN_PREFIX
+from aaestro.core.body_caps import MEMORY_BODY_MAX_BYTES, refuse_oversized
 from aaestro.core.errors import (
     AaestroError,
     AaestroErrorPayload,
@@ -214,7 +215,18 @@ class HttpMemoryAccess:
         if self.client is not None:
             return self.client
         if self._owned is None:
-            self._owned = httpx.AsyncClient(timeout=self.timeout_s)
+            self._owned = httpx.AsyncClient(
+                timeout=self.timeout_s,
+                event_hooks={
+                    "request": [
+                        refuse_oversized(
+                            MEMORY_BODY_MAX_BYTES,
+                            message="memory request body exceeds the service's limit",
+                            agent=self.agent,
+                        )
+                    ]
+                },
+            )
         return self._owned
 
     async def aclose(self) -> None:

@@ -26,6 +26,7 @@ from aaestro.core.agent import (
     TaskRequest,
     TaskResult,
 )
+from aaestro.core.body_caps import AGENTD_BODY_MAX_BYTES, refuse_oversized
 from aaestro.core.errors import (
     AaestroError,
     ErrorCategory,
@@ -82,8 +83,8 @@ CONTROL_REFUSAL_BODY_MAX_BYTES = 16 * 1024
 CONTROL_RESPONSE_BODY_MAX_BYTES = 4 * 1024 * 1024
 """2xx 본문 · SSE 프레임 (한 줄) 하나를 읽는 상한 — 넘으면 다 읽지 않고 비재시도 ``RT_002``.
 
-agentd 가 받는 요청 본문 상한 (``agentd.server.MAX_BODY_BYTES``) 과 같은 값이다 — runtime 은
-agentd 를 import 하지 않으므로 숫자로 둔다. 응답 ``output`` 은 ``output_map`` 투영 전이라 노드
+agentd 가 받는 요청 본문 상한 (``AGENTD_BODY_MAX_BYTES``) 과 값은 같지만 방향이 다른 별개의
+상한이다. 응답 ``output`` 은 ``output_map`` 투영 전이라 노드
 출력 상한 (1 MiB) 보다 클 수 있다 (#1221)."""
 
 _SSE_LINE_BREAK = re.compile(rb"\r\n?|\n")
@@ -154,7 +155,19 @@ class ControlClient:
         self._agent = agent
         self._token = token
         self._timeout_s = timeout_s
-        self._client = client or httpx.AsyncClient(timeout=timeout_s)
+        # 본문 상한은 보내기 전에 잰다 — 받는 쪽이 읽지 않고 닫으면 거절이 끊김으로 보인다 (#1263)
+        self._client = client or httpx.AsyncClient(
+            timeout=timeout_s,
+            event_hooks={
+                "request": [
+                    refuse_oversized(
+                        AGENTD_BODY_MAX_BYTES,
+                        message="control api request body exceeds the agent's limit",
+                        agent=agent,
+                    )
+                ]
+            },
+        )
         self._owns_client = client is None
 
     @property

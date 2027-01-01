@@ -403,7 +403,7 @@ def build_tool_registry(
 
 def _provider_body_cap(environ: Mapping[str, str]) -> int | None:
     """이그레스 프록시의 모델 본문 상한 — 프록시가 없는 배포면 None."""
-    from aaestro.body_limit import EGRESS_PROVIDER_BODY_MAX_BYTES
+    from aaestro.core.body_caps import EGRESS_PROVIDER_BODY_MAX_BYTES
     from aaestro.protocols.mcp.transport import MCP_PROXY_URL_ENV
 
     # runtime 이 프록시 배포에만 넣는 배선 — base URL 은 직접 접속 배포도 쓰므로 신호가 못 된다

@@ -327,7 +327,10 @@ def build_a2a_app(
     from a2a.server.routes.fastapi_routes import add_a2a_routes_to_fastapi
     from a2a.server.routes.jsonrpc_routes import create_jsonrpc_routes
     from fastapi import FastAPI
+    from starlette.datastructures import Headers
 
+    from aaestro.body_limit import BodyCap
+    from aaestro.core.body_caps import A2A_BODY_MAX_BYTES
     from aaestro.http_errors import ErrorBoundary
     from aaestro.protocols.a2a.client import A2AServer
     from aaestro.protocols.a2a.server import (
@@ -396,6 +399,13 @@ def build_a2a_app(
     )
     # SDK 가 guard 앞에서 거절한 요청도 세고, 요청마다 ERROR · traceback 을 남기지 않는다 (#724)
     app.add_middleware(SdkRefusalCounter, guard=guard, path="/")
+    # 본문을 읽는 SdkRefusalCounter 의 바깥. 호출자를 확인하기 전에 읽는 본문이라, 넘친 요청은
+    # 확인된 호출자의 것만 읽어 버린다 — 자격 없는 peer 에게 수신량을 더 내주지 않는다 (#1263)
+    app.add_middleware(
+        BodyCap,
+        limit=A2A_BODY_MAX_BYTES,
+        drain_if=lambda scope: guard.recognizes(Headers(scope=scope)),
+    )
     # 처리하지 못한 예외의 최상위 경계 (#874 · #980) — SDK 밖 (카드 라우트 · 미들웨어) 에서 난
     # 예외만 닿는다. JSON-RPC 요청의 내부 오류는 SDK 가 먼저 -32603 으로 바꾼다 (#866)
     app.add_middleware(

@@ -23,6 +23,7 @@ from a2a.types import a2a_pb2 as pb
 from a2a.utils.errors import A2AError
 
 from aaestro.core.agent import TaskResult
+from aaestro.core.body_caps import A2A_BODY_MAX_BYTES, refuse_oversized
 from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.core.routing import rendezvous
 from aaestro.protocols.a2a.errors import (
@@ -381,7 +382,16 @@ class SdkPeerTransport:
         return httpx.AsyncClient(
             timeout=self.timeout_s,
             headers={CALLER_HEADER: self.agent},
-            event_hooks={"request": [apply_call_headers]},
+            event_hooks={
+                "request": [
+                    apply_call_headers,
+                    refuse_oversized(
+                        A2A_BODY_MAX_BYTES,
+                        message="a2a request body exceeds the peer's limit",
+                        agent=self.agent,
+                    ),
+                ]
+            },
         )
 
     async def close(self) -> None:

@@ -415,7 +415,20 @@ that hangs up first is not logged.
 A JSON request body that repeats an object key (at any depth) is `400` `VAL_002`, with the
 `key` in `details` — never the value. A body over 1 MiB (the
 materials upload has its own cap that holds worst-case JSON escaping — see the materials route below) is `413`
-`VAL_002`; it is refused before parsing; reading stops as soon as a chunk takes the body past the limit.
+`VAL_002`; it is refused before parsing.
+
+**Request body caps.** The control plane, the agent's Control API, the Memory Service, the egress
+proxy and an agent's A2A server handle a body over their cap the same way. The rest is read and
+discarded, then the request is refused — `413` with `VAL_002` and `connection: close` (the A2A server
+answers differently, see [A2A enforcement](#a2a-enforcement)). Closing with unread data
+would reset the connection, and the client would see a dropped connection instead of the refusal.
+Discarding is bounded: at most the cap plus the smaller of the cap and 16 MiB is received in total,
+for up to 5 seconds from when discarding starts. Past either bound the server stops reading and
+closes, so the client may see a dropped connection instead of the `413`; a declared `Content-Length`
+above the byte bound is refused without reading a byte. The framework's own clients (to the Control
+API, the Memory Service, a peer agent and the response delivery route) measure the body first and do
+not send one over the receiver's cap: `VAL_002`, not retried, with `details` `kind: too_large`,
+`size_bytes` and `limit` (no values).
 
 `details` carries the specifics you need to act: which field failed, which version was
 expected, which agent is already deployed.
@@ -1931,14 +1944,13 @@ checkpointer: a direct task reads and writes no graph run's state, and does not 
 (`max_concurrent_tasks`) with graph tasks.
 
 The agent's Control API caps the request body of every authenticated route at 4 MiB
-(`agentd.server.MAX_BODY_BYTES`, #774), measured on the JSON body. That is not the unit of the
+(`AGENTD_BODY_MAX_BYTES`, #774), measured on the JSON body. That is not the unit of the
 promptset render's transfer cap for a task input (`RENDER_INPUT_MAX_BYTES`, about 4 MB of
 serialized data): JSON escaping can make a body up to 6 times larger than the data it carries. A
 graph node's input comes from graph state, which has no size cap, so it can be larger than the
-control plane's own 1 MiB body cap. A larger declared `Content-Length` is refused without reading
-the body, and a body without one is refused as soon as what was read passes the cap — `413` with
-`VAL_002` and `connection: close`, after the token check (no token, `401`). A request cut off while
-its body is read gets `400` (`VAL_002`).
+control plane's own 1 MiB body cap. The cap is checked after the token check (no token, `401`); an
+oversized body is handled as in [Errors](#errors). A request cut off while its body is read gets
+`400` (`VAL_002`).
 
 ### `POST /v1/agents/{name}/invoke`, `POST /v1/agents/{name}/stream`
 
@@ -2574,7 +2586,7 @@ In registry mode:
   route answers the same `401` with `MEM_001`, whatever the body contains. The only route open
   without identity is `GET /v1/health` (liveness only); the API documentation paths are not served.
   Unknown routes (`404`) and methods (`405`) are answered before identity: `405` in the typed error shape (`VAL_002`), `404` as the plain, code-less default response (`{"detail":"Not Found"}`), the same as the control plane and agentd.
-- **Request bodies are capped at 1 MiB** (`MAX_BODY_BYTES`), on every route that takes one, operator routes included. The cap is checked after the credential and before the body is parsed: a larger declared `Content-Length` is refused without reading the body, and a body without one is refused as soon as what was read passes the cap — `413` with `VAL_002` and `connection: close`. A caller without a credential gets `401` first, whatever the size. For an identified agent the refusal (and an unreadable UTF-8 body) is audited and counted like any malformed body: one `undeclared` / `failed` line.
+- **Request bodies are capped at 1 MiB** (`MEMORY_BODY_MAX_BYTES`), on every route that takes one, operator routes included. The cap is checked after the credential and before the body is parsed; a larger body is `413` with `VAL_002` and `connection: close`, handled as in [Errors](#errors). A caller without a credential gets `401` first, whatever the size. For an identified agent the refusal (and an unreadable UTF-8 body) is audited and counted like any malformed body: one `undeclared` / `failed` line.
 - **Request bodies reject unknown keys** (`400` with `VAL_002`; the received value is not echoed). A typo in a
   narrowing field such as `spaces` or `kinds` is refused, not silently widened. **Deploy order:** start the
   Memory Service before (or together with) the agents — a newer agentd may send a field an older Memory
@@ -2832,13 +2844,10 @@ envelope of [Errors](#errors) and carries a code. The header goes only with the 
 Request bodies are capped (#1243): 16 MiB for model and decision provider calls and 4 MiB for remote
 MCP servers. There is no setting; a body of exactly the cap is accepted. The cap is checked after the
 caller is identified — on the provider listener, after the decision too — so a request without an
-identity gets the same `401` whatever its body. A larger body is read and discarded without being kept
-in memory, then answered `413` with `VAL_002` and `connection: close`, without the
-`x-aaestro-egress-error-code` header. Discarding is bounded: up to twice the cap received in total, and
-5 seconds from when discarding starts. Past either bound the proxy stops reading and closes, so the
-client may see a dropped connection instead of the `413`; a declared `Content-Length` above twice the
-cap is refused without reading a byte. A request cut off while its body was being received is `400`
-`VAL_002`. CONNECT tunnels are not affected: the proxy does not interpret what goes through them.
+identity gets the same `401` whatever its body. A larger body is read and discarded, then answered
+`413` with `VAL_002` and `connection: close`, without the `x-aaestro-egress-error-code` header. The
+bounds on discarding are the shared ones ([Errors](#errors)). A request cut off while its body was
+being received is `400` `VAL_002`. CONNECT tunnels are not affected: the proxy does not interpret what goes through them.
 
 In a deployment that goes through the proxy, the agent measures model requests (`anthropic`,
 `openai-compat`) and remote MCP `tools/call` requests against the same caps and does not send one that
@@ -3207,11 +3216,13 @@ With or without a registry, an agent's A2A port answers two things only: the age
   passed the credential check is still refused before a task is created when its body is malformed
   (`[validation:VAL_001]` / `[validation:VAL_002]`) or its delegation chain is too deep
   (`[a2a:A2A_005]`) — the same `-32004` answer, counted as `malformed` / `too_deep` (#773).
-- **Request bodies are capped at 1 MiB** (`MAX_BODY_BYTES`). The cap is checked before the caller
-  is: a larger declared `Content-Length` is refused without reading the body, and a body without one
-  is refused as soon as what was read passes the cap. The answer is `-32600` ("request body too
-  large"), counted as `malformed`, and it closes the connection (`connection: close`) since the body
-  was not read to the end (#744).
+- **Request bodies are capped at 1 MiB** (`A2A_BODY_MAX_BYTES`). The cap is checked before the caller
+  is. The answer is `-32600` ("request body too large") over HTTP `200`, counted as `malformed` only,
+  and it closes the connection (`connection: close`, #744). For an oversized request alone, the server
+  then checks the caller from the headers (nothing is counted or logged for that check) and discards
+  the rest only for a caller it accepts, within the bounds in [Errors](#errors). If the caller is not
+  accepted or cannot be judged, it stops reading. A calling agent does not send an oversized
+  delegation at all (`VAL_002`, `too_large`; not retried and not counted by its circuit breaker).
 - **Tasks cannot be read back or cancelled.** `GetTask`, `ListTasks`, `SubscribeToTask`,
   `CancelTask`, the push-notification config requests and `GetExtendedAgentCard` are refused with
   "This operation is not supported" (`-32004`). The answer is the same for every caller and for
@@ -3332,7 +3343,7 @@ applies the budget of the `caller → callee` connection in the caller's graph a
   from the caller's graph is `403` (`ACC_001`). The A2A entry (registry mode) passes the verified
   ticket hash along; a task without a ticket fails with `ACC_001` instead of sending the original.
   A permission agent called across deployments has no connection budget: its answer goes out as is (#933).
-  The body limit is 4 MiB.
+  The body limit is 4 MiB; a callee does not send a larger one (`VAL_002`, `too_large`).
 - Delivery failure fails the task: the callee never sends the original instead. The task's
   remaining time is the deadline (`TO_001`).
 - A deployment in token mode (no registry) that declares a `response_budget` is refused with
