@@ -301,6 +301,7 @@ connection permission. A binding may target a graph or agent of any group.
     - If the gateway's store cannot be read when a press arrives, the message stays `pending` (ERROR
       `channel gate notice not read, message left pending`) and is handled again later; nothing was sent
       to the control plane. If the gate was decided meanwhile, the press gets the already-decided answer.
+      Section 9 lists the limits of a kept press.
 11. **Ratings** (#1092). A binding that declares `deliver: [feedback_prompt]` puts two buttons, 👍 and 👎
     (values `rate-up:<run_id>` / `rate-down:<run_id>`), on the message of a run that `completed`: on the result
     when `run_result` is declared too, otherwise on the fixed text `The run completed. How was the result?`. A
@@ -335,14 +336,14 @@ connection permission. A binding may target a graph or agent of any group.
   calls: creating a session and posting, plus the create and post of the redeploy switch, three attempts each —
   so a message knocks on the control plane at most twelve times a minute; an `ignored` answer adds one session read). A message already queued
   or being handled is not queued again, and requeued messages go in the order they were received and pass
-  the same per-conversation order lock. Limit: while an earlier message of a conversation is `pending`, a
+  the same per-conversation order lock (button presses do not take it, see section 9). Limit: while an earlier message of a conversation is `pending`, a
   later one of the same conversation can be handled first. A message still `pending` an hour after it
   was received (`PENDING_MAX_AGE_S` — counted from the inbox `received_at`, written with the store clock, so
   a restart does not start the count again and an old message never becomes a late run after a restart) is
   not sent again — at start and while running alike (messages queued or being handled are left out). A requeued
   message that passes the hour while it waits for a worker or its conversation's lock, or between post
   retries, is checked again right before every post attempt and is not posted either; it goes to the same check
-  (a newly received message is not re-checked). Before closing it the gateway checks whether the control plane
+  (a newly received message is not re-checked, nor is a button press, see section 9). Before closing it the gateway checks whether the control plane
   already took it: with no session recorded on its inbox row it was never sent and is closed without a lookup —
   after the same gates as a new message (step 3: a sender outside `users.allow`, or no matching binding, closes it
   as `inbound`/`denied` with no notice; a message that may have missed them because closing failed or the gateway
@@ -361,7 +362,7 @@ connection permission. A binding may target a graph or agent of any group.
   `ignored`) with the notice without a code (left to the turn's watch when it has one, so it is sent once). If there is no turn it is closed as failed (ERROR
   `channel message pending too long, closed`, `error_code` `TO_001`, counted
   `inbound`/`failed`), with the failure notice of step 8 under the same rule (agent targets, graph
-  bindings that declare `deliver: [run_failed]`). Any failure of the check (the map cannot be read, or the session
+  bindings that declare `deliver: [run_failed]`) — never for a button press. Any failure of the check (the map cannot be read, or the session
   lookup fails — unreachable control plane, any error) is a failed check: nothing is closed or sent: WARN
   `channel pending message not checked` and the next cycle checks again, with no cap of its own. A recorded session
   that answers `401` is decided at the end of the cycle, like a watch's `401` (Limitations): if another lookup of the
@@ -632,6 +633,15 @@ is disabled for the app, startup fails with `CFG_002`.
   kept in memory, so after a gateway restart every run is polled every 5 seconds again for a minute. An
   approval notice, a run end or a resend can be up to 60 seconds late for a run watched that long.
 - Approval buttons only approve or reject; editing state from a conversation is not offered.
+- An approval press kept `pending` because the store could not be read (section 3, step 10):
+  - Still `pending` an hour after it was received (`PENDING_MAX_AGE_S`), it is closed without a decision (ERROR
+    `channel message pending too long, closed`, `TO_001`) and the approver is told nothing, even when the binding
+    declares `run_failed`.
+  - A press that passes the hour while it waits in the requeue can still be sent as a decision: the age is checked
+    when a message is requeued and right before a session post, and a press makes no session post.
+  - If both Approve and Reject of one gate were pressed and kept, they are not guaranteed to be decided in the order
+    they were pressed (several workers, no order lock for presses). The control plane accepts one; the other gets
+    `This approval has already been decided.`
 - Ratings (#1092):
   - 7 days after the completion message was sent, a press gets no reply (WARN only); 7 days after the `Rating
     recorded` message, a reply to it is an ordinary message and starts a new request.

@@ -490,3 +490,22 @@ async def test_decide_unreadable_notice_leaves_the_press_pending_until_it_is_dec
     assert [m.text for m in adapter.sent] == [reply]
     assert len(decisions(plane)) == 1
     assert await store.pending("ops") == []
+
+
+async def test_decide_press_outside_approvers_is_denied_even_when_the_notice_is_unreadable(
+    store, plane, control, metrics
+):
+    """승인자 검사가 저장소 읽기보다 먼저다 — 비승인자의 눌림은 pending 으로 남지 않는다."""
+    await notify(store, plane, control, metrics)
+    value = press(f"approve:{GATE}", user="u2")
+    assert await store.record("ops", value)
+    broken = FailingStore(store.path, "gate_notice")
+    adapter = FakeAdapter()
+    with capture_logs() as logs:
+        await gateway(adapter, broken, control, metrics).handle(value)
+    await broken.close()
+
+    assert await store.pending("ops") == []
+    assert count(metrics, "inbound", "denied") == 1
+    assert [e["error_code"] for e in logs if "error_code" in e] == [ErrorCode.CHAN_001]
+    assert decisions(plane) == [] and adapter.sent == []
