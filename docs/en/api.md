@@ -2135,7 +2135,9 @@ A revocation therefore beats both the declaration and any grant. For memory, rev
 Step 2 counts only for a resource kind whose enforcement point is in place — today, all six:
 `memory`, `a2a`, `egress`, `mcp_tool`, `model` and `decision`. For `a2a` the declaration is the `connections` of the graph
 the caller is **currently deployed in**; a graph on disk that is not deployed grants nothing. For
-`egress` it is the manifest's `runtime.egress` and any external MCP server's host. For `model` (the
+`egress` it is the manifest's `runtime.egress` and any external MCP server's host — by the ASCII name that is
+resolved and connected to, so `https://한글.example` is decided as `xn--bj0bj06e.example` and a full-width
+`https://ｅvil.example` as `evil.example` (#1249). For `model` (the
 provider name — `anthropic`, `openai-compat`) it is the providers in the manifest's `spec.model`,
 fallbacks included; `runtime.egress` never declares one (#399). For `decision` (the decision provider
 name from the configuration's `decision.providers` — `jev`) it is the manifest's
@@ -2465,6 +2467,11 @@ Everything the operator needs to narrow one agent's permissions, in one answer �
 
 `201` with the record, `effect: "deny"`, `decided_by: "operator"`. `expires_in_s` is optional;
 without it the revocation lasts until lifted.
+
+An `egress` target is stored under the name decisions use: `:443` is dropped and a non-ASCII host becomes its
+ASCII (`xn--…`) form; the same goes for asks and grants. A rule recorded with a non-ASCII host before #1249
+is not rewritten and no longer matches a declared MCP server — record it again. An expansion ceiling's
+`egress` entries are compared as written, so write the ASCII form there.
 
 ### `POST /v1/access/asks` — operator
 
@@ -3029,7 +3036,7 @@ The proxy process takes:
 | `AAESTRO_EGRESS_ALLOW_PLAINTEXT_UPSTREAM` | `true` to accept plain `http` to a destination **also listed** in `AAESTRO_EGRESS_PRIVATE_DESTINATIONS` — for a test double on a private network. Each request resolves the name and connects only to a private address; a listed name that resolves publicly is refused (`502`). A public address is never reached over plain `http`, whatever the settings |
 | `AAESTRO_EGRESS_PORT`, `AAESTRO_EGRESS_PROVIDER_PORT` | the CONNECT and provider listeners (default `8080`, `8081`) |
 | `AAESTRO_EGRESS_MODE` | `enforce` (default) or `record` |
-| `AAESTRO_EGRESS_PRIVATE_DESTINATIONS` | comma-separated targets allowed to resolve to private addresses. The private-destination rule applies only to plain `http` upstreams — an `https` upstream the operator configured gets no address check |
+| `AAESTRO_EGRESS_PRIVATE_DESTINATIONS` | comma-separated targets allowed to resolve to private addresses. The private-destination rule applies only to plain `http` upstreams — an `https` upstream the operator configured gets no address check. Entries are compared as written — give a non-ASCII host in its ASCII (`xn--…`) form |
 
 Responses: a denied destination is `403` (`ACC_001`); no decision while the registry is unreachable
 and nothing is cached is `503` (`ACC_002`); a malformed CONNECT authority or destination (`400`, `VAL_002`, without asking the registry) is refused before the identity is checked; a missing or unknown identity is `407` on CONNECT and
@@ -3038,7 +3045,8 @@ characters, an empty label (`a..b`), characters IDNA cannot convert — counts a
 destination. In the upstream of a model or decision provider it refuses to start (`CFG_001`, naming only
 the setting), and for an `https` upstream so does an `xn--` name that does not decode to a valid one. An
 upstream URL that no request can use for another reason (a control character in the path, `https://999.1.1.1`)
-also refuses to start, with a different message. In the declared URL of a remote MCP server, which is read
+also refuses to start, with a different message; the exception is a leading space before `https://`, which
+starts and fails each request with `502`. In the declared URL of a remote MCP server, which is read
 per request, an unencodable name is `502` (`NET_001`). Other non-ASCII names in provider upstreams and MCP
 URLs work and go out in their ASCII (`xn--…`) form. CONNECT is different: the request line is read as
 latin-1, so a non-ASCII name sent as UTF-8 is refused or decided as another name — send the `xn--…` form. A malformed setting refuses to start (`CFG_001`), and so does the proxy

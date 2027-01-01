@@ -23,7 +23,7 @@ import uvicorn
 from aaestro.access.baselines import url_target
 from aaestro.config import REPO_ROOT_ENV
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, raise_detached
-from aaestro.core.manifest import split_url
+from aaestro.core.manifest import ascii_host, split_url, with_ascii_host
 from aaestro.core.startup import startup_guard
 from aaestro.observability.logging import LOG_FORMAT_ENV, LOG_LEVEL_ENV
 from aaestro.observability.metrics import (
@@ -404,8 +404,6 @@ def _refuse_unsendable(url: str, what: str, settings: list[str]) -> None:
     해석기의 코덱만 지난 뒤 해석한 주소로 바꿔 보낸다 (``_pinned_base``). 예외의 글에 든 값은
     싣지 않는다.
     """
-    from aaestro.egress.connect import ascii_host, with_ascii_host
-
     parts = urlsplit(url)
     host = parts.hostname or ""
     named = ":" not in host and not host.replace(".", "").isdigit()  # 주소가 아니라 이름이다
@@ -416,6 +414,8 @@ def _refuse_unsendable(url: str, what: str, settings: list[str]) -> None:
             sent = urlunsplit(("http", "127.0.0.1", parts.path, "", ""))
         elif named:
             ascii_host(httpx.Request("POST", f"https://{host}").url.raw_host.decode("ascii"))
+        else:
+            ascii_host(host)
     except (httpx.InvalidURL, UnicodeError):
         raise_detached(
             _config(

@@ -160,7 +160,15 @@ def refused(environ: dict[str, str]) -> AaestroError:
         *(
             f"{scheme}://{host}:8000"
             for scheme in ("https", "http")
-            for host in ("a" * 64 + ".example", "a..b.example", "한" * 60 + ".example")
+            for host in (
+                "a" * 64 + ".example",
+                "a..b.example",
+                "한" * 60 + ".example",
+                "1..2",
+                "1" * 64,
+                "a［］x",
+                "a［b.example",
+            )
         ),
         # httpx 가 이름을 IDNA 2008 로 다시 읽는 https 에서만 실패한다 — 평문은 해석한 주소로 간다
         "https://☃.example",
@@ -257,6 +265,10 @@ async def reached(
                 ("[fd00::5]", "[fd00::5]"),
             )
         ),
+        *(
+            (f"https://{host}", host)
+            for host in ("12345", "0x7f.1", "1.2.3", "1.2.3.4.", "1.")  # 숫자뿐이어도 이름이다
+        ),
         # 평문은 해석한 주소로 가므로 httpx 가 되돌려 읽지 못하는 이름도 동작한다
         ("http://xn--a.example:8000", "xn--a.example:8000"),
         ("http://☃.example:8000", "xn--n3h.example:8000"),
@@ -275,7 +287,8 @@ async def test_an_upstream_that_starts_is_also_reached_by_a_request(where, url, 
     assert all(resolved), "빈 이름을 해석했다 — 해석기는 루프백을 준다"
 
 
-@pytest.mark.parametrize("where", UPSTREAM_SETTING)
+# openai-compat 은 설정을 읽을 때 공백을 떼어 정상 URL 이 된다
+@pytest.mark.parametrize("where", ["anthropic", "decision"])
 async def test_a_leading_space_before_https_still_ends_as_a_bad_gateway(where):
     """httpx 는 이 URL 에서 호스트를 읽지 못한다 — 전과 같이 연결 없이 502 다 (#1249)."""
     # 진짜 전송 — 스킴이 비어 연결 · 해석 전에 거절한다

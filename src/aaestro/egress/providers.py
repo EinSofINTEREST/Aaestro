@@ -34,6 +34,7 @@ from aaestro.access.model import MAX_CREDENTIAL_CHARS, ResourceKind
 from aaestro.body_limit import BodyCap
 from aaestro.core.body_caps import EGRESS_MCP_BODY_MAX_BYTES, EGRESS_PROVIDER_BODY_MAX_BYTES
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.manifest import with_ascii_host
 from aaestro.decision import DECISION_PROXY_PREFIX
 from aaestro.decision.providers import jev
 from aaestro.egress.connect import (
@@ -42,12 +43,10 @@ from aaestro.egress.connect import (
     EgressMode,
     Refusal,
     Resolver,
-    ascii_host,
     is_public,
     refusal,
     refusal_body,
     resolve,
-    with_ascii_host,
 )
 from aaestro.egress.mcp import MCP_PREFIX, MCP_ROUTE, UpstreamStream, failure_fields
 from aaestro.egress.redact import error_body, redact_header
@@ -452,13 +451,12 @@ async def _pinned_base(base_url: str, resolver: Resolver, headers: dict[str, str
     주소 검사를 하지 않는 의도된 예외다 (키는 TLS 로만 나간다).
     """
     parts = urlsplit(base_url)
+    if parts.scheme == "http":
+        parts = with_ascii_host(parts)
     if parts.scheme != "http" or not parts.hostname:
         return base_url.rstrip("/")
     port = parts.port or 80
-    parts = with_ascii_host(parts)
-    addresses = await asyncio.wait_for(
-        resolver(ascii_host(parts.hostname), port), RESOLVE_TIMEOUT_S
-    )
+    addresses = await asyncio.wait_for(resolver(parts.hostname, port), RESOLVE_TIMEOUT_S)
     private = [address for address in addresses if not is_public(address)]
     if not private:
         return None

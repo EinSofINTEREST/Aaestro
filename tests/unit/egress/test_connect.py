@@ -6,7 +6,6 @@ import asyncio
 import base64
 import contextlib
 import json
-from urllib.parse import urlsplit
 
 import pytest
 import structlog.testing
@@ -17,9 +16,7 @@ from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.egress.connect import (
     ConnectProxy,
     EgressMode,
-    ascii_host,
     is_public,
-    with_ascii_host,
 )
 from tests.fixtures.keys import RESEARCHER
 
@@ -563,28 +560,6 @@ async def test_a_utf8_host_is_never_taken_for_the_name_it_spells(host, status, a
     assert answered == status
     assert [target for _, target in registry.asked] == asked
     assert opened == []
-
-
-@pytest.mark.parametrize("host", [None, "", ".", "\u00ad"])
-def test_an_empty_host_name_is_never_resolved(host):
-    """해석기는 None · 빈 이름에 루프백을 돌려준다 (#1249)."""
-    with pytest.raises(UnicodeError):
-        ascii_host(host)
-
-
-@pytest.mark.parametrize(
-    ("url", "netloc"),
-    [
-        ("https://MCP.Example:443/x", "MCP.Example:443"),
-        ("https://한글.example:8443/x", "xn--bj0bj06e.example:8443"),
-        ("https://[fe80::1%é]:8443/x", "[xn--fe80::1%-i1a]:8443"),
-    ],
-)
-def test_only_a_non_ascii_netloc_is_rewritten(url, netloc):
-    parts = with_ascii_host(urlsplit(url))
-
-    assert parts.netloc == netloc and parts.path == "/x"
-    assert parts.port in (443, 8443)
 
 
 # --- 사설 주소 --------------------------------------------------------------------------

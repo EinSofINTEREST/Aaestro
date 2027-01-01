@@ -17,7 +17,13 @@ from pathlib import Path
 
 import pytest
 
-from aaestro.access.baselines import MemoryBaseline, declared_egress_target, egress_target
+from aaestro.access.baselines import (
+    EgressBaseline,
+    MemoryBaseline,
+    declared_egress_target,
+    egress_target,
+    url_target,
+)
 from aaestro.access.model import DECLARATION, OPERATOR, Mode, Outcome, ResourceKind
 from aaestro.access.registry import AccessRegistry, credential_hash
 from aaestro.access.store import InMemoryAccessStore, SqliteAccessStore
@@ -298,6 +304,51 @@ def test_a_grant_written_with_port_443_opens_the_default_https_target(registry, 
 
     assert rule.target == "api.search.example.com"
     assert registry.decide(WORKER, ResourceKind.EGRESS, "api.search.example.com").allowed
+
+
+def declare_mcp(workspace: Path, url: str) -> EgressBaseline:
+    """``WORKER`` 가 ``url`` 의 원격 MCP 서버를 선언한다 — 실제 선언 판정을 쓴다."""
+    document = agent(WORKER)
+    server = {"name": "corp", "transport": "streamable-http", "url": url}
+    document["spec"]["mcp"] = {"servers": [server]}
+    write(workspace / "agents" / WORKER / "manifest.yaml", document)
+    return EgressBaseline(Catalog.under(workspace))
+
+
+@pytest.mark.parametrize(
+    ("host", "name"),
+    [
+        ("ｅvil.example", "evil.example"),
+        ("evil。example", "evil.example"),
+        ("１２７.0.0.1", "127.0.0.1"),
+        ("straße.example", "strasse.example"),
+        ("한글.example", "xn--bj0bj06e.example"),
+    ],
+)
+@pytest.mark.parametrize("port", ["", ":8443"])
+@pytest.mark.parametrize("record", ["ask", "revoke"])
+def test_a_rule_on_the_connected_name_covers_every_spelling_of_it(
+    registry, workspace, host, name, port, record
+):
+    """적힌 표기로 판정하면 ``evil.example`` 을 회수해도 전각 선언이 그대로 열린다 (#1249)."""
+    url = f"https://{host}{port}/mcp"
+    registry.baselines = {ResourceKind.EGRESS: declare_mcp(workspace, url)}
+    target = url_target(url)
+    # CONNECT 로 xn-- 이름을 대도 같은 선언에 맞는다
+    assert target == egress_target(name, int(port[1:] or 443))
+    assert registry.decide(WORKER, ResourceKind.EGRESS, target).outcome is Outcome.ALLOW
+
+    for written in (f"{name}{port}", f"{host}{port}"):  # 운영자가 URL 에 적힌 대로 써도 같다
+        rule = getattr(registry, record)(WORKER, ResourceKind.EGRESS, written, reason="r")
+        assert rule.target == target
+        assert registry.decide(WORKER, ResourceKind.EGRESS, target).outcome is not Outcome.ALLOW
+        registry.lift(rule.rule_id)
+
+
+def test_a_non_ascii_egress_rule_that_cannot_be_encoded_is_kept_as_given(registry):
+    rule = registry.revoke(WORKER, ResourceKind.EGRESS, "한" * 60 + ".example", reason="r")
+
+    assert rule.target == "한" * 60 + ".example"
 
 
 def test_an_egress_target_with_a_non_numeric_port_is_kept_as_given(registry):

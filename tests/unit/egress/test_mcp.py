@@ -26,7 +26,7 @@ from pydantic import Field
 from aaestro.access.client import DEPLOYMENT_UNREPORTED, AskOutcome, DecisionSource
 from aaestro.access.model import MAX_CREDENTIAL_CHARS, MAX_TARGET_CHARS, AskStatus
 from aaestro.catalog import Catalog
-from aaestro.egress.connect import EgressMode, resolve
+from aaestro.egress.connect import EgressMode
 from aaestro.egress.mcp import McpTermination, McpUpstreams, failure_fields
 from aaestro.egress.providers import create_provider_app
 from aaestro.egress.redact import REDACTED
@@ -1362,30 +1362,44 @@ async def test_a_remote_mcp_server_that_breaks_mid_stream_is_logged_by_its_name(
 
 @pytest.mark.parametrize(
     "host",
-    ["a" * 64 + ".corp.example", "a..b.corp.example", "한" * 60 + ".corp.example"],
-    ids=["long-label", "empty-label", "non-ascii"],
+    [
+        "a" * 64 + ".corp.example",
+        "a..b.corp.example",
+        "한" * 60 + ".corp.example",
+        "a［］x",
+        "a［evil.example",
+    ],
+    ids=["long-label", "empty-label", "non-ascii", "brackets", "bracket"],
 )
 async def test_an_unencodable_server_host_is_a_502_without_a_traceback(tmp_path, host):
     """선언은 요청마다 읽으므로 기동이 막지 못한다 — 해석 실패와 같이 답한다 (#1249)."""
     registry, server = Identities(), Server()
-    registry.allowed.add(host)
+    registry.allowed |= {host, "", "evil.example"}
+    resolved = []
+
+    async def resolver(name, port):
+        resolved.append(name)
+        return [PUBLIC]
+
     target = termination(tmp_path, registry, server, corp={"url": f"https://{host}/mcp"})
-    target.resolver = resolve  # 진짜 해석기 — DNS 에 묻기 전에 인코딩에서 멈춘다
+    target.resolver = resolver
+    target.private_destinations = {host, "", "evil.example"}
     with structlog.testing.capture_logs() as logs:
         async with client_for(target) as client:
             response = await post(client)
 
     assert response.status_code == 502 and response.json()["error"]["code"] == "NET_001"
-    assert server.seen == []
+    assert registry.asked == [] and resolved == [] and server.seen == []
     (unresolved,) = [e for e in logs if e["event"] == "mcp upstream did not resolve"]
-    assert (unresolved["error_code"], unresolved["cause"]) == ("NET_001", "UnicodeError")
+    assert unresolved["error_code"] == "NET_001" and unresolved["mcp_server"] == "corp"
+    assert host not in str(logs)
     assert not [e for e in logs if "exc_info" in e or e["log_level"] == "error"]
 
 
 async def test_an_encodable_non_ascii_server_host_is_sent_by_its_ascii_name(tmp_path):
     """Host 는 비ASCII 를 싣지 못한다 — 그대로 실으면 정상 이름도 500 이었다 (#1249)."""
     registry, server = Identities(), Server()
-    registry.allowed.add("한글.example:8443")
+    registry.allowed.add("xn--bj0bj06e.example:8443")
     options = {"corp": {"url": "https://한글.example:8443/mcp"}}
     target = termination(
         tmp_path, registry, server, addresses={"xn--bj0bj06e.example": PUBLIC}, **options
@@ -1435,8 +1449,8 @@ async def test_a_url_with_stray_whitespace_reaches_the_decided_server(tmp_path, 
 async def test_a_name_httpx_cannot_read_back_still_reaches_the_server(tmp_path, host):
     """확인한 주소로 보내므로 httpx 가 이름을 되돌려 읽지 않는다 — provider 의 https 와 다르다."""
     registry, server = Identities(), Server()
-    registry.allowed.add(host)
     name = host.encode("idna").decode()
+    registry.allowed.add(name)
     target = termination(
         tmp_path, registry, server, corp={"url": f"https://{host}/mcp"}, addresses={name: PUBLIC}
     )
@@ -1457,3 +1471,38 @@ async def test_a_declared_path_httpx_refuses_is_a_502(tmp_path):
 
     assert response.status_code == 502 and response.json()["error"]["code"] == "NET_001"
     assert server.seen == []
+
+
+@pytest.mark.parametrize(
+    ("host", "name"),
+    [
+        ("ｅvil.example", "evil.example"),
+        ("evil。example", "evil.example"),
+        ("１２７.0.0.1", "127.0.0.1"),
+        ("straße.example", "strasse.example"),
+        ("한글.example", "xn--bj0bj06e.example"),
+    ],
+)
+async def test_the_decided_name_is_the_name_resolved_and_sent(tmp_path, host, name):
+    """판정만 다른 표기로 하면 회수를 비껴간다 (#1249)."""
+    registry, server = Identities(), Server()
+    registry.allowed.add(name)
+    resolved = []
+
+    async def resolver(looked_up, port):
+        resolved.append(looked_up)
+        return [PUBLIC]
+
+    target = termination(tmp_path, registry, server, corp={"url": f"https://{host}/mcp"})
+    target.resolver = resolver
+    async with client_for(target) as client:
+        response = await post(client)
+        registry.allowed.discard(name)
+        refused = await post(client)
+
+    assert (response.status_code, resolved) == (200, [name])
+    decided = [asked for _, asked in registry.asked if asked != "corp/search"]
+    assert decided == [name, name]
+    [sent] = server.seen
+    assert (sent.headers["host"], sent.extensions["sni_hostname"]) == (name, name)
+    assert "ACC_001" in refused.text

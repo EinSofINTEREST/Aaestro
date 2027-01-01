@@ -46,7 +46,7 @@ from aaestro.access.model import (
     target_is_valid,
 )
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
-from aaestro.core.manifest import McpTransport, sidecar_host, sidecar_url
+from aaestro.core.manifest import McpTransport, sidecar_host, sidecar_url, with_ascii_host
 from aaestro.core.tools import MCP_TASK_HEADER, decode_task_claim
 from aaestro.egress.connect import (
     UNKNOWN_IDENTITY,
@@ -58,7 +58,6 @@ from aaestro.egress.connect import (
     refusal_body,
     relayed,
     resolve,
-    with_ascii_host,
 )
 from aaestro.egress.redact import error_body, redact_header
 
@@ -130,6 +129,7 @@ class McpUpstream:
 
     url: str
     target: str
+    """판정 대상 — 해석 · 연결하는 이름과 같다. 해석할 수 없는 호스트면 비어 있다 (#1249)."""
     token: str | None
     sidecar: bool = False
     """에이전트 전용 사이드카 — 바깥 목적지가 아니라 egress 판정이 없다."""
@@ -200,9 +200,7 @@ class McpUpstreams:
             return McpUpstream(url=url, target=url_target(url) or "", token=None, sidecar=True)
         if declared.url is None:
             return None
-        target = url_target(declared.url)
-        if target is None:
-            return None
+        target = url_target(declared.url) or ""
         token = None
         if declared.auth is not None:
             name = declared.auth.token_env
@@ -350,6 +348,12 @@ class McpTermination:
             return _http_error(
                 refusal(404, ErrorCode.NF_001, "no such remote mcp server declared for this agent")
             )
+        if not upstream.target:
+            # 묻지도 해석하지도 않는다 — 판정할 이름이 없다. 선언은 요청마다 읽어 기동이 못 막는다
+            log.warning("mcp upstream did not resolve", agent=agent, mcp_server=server,
+                        resource=ResourceKind.EGRESS.value, target="", error_code="NET_001",
+                        reason="host name cannot be encoded")  # fmt: skip
+            return _http_error(refusal(502, ErrorCode.NET_001, "remote mcp server did not resolve"))
         body = await request.body()
         # 본문 형식은 레지스트리에 묻기 전에 전부 본다 — 틀린 요청은 판정을 만들지 않는다 (#790)
         calls = self._tool_calls(agent, server, body)
@@ -475,7 +479,7 @@ class McpTermination:
         body: bytes,
     ) -> Response:
         agent, server, deployment = owner
-        parts = urlsplit(upstream.url)
+        parts = with_ascii_host(urlsplit(upstream.url))  # target 과 같은 이름 — handle 이 확인했다
         # 사이드카에는 자격을 싣지 않는다 — 평문이어도 나갈 비밀이 없다. 사설 주소 요구는 아래에서
         plaintext = upstream.sidecar or (
             self.allow_plaintext and upstream.target in self.private_destinations
@@ -496,11 +500,9 @@ class McpTermination:
                         resource=ResourceKind.MCP_TOOL.value, target=server)  # fmt: skip
             return _http_error(refusal(404, ErrorCode.NF_001, "unknown mcp session"))
         try:
-            parts = with_ascii_host(parts)
             address = await self._address(parts, upstream.target)
-        except (OSError, TimeoutError, UnicodeError) as err:
-            # 해석 실패는 주소 거절이 아니라 일시 장애일 수 있다 — CONNECT 와 같이 재시도하게.
-            # UnicodeError 는 인코딩할 수 없는 호스트 이름이다 (#1249) — 선언은 요청마다 읽는다
+        except (OSError, TimeoutError) as err:
+            # 해석 실패는 주소 거절이 아니라 일시 장애일 수 있다 — CONNECT 와 같이 재시도하게
             log.warning("mcp upstream did not resolve", agent=agent,
                         resource=ResourceKind.EGRESS.value, target=upstream.target,
                         error_code="NET_001", **failure_fields(err))  # fmt: skip
@@ -575,7 +577,7 @@ class McpTermination:
     async def _address(self, parts: Any, target: str) -> str | None:
         """연결할 주소 — 확인한 주소로 붙어 판정과 연결 사이에 이름이 바뀌지 못하게 한다.
 
-        맞는 주소가 없으면 None, 해석 실패 (OSError · TimeoutError · UnicodeError) 는 올린다.
+        맞는 주소가 없으면 None, 해석 실패 (OSError · TimeoutError) 는 올린다.
         """
         port = parts.port or (443 if parts.scheme == "https" else 80)
         addresses = await asyncio.wait_for(self.resolver(parts.hostname, port), 10.0)
