@@ -159,6 +159,16 @@ def test_wrong_token_is_rejected():
     assert exc_info.value.code == "A2A_004"
 
 
+def test_non_ascii_token_is_rejected():
+    """수신 입구 앞단 검사에 기대지 않는다 — 비 ASCII 도 틀린 token 이다 (#1273)."""
+    allowlist = make_allowlist(("researcher", "planner"))
+
+    with pytest.raises(AaestroError) as exc_info:
+        allowlist.verify("researcher", "planner", "\xff")
+
+    assert exc_info.value.code == "A2A_004"
+
+
 def test_token_from_another_edge_does_not_transfer():
     allowlist = make_allowlist(("a", "b"), ("c", "b"))
     other = allowlist.token_for("c", "b")

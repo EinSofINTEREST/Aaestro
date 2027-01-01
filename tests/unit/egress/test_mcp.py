@@ -423,6 +423,17 @@ async def test_a_session_is_usable_only_by_the_agent_it_was_issued_to(tmp_path):
     assert len(server.seen) == 2
 
 
+async def test_a_non_ascii_session_id_is_refused_like_an_unknown_one(tmp_path):
+    """ASGI 는 헤더를 latin-1 로 푼다 — 비 ASCII 서명도 틀린 서명과 같은 거절이어야 한다 (#1273)."""
+    registry, server = Identities(), Server()
+    async with client_for(termination(tmp_path, registry, server)) as client:
+        unknown = await post(client, **{"mcp-session-id": "s-1.forged"})
+        non_ascii = await post(client, **{"mcp-session-id": b"s-1.\xff"})
+
+    assert (non_ascii.status_code, non_ascii.content) == (404, unknown.content)
+    assert server.seen == []
+
+
 def test_a_seal_binds_agent_and_server():
     from aaestro.egress.mcp import SessionSeal
 

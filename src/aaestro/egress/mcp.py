@@ -259,8 +259,9 @@ class SessionSeal:
         self, agent: str, server: str, sealed: str, deployment: str | None = None
     ) -> str | None:
         session, _, mac = sealed.rpartition(".")
+        # bytes 로 비교한다 — compare_digest 는 비 ASCII str 에 TypeError 를 낸다
         if not session or not hmac.compare_digest(
-            mac, self._mac(agent, server, session, deployment)
+            mac.encode(), self._mac(agent, server, session, deployment).encode()
         ):
             return None
         return session
