@@ -1097,6 +1097,89 @@ def _surrogate_body() -> dict:
     return MessageToDict(pb.SendMessageRequest(message=message))
 
 
+@pytest.mark.parametrize("mode", ["injected", "registry_mode"])
+@pytest.mark.parametrize("method", ["SendMessage", "SendStreamingMessage", "NoSuch"])
+@pytest.mark.parametrize(
+    "raw_id",
+    [b'"\\ud800"', b"NaN", b'"\xed\x95\x9c"', b"7"],
+    ids=["surrogate", "nan", "korean", "number"],
+)
+async def test_an_id_that_cannot_be_returned_is_refused_before_the_task_runs(
+    mode, method, raw_id, request, caplog
+):
+    """되실을 수 없는 id 는 실행 없이 -32600 · null, 나머지 id 는 SDK 가 답한다 (#1277)."""
+    import logging
+
+    from aaestro.core.agent import TaskResult
+    from tests.fixtures.builders import make_task
+
+    # SDK 는 받은 id 를 로그에 싣는다 — 캡처되면 실패 보고를 xdist 가 보내지 못한다
+    caplog.set_level(logging.CRITICAL, logger="a2a.server.routes.jsonrpc_dispatcher")
+    ran = []
+
+    async def done(task):
+        ran.append(task)
+        return TaskResult.completed(task, output={"answer": "ok"})
+
+    request.getfixturevalue(mode)
+    metrics = Metrics()
+    app = build_a2a_app(manifest(PLANNER), done, metrics=metrics)
+    headers = _admitted_headers(mode, app)
+    task = make_task().model_copy(update={"run_id": "direct-t"})  # run 참여를 묻지 않는 태스크
+    body = _rpc(method, _sent(task) if method.startswith("Send") else {})
+
+    answer = await _raw(app, body.replace(b'"probe"', raw_id), headers)
+
+    assert answer.status_code == 200
+    text = answer.text
+    if answer.headers["content-type"].startswith("text/event-stream"):
+        text = next(x for x in text.splitlines() if x.startswith("data:")).removeprefix("data:")
+    found = json.loads(text)
+    if raw_id in (b'"\\ud800"', b"NaN"):
+        assert (found["id"], found["error"]["code"], ran) == (None, -32600, [])
+        assert _counted(metrics) == {"malformed": 1.0}
+    else:
+        assert found["id"] == json.loads(raw_id)
+        assert ("result" in found, len(ran)) == ((True, 1) if method != "NoSuch" else (False, 0))
+
+
+async def test_an_unreturnable_id_is_refused_before_the_caller_is_checked(injected, caplog):
+    """깨진 본문 (-32700) 과 같은 자리다 — 자격이 없어도 같은 답이고 같은 사유로 센다 (#1277)."""
+    import logging
+
+    caplog.set_level(logging.CRITICAL, logger="a2a.server.routes.jsonrpc_dispatcher")
+    metrics = Metrics()
+    app = build_a2a_app(manifest(PLANNER), invoke, metrics=metrics)
+
+    answer = await _raw(app, _rpc("SendMessage", {}).replace(b'"probe"', b'"\\ud800"'))
+
+    found = answer.json()
+    assert (answer.status_code, found["id"], found["error"]["code"]) == (200, None, -32600)
+    assert "ud800" not in answer.text
+    assert _counted(metrics) == {"malformed": 1.0}
+
+
+@pytest.mark.parametrize("raw_id", [b'"probe"', b'"\xed\x95\x9c"', b'"\\ud55c"', b"7", b"NaN"])
+async def test_the_sdk_receives_the_body_exactly_as_sent(injected, raw_id):
+    """다시 직렬화하면 큰 수 · 중복 키 · 공백이 달라진다 — 받은 바이트 그대로 넘긴다 (#1277)."""
+    reached = []
+    body = b'{"id": ' + raw_id + b', "a":1e400,  "a": 1.10, "q": "\\ud800"}'
+
+    async def downstream(scope, receive, send):
+        reached.append((await receive())["body"])
+
+    async def receive():
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    async def send(message):  # pragma: no cover - downstream 이 답하지 않는다
+        raise AssertionError("nothing is answered before the SDK")
+
+    scope = {"type": "http", "method": "POST", "path": "/", "headers": []}
+    await _counter(Metrics(), downstream)(scope, receive, send)
+
+    assert reached == [body]
+
+
 ADMITTED_REFUSALS = {
     "surrogate": (_surrogate_body, "validation:VAL_002", "malformed", ErrorCode.A2A_003),
     "deep": (_deep_body, "a2a:A2A_005", "too_deep", ErrorCode.A2A_005),
