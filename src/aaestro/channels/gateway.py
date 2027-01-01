@@ -126,13 +126,13 @@ RATABLE_STATES = frozenset({SENDING, SENT, SEND_FAILED})
 """플랫폼이 받았을 수 있는 전달 상태 — 그 밖에서는 평가 버튼이 정상적으로 존재할 수 없다."""
 RATING_ACCEPTED = "Rating recorded: {rating}. Reply to this message to add a comment."
 RATING_REFUSED_NOTICE = "This run does not take ratings."
-RATING_FAILED_NOTICE = "Your rating could not be recorded."
+RATING_FAILED_NOTICE = "Your rating may not have been recorded."
 COMMENT_ACCEPTED = "Comment recorded."
 COMMENT_NOT_YOURS_NOTICE = "Only the person who gave this rating can comment on it."
 COMMENT_REFUSED_NOTICE = (
     "Your comment was not recorded: it must be at most 1000 characters without control characters."
 )
-COMMENT_FAILED_NOTICE = "Your comment could not be recorded."
+COMMENT_FAILED_NOTICE = "Your comment may not have been recorded."
 IGNORED_TURN = "ignored"
 SUBMISSION_IGNORE = "submission"
 """턴의 ``ignored_by`` 중 실패 — run 이 되지 못한 제출 (control plane ``IgnoreCause``)."""
@@ -1343,7 +1343,7 @@ class Gateway:
         notices.append(functools.partial(self._confirm_press, outbound, log))
         return status
 
-    async def _rate(self, message: InboundMessage, log: Any, notices: _Notices) -> str:
+    async def _rate(self, message: InboundMessage, log: Any, notices: _Notices) -> str | None:
         """Turn an allowed user's button press into a run rating (#1092).
 
         버튼 값은 신뢰하지 않는 입력이다 — 이 채널이 이 대화에 완료를 전한 run 만 평가한다.
@@ -1353,7 +1353,12 @@ class Gateway:
         if identifier_problem(run_id) is not None:
             log.warning("channel rating button is malformed")
             return FAILED
-        delivery = await self._store.run_delivery(name, run_id)
+        try:
+            delivery = await self._store.run_delivery(name, run_id)
+        except AaestroError as err:
+            # 아직 아무것도 부르지 않았다 — 눌림을 잃지 않게 재처리가 다시 본다
+            log.error("channel run delivery not read, message left pending", error_code=err.code)
+            return None
         if (
             delivery is None
             or delivery.chat != message.chat

@@ -309,17 +309,18 @@ connection permission. A binding may target a graph or agent of any group.
     - A press calls `POST /v1/runs/{run_id}/feedback` once (`rating`, `by` = `channel:<channel name>:<platform
       user id>`) — no retry, since ratings are append-only and a repeat would be stored twice. The answer is
       `Rating recorded: up. Reply to this message to add a comment.` (or `down`), `This run does not take
-      ratings.` (`NF_001`) or `Your rating could not be recorded.` (anything else, logged with the code).
+      ratings.` (`NF_001`) or `Your rating may not have been recorded.` (anything else, logged with the code).
     - **Comments.** A reply to that `Rating recorded` message is stored as a comment and does not start a run. In
       Telegram reply to the message, in Slack write in its thread. The rating is posted once more with the
       `comment` (line breaks and repeated spaces become one space). Several replies are all kept. Answers:
       `Comment recorded.`; `Your comment was not recorded: it must be at most 1000 characters without control
       characters.` (also for a blank one); `Only the person who gave this rating can comment on it.` for another
-      allowed user (nothing is stored); `This run does not take ratings.`; `Your comment could not be recorded.`.
+      allowed user (nothing is stored); `This run does not take ratings.`; `Your comment may not have been recorded.`.
       The comment text is never logged, only its length (`text_chars`). A reply to any other message, the result
       included, is an ordinary message.
-    - If the gateway's store cannot be read when a reply arrives, the message stays `pending` (ERROR `channel
-      rating prompt not read, message left pending`) instead of starting a run.
+    - If the gateway's store cannot be read when a press or a reply arrives, the message stays `pending` (ERROR
+      `channel run delivery not read, message left pending` / `channel rating prompt not read, message left
+      pending`) and is handled again later; a reply does not start a run.
 
 ## 4. Delivery guarantees
 
@@ -631,12 +632,23 @@ is disabled for the app, startup fails with `CFG_002`.
 - Ratings (#1092):
   - 7 days after the completion message was sent, a press gets no reply (WARN only); 7 days after the `Rating
     recorded` message, a reply to it is an ordinary message and starts a new request.
-  - If the gateway dies, or cannot write its store, after the control plane accepted a rating or comment and before
-    the message is closed, the recovery sends it again and it is stored twice.
+  - If the gateway dies after the control plane accepted a rating or comment and before the message is closed, the
+    recovery sends it again and one more is stored. While the gateway cannot write the close to its store, the recovery
+    sends it again about every minute and each time one more is stored; it stops an hour after the message was received
+    (Pending recovery). `may not have been recorded` in an answer means no confirmation came back (an error or a timeout): it may
+    be stored, and pressing or replying again adds another.
+  - A message that reaches that hour is closed as failed (`TO_001`) even if its rating or comment was stored. For a
+    press nothing is sent. For a reply the conversation gets `The request could not be completed (TO_001).` when the
+    binding declares `run_failed`, otherwise nothing.
   - A comment is stored as one more rating with the same value, so a count of ratings includes the ones that carry a
     comment (`comment_chars` above 0). Pressing several times stores every press.
-  - If the gateway dies right after sending the `Rating recorded` message, or cannot record it (WARN `channel rating
-    prompt not recorded`), a reply to that message starts a new request.
+  - A reply to a `Rating recorded` message starts a new request when the gateway has not recorded that message: it
+    died right after sending it, could not write the record (WARN `channel rating prompt not recorded`), does not know
+    whether the send worked (a timeout, say, WARN `channel button reply failed` — the message may still be visible), or the
+    reply came before the record was written.
+  - Slack: a thread reply that carries a `subtype`, such as one also sent to the channel (`thread_broadcast`), is
+    skipped like any other message with a subtype, so it is not stored as a comment. This was not checked against a
+    real Slack workspace.
   - `aaestro` does not check that a graph declares `human_rating`: with `feedback_prompt` on such a graph the buttons
     appear and the press is answered `This run does not take ratings.`.
   - Agent targets have no ratings (`deliver` is for graph targets).

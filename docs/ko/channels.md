@@ -271,17 +271,18 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
       아니면 로그 (WARN) 와 `failed` 계수만 남고 응답이 없으며 control plane 에 닿지 않는다.
     - 눌림은 `POST /v1/runs/{run_id}/feedback` 을 한 번 부른다 (`rating`, `by` = `channel:<채널 이름>:<플랫폼 사용자 id>`).
       평가는 추가만 되어 다시 보내면 두 번 남으므로 재시도하지 않는다. 답은 `Rating recorded: up. Reply to this message to
-      add a comment.` (또는 `down`), `This run does not take ratings.` (`NF_001`), `Your rating could not be recorded.` (그
+      add a comment.` (또는 `down`), `This run does not take ratings.` (`NF_001`), `Your rating may not have been recorded.` (그
       밖, 로그에 코드) 이다.
     - **코멘트.** 그 `Rating recorded` 메시지에 단 답글은 코멘트로 남고 run 을 시작하지 않는다. Telegram 에서는 그 메시지에
       답장하고 Slack 에서는 그 메시지의 스레드에 쓴다. 같은 평가를 `comment` 와 함께 한 번 더 보낸다 (개행과 연속 공백은 공백
       하나가 된다). 답글이 여럿이면 모두 남는다. 답은 `Comment recorded.`, `Your comment was not recorded: it must be at most
       1000 characters without control characters.` (빈 글도), 다른 허용 사용자에게 `Only the person who gave this rating can
-      comment on it.` (아무것도 남기지 않는다), `This run does not take ratings.`, `Your comment could not be recorded.` 이다.
+      comment on it.` (아무것도 남기지 않는다), `This run does not take ratings.`, `Your comment may not have been recorded.` 이다.
       코멘트 본문은 로그에 남기지 않고 길이 (`text_chars`) 만 남긴다. 결과 메시지를 포함해 다른 메시지에 단 답글은 보통
       메시지다.
-    - 답글이 왔을 때 게이트웨이 저장소를 읽지 못하면 run 을 시작하지 않고 메시지를 `pending` 으로 둔다 (ERROR `channel
-      rating prompt not read, message left pending`).
+    - 눌림이나 답글이 왔을 때 게이트웨이 저장소를 읽지 못하면 메시지를 `pending` 으로 두고 (ERROR `channel run delivery not
+      read, message left pending` / `channel rating prompt not read, message left pending`) 나중에 다시 처리한다. 답글이
+      run 을 시작하지는 않는다.
 
 ## 4. 전달 보장
 
@@ -551,12 +552,19 @@ run 은 보거나 결정하거나 평가하지 못한다. run 목록 · drain ·
 - 평가 (#1092):
   - 완료 메시지를 보낸 지 7일이 지나면 눌림에 응답이 없다 (WARN 만). `Rating recorded` 메시지를 보낸 지 7일이 지나면 그
     답글은 보통 메시지라 새 요청을 시작한다.
-  - control plane 이 평가 · 코멘트를 받은 뒤 메시지를 닫기 전에 게이트웨이가 죽거나 저장소에 쓰지 못하면, 복구가 다시 보내
-    두 번 남는다.
+  - control plane 이 평가 · 코멘트를 받은 뒤 메시지를 닫기 전에 게이트웨이가 죽으면 복구가 다시 보내 한 건이 더 남는다.
+    저장소에 닫기를 쓰지 못하는 동안에는 복구가 약 1분마다 다시 보내 그때마다 한 건씩 더 남고, 메시지를 받은 지 한 시간이
+    지나면 멈춘다 (pending 복구). 답의 `may not have been recorded` 는 확인을 받지 못했다는 뜻이다 (오류 · timeout): 이미 남았을 수
+    있고, 다시 누르거나 답하면 한 건이 더해진다.
+  - 그 한 시간에 닿은 메시지는 평가 · 코멘트가 이미 남았더라도 실패 (`TO_001`) 로 닫힌다. 눌림에는 아무것도 보내지 않는다.
+    답글은 바인딩이 `run_failed` 를 선언했을 때만 대화에 `The request could not be completed (TO_001).` 가 간다.
   - 코멘트는 같은 등급의 평가가 한 건 더 남는 형식이다. 그래서 평가 수에는 코멘트가 든 기록 (`comment_chars` 가 0 보다 큰 것)
     도 든다. 여러 번 누르면 모두 남는다.
-  - `Rating recorded` 메시지를 보낸 직후 게이트웨이가 죽거나 그것을 기록하지 못하면 (WARN `channel rating prompt not
-    recorded`) 그 메시지의 답글은 새 요청을 시작한다.
+  - 게이트웨이가 `Rating recorded` 메시지를 기록하지 못했으면 그 메시지의 답글은 새 요청을 시작한다: 보낸 직후 죽었거나,
+    기록을 쓰지 못했거나 (WARN `channel rating prompt not recorded`), 전송 결과를 모르거나 (timeout 등, WARN `channel button
+    reply failed` — 메시지는 화면에 보일 수 있다), 기록이 끝나기 전에 답글이 온 경우다.
+  - Slack: `subtype` 이 붙은 스레드 답글 (예: 채널에도 보낸 `thread_broadcast`) 은 subtype 이 있는 다른 메시지처럼 건너뛰므로
+    코멘트로 남지 않는다. 실제 Slack 에서 확인하지는 않았다.
   - 그래프가 `human_rating` 을 선언했는지는 검사하지 않는다: 선언하지 않은 그래프에 `feedback_prompt` 를 쓰면 버튼은 붙고
     누를 때 `This run does not take ratings.` 로 답한다.
   - 에이전트 대상에는 평가가 없다 (`deliver` 는 그래프 대상용이다).

@@ -29,6 +29,7 @@ from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.observability.metrics import Metrics
 from tests.fixtures.waiting import until
 from tests.unit.channels.test_gateway import ControlPlane, inbox_has, next_poll, running
+from tests.unit.channels.test_rating import RUN, accepted, rate_then_comment
 
 TOKEN = "123456:TESTTOKEN-MARKER"  # noqa: S105 — 테스트 값
 MARKER = "TESTTOKEN-MARKER"
@@ -775,3 +776,22 @@ async def test_send_buttons_over_limits_refused_before_request(bot, adapter, but
 
     assert caught.value.code == ErrorCode.VAL_002
     assert bot.bodies("sendMessage") == []
+
+
+async def test_rating_confirmation_is_a_reply_and_a_reply_to_it_is_the_comment(
+    bot, adapter, tmp_path
+):
+    reply = update(
+        2, chat_id=10, message_id=778, text="well sourced", reply_to_message={"message_id": 777}
+    )
+    bot.batches = [[callback(1, data=f"rate-up:{RUN}"), reply]]
+
+    plane = await rate_then_comment(adapter, channel_manifest(), "10", "5", tmp_path)
+
+    confirmation, answer = bot.bodies("sendMessage")
+    assert confirmation["text"] == accepted("up")
+    assert confirmation["reply_parameters"] == {"message_id": 5}
+    assert answer["text"] == "Comment recorded."
+    assert answer["reply_parameters"] == {"message_id": 778}
+    assert [r.get("comment") for r in plane.rated()] == [None, "well sourced"]
+    assert len(plane.requests) == 2  # 세션 호출이 없다

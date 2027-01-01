@@ -100,6 +100,26 @@ def metrics():
     return Metrics()
 
 
+async def rate_then_comment(adapter, channel, chat: str, reply_to: str, tmp_path) -> RatingPlane:
+    """Drive a real adapter: its next message is a rating press, the one after it the reply."""
+    plane = RatingPlane()
+    control = ControlClient("http://control", TOKEN, transport=httpx.MockTransport(plane))
+    store = ChannelStore(tmp_path / "real-adapter.db")
+    await store.watch("ops", RUN, chat, False, reply_to)
+    assert await store.mark_sending("ops", RUN, "run_result")
+    await store.settle("ops", RUN, SENT)
+    gate = gateway(adapter, store, control, Metrics(), channel)
+    try:
+        for _ in range(2):
+            received = await adapter.receive()
+            assert await store.record("ops", received)
+            await gate.handle(received)
+    finally:
+        await control.aclose()
+        await store.close()
+    return plane
+
+
 async def delivered(store, plane, control, metrics, *, deliver=None, run=None) -> FakeAdapter:
     channel = manifest(deliver)
     await submitted(store, plane, control, metrics, channel)
@@ -252,8 +272,8 @@ async def test_press_counts_when_the_send_result_was_unknown(store, plane, contr
         (problem(404, ErrorCode.NF_001, ErrorCategory.NOT_FOUND),
          "This run does not take ratings.", "warning"),
         (httpx.Response(503, text="bad gateway"),
-         "Your rating could not be recorded.", "error"),
-        (httpx.ReadTimeout("slow"), "Your rating could not be recorded.", "error"),
+         "Your rating may not have been recorded.", "error"),
+        (httpx.ReadTimeout("slow"), "Your rating may not have been recorded.", "error"),
     ],
     ids=["not-rated", "unavailable", "timeout"],
 )  # fmt: skip
@@ -270,6 +290,29 @@ async def test_failed_rating_is_told_once_and_never_retried(
     assert [m.text for m in adapter.sent] == [text]
     assert count(metrics, "inbound", "failed") == 1
     assert [e["log_level"] for e in logs if e.get("error_code")] == [level]
+
+
+async def test_unreadable_delivery_leaves_the_press_pending_until_it_is_rated(
+    store, plane, control, metrics
+):
+    await delivered(store, plane, control, metrics)
+    broken = FailingStore(store.path, "run_delivery")
+    adapter = FakeAdapter()
+    with capture_logs() as logs:
+        await replied(broken, control, metrics, press(f"rate-up:{RUN}"), adapter=adapter)
+    await broken.close()
+
+    assert plane.rated() == [] and adapter.sent == []
+    assert [e["event"] for e in logs if e["log_level"] == "error"] == [
+        "channel run delivery not read, message left pending"
+    ]
+    (kept,) = await store.pending("ops")
+
+    await gateway(adapter, store, control, metrics, manifest()).handle(kept)
+
+    assert [r["rating"] for r in plane.rated()] == ["up"]
+    assert [m.text for m in adapter.sent] == [accepted("up")]
+    assert await store.pending("ops") == []
 
 
 async def test_confirmation_waits_until_the_press_is_closed(
@@ -416,8 +459,8 @@ async def test_blank_comment_is_refused_without_a_call(store, rated, control, me
         (problem(404, ErrorCode.NF_001, ErrorCategory.NOT_FOUND),
          "This run does not take ratings.", "warning"),
         (httpx.Response(503, text="bad gateway"),
-         "Your comment could not be recorded.", "error"),
-        (httpx.ReadTimeout("slow"), "Your comment could not be recorded.", "error"),
+         "Your comment may not have been recorded.", "error"),
+        (httpx.ReadTimeout("slow"), "Your comment may not have been recorded.", "error"),
     ],
     ids=["invalid", "not-rated", "unavailable", "timeout"],
 )  # fmt: skip
@@ -488,7 +531,7 @@ async def test_platform_without_nested_replies_confirms_at_the_top_level(
     # 접수만 최상위다 — 답글을 달 자리가 필요한 회신은 그것뿐이다
     assert [(m.reply_to, m.text) for m in flat.sent] == [
         (None, accepted("up")),
-        ("1", "Your rating could not be recorded."),
+        ("1", "Your rating may not have been recorded."),
         ("9", "Comment recorded."),
     ]
     assert plane.rated()[-1]["comment"] == FOLDED

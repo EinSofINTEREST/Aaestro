@@ -30,6 +30,7 @@ from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.observability.metrics import Metrics
 from tests.fixtures.waiting import spin, until
 from tests.unit.channels.test_gateway import ControlPlane, inbox_has, no_sleep, running
+from tests.unit.channels.test_rating import RUN, accepted, rate_then_comment
 
 APP_TOKEN = "xapp-1-app-secret"  # noqa: S105 — 테스트 값
 BOT_TOKEN = "xoxb-bot-secret"  # noqa: S105 — 테스트 값
@@ -896,3 +897,21 @@ async def test_send_buttons_splits_the_whole_body_into_sections(api, adapter, te
     assert "".join(parts) == body["text"]
     assert {section["type"] for section in sections} == {"section"}
     assert actions["type"] == "actions"
+
+
+async def test_rating_confirmation_is_top_level_so_its_thread_takes_the_comment(
+    server, api, adapter, tmp_path
+):
+    action = {"type": "button", "value": f"rate-up:{RUN}", "action_ts": "9.9"}
+    # "99.1" 은 WebApi 가 접수 회신에 준 ts — 사용자는 그 메시지의 thread 에 쓴다
+    reply = event(ts="100.1", thread_ts="99.1", text="well sourced")
+    server.scripts.append([press(actions=[action]), envelope("e2", reply)])
+    await adapter.connect()
+
+    plane = await rate_then_comment(adapter, slack_manifest(), "C1", "4.4", tmp_path)
+
+    confirmation, answer = (json.loads(post.content) for post in api.posted())
+    assert confirmation["text"] == accepted("up") and "thread_ts" not in confirmation
+    assert answer["text"] == "Comment recorded." and answer["thread_ts"] == "99.1"
+    assert [r.get("comment") for r in plane.rated()] == [None, "well sourced"]
+    assert len(plane.requests) == 2  # 세션 호출이 없다
