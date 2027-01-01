@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import sqlite3
 from dataclasses import dataclass
@@ -33,8 +34,10 @@ from aaestro.runtime.docker.engine import DockerEngine
 from aaestro.runtime.launcher import AgentLauncher
 from aaestro.runtime.names import NameKind, NameRow, hashed_name
 from aaestro.runtime.secret_source import EnvSecretSource
+from tests.fixtures.waiting import until
 from tests.unit.runtime.test_deployments import (
     ALPHA,
+    BETA,
     FIRST,
     SECOND,
     NoSleep,
@@ -45,6 +48,7 @@ from tests.unit.runtime.test_deployments import (
 from tests.unit.runtime.test_deployments import docker as docker  # noqa: F401
 from tests.unit.runtime.test_deployments import healthy as healthy  # noqa: F401
 from tests.unit.runtime.test_deployments import workspace as workspace  # noqa: F401
+from tests.unit.runtime.test_launcher import HeldClient
 from tests.unit.runtime.test_user_limits import two_graphs
 
 if TYPE_CHECKING:
@@ -360,7 +364,6 @@ async def test_a_corrupted_deployment_row_is_lost_alone_and_can_be_torn_down(wor
             shown = (await client.get(f"/v1/deployments/{alice}")).json()
             assert (shown["status"], column in shown["error"]) == ("lost", True)
             assert world.row() == before, "해체 전에 손상 행을 고쳐 썼다"
-            assert manager.in_use("agent", ALPHA)
             # 해체 전에도 손상 배포의 신원은 강제 지점을 통과하지 못한다
             assert world.live_identities() == {"bob", "operator"}
 
@@ -374,6 +377,22 @@ async def test_a_corrupted_deployment_row_is_lost_alone_and_can_be_torn_down(wor
 
     [logged] = errors(logs, ROW_EVENT)
     assert (logged["deployment_id"], logged["columns"]) == (alice, [column])
+
+
+@pytest.mark.parametrize(("column", "value"), ROWS)
+async def test_a_corrupted_deployment_row_alone_keeps_its_agent_in_use_until_torn_down(
+    world, column, value
+):
+    await world.manager().teardown(world.ids["operator"])  # 같은 에이전트를 쥔 다른 배포를 뺀다
+    world.spoil(column, value)
+    manager = world.manager()
+
+    async with running(manager) as client:
+        assert manager.in_use("agent", ALPHA)
+        torn = await client.delete(f"/v1/deployments/{world.ids['alice']}")
+
+        assert torn.json()["status"] == "stopped", torn.text
+        assert not manager.in_use("agent", ALPHA)
 
 
 async def test_a_row_corrupted_while_serving_does_not_fail_the_list_or_other_users_deploys(world):
@@ -449,6 +468,7 @@ async def test_teardown_finds_containers_by_label_when_no_name_is_readable(world
 
 async def test_teardown_reads_agents_from_the_name_rows_that_are_still_readable(world):
     """컨테이너가 없으면 라벨도 없다 — 남은 네트워크 행이 에이전트를 아는 유일한 단서다."""
+    await world.manager().teardown(world.ids["operator"])  # 같은 에이전트를 쥔 다른 배포를 뺀다
     for column in ("agents", "declared"):
         world.spoil(column, BAD_TEXT)
     world.spoil_names("kind", BAD_TEXT)
@@ -461,6 +481,7 @@ async def test_teardown_reads_agents_from_the_name_rows_that_are_still_readable(
         torn = await client.delete(f"/v1/deployments/{alice}")
 
     assert torn.json()["status"] == "stopped", torn.text
+    assert not manager.in_use("agent", ALPHA)
     assert hashed_name(NameKind.NETWORK, alice, ALPHA) in world.docker.removed_networks
 
 
@@ -606,6 +627,57 @@ async def test_teardown_ends_when_a_damaged_row_also_holds_a_name_to_rebuild(wor
 
         assert torn.json()["status"] == "stopped", torn.text
         assert world.containers("alice") == set()
+
+
+@pytest.mark.parametrize("declared", ["readable", "unreadable"])
+@pytest.mark.parametrize("removal_fails", [False, True])
+async def test_a_damaged_name_row_does_not_hide_a_start_still_being_cleaned_up(
+    world, removal_fails, declared
+):
+    """취소된 기동의 정리가 끝나기 전에는 몇 번을 해체해도 ``stopped`` 가 아니다."""
+    held = world.docker = HeldClient("create")
+    manager = world.manager()
+    manager.launcher.engine.cancel_wait_s = 0.01  # 취소된 기동의 정리를 엔진이 넘겨받게 한다
+    deploying = asyncio.create_task(manager.deploy(SECOND))
+    try:
+        await until(lambda: len(held.held) >= 1)
+        deploying.cancel()
+        await until(deploying.done, timeout_s=1.0)
+        [record] = [r for r in manager.store.list() if r.deployment_id not in world.ids.values()]
+        assert (record.status, record.agents, record.declared) == ("lost", (), (BETA,))
+        world.ids["cut"] = record.deployment_id
+        world.spoil_names("agent", BAD_TEXT, "cut")
+        if declared == "unreadable":
+            world.spoil("declared", BAD_TEXT, "cut")
+
+        for _ in range(2):
+            assert (await manager.teardown(record.deployment_id)).status == "lost"
+        held._remove_failures = int(removal_fails)
+    finally:
+        held.release()
+    await manager.launcher.engine.settle_cleanups()
+    assert bool(world.containers("cut")) is removal_fails
+
+    assert (await manager.teardown(record.deployment_id)).status == "stopped"
+    assert world.containers("cut") == set()
+
+
+async def test_teardown_during_reattach_does_not_count_the_prereserved_share_as_left(
+    world, monkeypatch
+):
+    """재부착이 미리 잡은 몫은 남은 기동이 아니다 — 차례를 기다리던 정상 배포도 바로 끝난다."""
+    manager, operator = world.manager(), world.ids["operator"]
+    reattach, torn = manager._reattach_record, []
+
+    async def after_teardown(*args: Any) -> None:
+        if not torn:
+            torn.append(await manager.teardown(operator))
+        await reattach(*args)
+
+    monkeypatch.setattr(manager, "_reattach_record", after_teardown)
+    await manager.reattach()
+
+    assert torn[0].status == "stopped", torn[0].error
 
 
 async def test_a_failed_name_rebuild_changes_no_row_and_the_next_teardown_finishes(world):

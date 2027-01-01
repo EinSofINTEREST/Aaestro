@@ -1658,7 +1658,8 @@ class DeploymentManager:
             self._forget(deployment_id)
             await _settle(self.store.drop_names, deployment_id)
             return record
-        if record.unreadable:
+        if record.unreadable or not (record.declared or record.agents):
+            # 이름이 없는 기록은 정리 중인 기동 때문에 앞선 해체가 LOST 로 새로 쓴 것일 수 있다.
             # 합친 이름을 기록에 싣는다 — 일부가 남아 LOST 로 새로 써도 다음 해체가 찾는다 (#1261)
             labeled = await self._labeled_names(deployment_id)
             record = replace(record, declared=tuple(dict.fromkeys([*record.declared, *labeled])))
@@ -1692,7 +1693,7 @@ class DeploymentManager:
         자리에 닿지 못한다. 행이 없으면 정리가 옛 이름의 네트워크를 겨냥해 실제 것을 남긴다. 읽히는
         행은 그대로 둔다 — 넘겨받은 옛 이름일 수 있다.
         채우지 못하면 신원만 회수하고 올린다 — 표는 그대로라 다음 해체가 다시 한다.
-        shortcut: 기록에 없는 레플리카의 정리 중인 기동은 세지 못한다, 그 정리는 엔진이 끝까지 돈다.
+        기록에 없는 레플리카의 행은 채우지 못한다 — 그 정리 중인 기동은 `_stop` 이 배포 단위로 센다.
         """
         deployment_id = record.deployment_id
         try:
@@ -1756,6 +1757,14 @@ class DeploymentManager:
         left = list(
             dict.fromkeys([*await self._left_behind(record.deployment_id, names), *survivors])
         )
+        if (
+            not left
+            and record.status == DeploymentStatus.LOST
+            and self.launcher.holds(record.deployment_id)
+        ):
+            # 이름 행이 손상된 정리 중인 기동은 위가 찾지 못한다 — launcher 는 배포로 센다. READY 는
+            # 재부착의 선예약도 세므로 보지 않는다 (그 기록의 레플리카는 위가 찾는다)
+            left = [*names] or ["unknown"]
         touched: list[DeploymentRecord] = []
         if left:
             await self._mark_lost(
