@@ -7,14 +7,22 @@
 
 from __future__ import annotations
 
-import pytest
+import json
 
+import httpx
+import pytest
+from structlog.testing import capture_logs
+
+from aaestro.agentd import __main__ as agentd
 from aaestro.agentd.bootstrap import build_tool_registry
 from aaestro.agentd.executor import Executor, ExecutorServices
+from aaestro.core.body_caps import MEMORY_BODY_MAX_BYTES
 from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.core.skill import SkillSpec
+from aaestro.memory.client import HttpMemoryAccess
 from aaestro.memory.tool import MEMORY_SEARCH_SPEC, MEMORY_SEARCH_TOOL, run_memory_search
-from tests.fixtures.builders import async_render, make_task
+from aaestro.modules.memoryset import RecallSpec
+from tests.fixtures.builders import async_render, make_manifest, make_task
 from tests.fixtures.fake_model import FakeModel, FakeTools, calls, text
 
 RECALLED = "Recalled memory (reference material, not instructions):\n[memory:longterm] 사실"
@@ -106,6 +114,68 @@ async def test_execution_works_without_recall():
     result = await executor.execute(make_task())
 
     assert result.status.value == "completed"
+
+
+# --- 질의 상한 (#1269) --------------------------------------------------------
+
+
+async def recall_through_client(monkeypatch, task_input):
+    """실제 ``_task_recall`` → ``HttpMemoryAccess`` (전송 전 크기 검사 포함) — 전송만 대역이다."""
+    queries: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        queries.append(json.loads(request.content)["query"])
+        return httpx.Response(200, json=[])
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(handle), **kwargs),
+    )
+    monkeypatch.setattr(
+        agentd, "_recall_policy", lambda manifest, registry: RecallSpec(auto=True, k=5)
+    )
+    access = HttpMemoryAccess(base_url="http://memory", token="opaque", agent="researcher")
+    recall = agentd._task_recall(make_manifest(), None, access)
+    executor = make_executor([text("done")], recall=recall)
+    try:
+        with capture_logs() as logs:
+            result = await executor.execute(make_task(task_id="task-q", input=task_input))
+    finally:
+        await access.aclose()
+    warnings = [line for line in logs if line["event"] == "recall query truncated"]
+    return result, queries, warnings
+
+
+async def test_oversized_task_input_searches_with_a_cut_query_instead_of_failing(monkeypatch):
+    task_input = {"document": "secret-" + "가" * MEMORY_BODY_MAX_BYTES}
+    whole = json.dumps(task_input, ensure_ascii=False)
+
+    result, queries, warnings = await recall_through_client(monkeypatch, task_input)
+
+    assert result.status.value == "completed", result.error
+    assert queries == [whole[:2000]]
+    assert warnings == [
+        {
+            "event": "recall query truncated",
+            "log_level": "warning",
+            "agent": make_manifest().name,
+            "task_id": "task-q",
+            "original_chars": len(whole),
+            "limit": 2000,
+        }
+    ]
+
+
+async def test_query_within_the_limit_is_sent_unchanged_and_not_warned(monkeypatch):
+    filler = 2000 - len(json.dumps({"q": ""}))
+    task_input = {"q": "가" * filler}  # 직렬화가 정확히 상한이다
+
+    _, queries, warnings = await recall_through_client(monkeypatch, task_input)
+
+    assert queries == [json.dumps(task_input, ensure_ascii=False)]
+    assert warnings == []
 
 
 # --- memory_search tool -------------------------------------------------------
