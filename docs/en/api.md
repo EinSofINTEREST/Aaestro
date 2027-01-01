@@ -2820,9 +2820,13 @@ The key does not come back either. Response headers are an allowlist too (`conte
 `content-encoding`, `request-id` / `x-request-id`, `retry-after` / `retry-after-ms`,
 `x-should-retry`, `anthropic-ratelimit-*`, `x-ratelimit-*`), and any copy or identifiable fragment
 of the key in their values is masked — also in another letter case, percent-encoded, or inside
-standard or URL-safe base64. The proxy refuses to start (`CFG_001`, naming only the setting and
+standard or URL-safe base64, whether the encoded bytes are the UTF-8 or the latin-1 form of the key
+(the proxy sends latin-1). The proxy refuses to start (`CFG_001`, naming only the setting and
 position) with a provider key or remote MCP token shorter than 8 bytes, the shortest the base64
-masking can keep from being decoded back. An allowlisted MCP token set to an empty string does not stop startup;
+masking can keep from being decoded back; a key with non-ASCII characters is measured by the shorter of its UTF-8 and
+latin-1 forms. An allowed header value that is not ASCII comes back with
+the bytes the upstream sent; it is checked for the key both as latin-1 and as UTF-8, and if the two
+readings mask differently the whole value is masked. An allowlisted MCP token set to an empty string does not stop startup;
 a request that needs it fails with `CFG_002` instead. A successful (2xx) answer streams through unchanged; any other answer is
 read (up to 64 KiB, decompressed by the proxy itself for `gzip` / `deflate` and only up to that cap),
 every string in its JSON body is masked, and for `401` / `403` the message is replaced with a fixed

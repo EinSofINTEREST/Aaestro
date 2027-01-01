@@ -443,11 +443,29 @@ def test_the_short_entry_of_a_key_list_is_named_by_its_position():
 
 
 def test_the_minimum_counts_utf8_bytes_not_characters():
-    """가림은 키의 UTF-8 바이트를 base64 로 본다 — 4글자 · 8바이트 키는 뜬다."""
+    """latin-1 로 쓸 수 없는 키는 UTF-8 바이트로 잰다 — 4글자 · 8바이트 키는 뜬다."""
     key = "가나ab"
     assert len(key) < MIN_SECRET_BYTES <= len(key.encode())
 
     settings({**REGISTRY_ENV, "ANTHROPIC_API_KEY": key})
+
+
+@pytest.mark.parametrize(
+    ("key", "starts"), [("éàüö", False), ("éàüöéàü", False), ("éàüöéàüö", True)]
+)
+def test_the_minimum_counts_the_latin_1_bytes_the_proxy_sends(key, starts):
+    """UTF-8 로는 길어도 실제로 보내는 latin-1 바이트가 짧으면 뜨지 않는다 (#1281)."""
+    assert len(key.encode()) >= MIN_SECRET_BYTES
+    environ = {**REGISTRY_ENV, "ANTHROPIC_API_KEY": key}
+    if starts:
+        settings(environ)
+        return
+    with pytest.raises(AaestroError) as caught:
+        settings(environ)
+
+    assert caught.value.code == "CFG_001"
+    assert caught.value.details["settings"] == ["ANTHROPIC_API_KEY"]
+    assert key not in str(caught.value) + str(caught.value.details)
 
 
 @pytest.mark.parametrize("token", [f"  {LONG_ENOUGH} ", f"{LONG_ENOUGH}\n", f" {TOO_SHORT[:5]} "])

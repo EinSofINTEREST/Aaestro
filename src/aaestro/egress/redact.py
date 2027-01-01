@@ -8,14 +8,15 @@ Injection). upstream 이 인증 실패 본문 · 디버그 헤더에 그 값이�
 from __future__ import annotations
 
 import base64
+import contextlib
 import functools
 import json
 import math
 import re
 import zlib
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote_to_bytes
 
 import httpx
 
@@ -47,12 +48,14 @@ def redact(text: str, secret: str | Sequence[str]) -> str:
     upstream 이 되비추는 모양을 넷으로 본다:
 
     1. **URL 인코딩** — ``%XX`` 가 든 토막은 풀어서 아래 기준으로 대조하고, 걸리면 그 토막을 가린
-       결과를 다시 인코딩해 넣는다 (풀린 제어 문자가 헤더로 나가지 않게)
+       결과를 다시 인코딩해 넣는다 (풀린 제어 문자가 헤더로 나가지 않게). 푼 바이트는 latin-1 ·
+       UTF-8 두 해석으로 본다 (``_mask_bytes``)
     2. **키 전체** — 대소문자를 무시한다. 대소문자만 바꾼 값도 키를 그대로 복원한다
     3. **base64** (표준 · URL-safe) — 키 앞에 붙는 바이트 수(``Bearer `` · ``user:`` 같은 감싼
        형태)에 따라 같은 키도 세 가지 정렬로 인코딩된다. 앞에 0 · 1 · 2 바이트를 둔 인코딩에서 키
        바이트만으로 정해지는 글자열을 가리고, 그 가운데 8자 이상이 든 토막도 가린다 — 인코딩은 키
-       전체를 되돌릴 수 있다. 대소문자가 뜻을 가지므로 여기는 그대로 대조한다
+       전체를 되돌릴 수 있다. 대소문자가 뜻을 가지므로 여기는 그대로 대조한다. 키의 바이트는
+       UTF-8 과 프록시가 실제로 보내는 latin-1 둘 다 본다 (``encoded_forms``, #1281)
     4. **조각** — 키 문자 집합(영숫자 · ``_`` · ``-``)의 토막 가운데 키의 **앞이나 뒤** 와 같은
        4자 이상(provider 는 ``sk-proj-****abcd`` · ``sk-...abcd`` 처럼 앞 접두와 뒤 4자를 싣는다),
        키 **안 어디든** 들어 있는 8자 이상. 대소문자를 무시한다. 8자 미만의 가운데 조각은 우연히
@@ -73,12 +76,31 @@ def redact(text: str, secret: str | Sequence[str]) -> str:
     return _redact_plain(text, secret)
 
 
+def redact_header(value: str, secret: str | Sequence[str]) -> str:
+    """Mask ``secret`` in a header value read as latin-1, whichever charset echoed it (#1281).
+
+    값은 바이트를 latin-1 로 읽은 글이라, UTF-8 로 되비친 ASCII 밖의 자격은 그 글에 안 보인다.
+    """
+    return _mask_bytes(value.encode("latin-1"), lambda text: redact(text, secret)).decode("latin-1")
+
+
+def _mask_bytes(data: bytes, mask: Callable[[str], str]) -> bytes:
+    """``data`` 를 latin-1 · UTF-8 두 글로 읽어 가린다.
+
+    두 결과의 바이트가 다르면 어느 쪽도 온전히 가렸다고 볼 수 없어 전체를 가린다. ASCII 자격은 두
+    해석이 같아 그 자리만 가려진다.
+    """
+    as_latin1 = mask(data.decode("latin-1")).encode("latin-1")
+    as_utf8 = mask(data.decode("utf-8", "surrogateescape")).encode("utf-8", "surrogateescape")
+    return as_latin1 if as_latin1 == as_utf8 else REDACTED.encode()
+
+
 def _redact_percent(run: str, secret: str) -> str:
     if "%" not in run:
         return run
-    decoded = unquote(run)
-    masked = _redact_plain(decoded, secret)
-    return run if masked == decoded else quote(masked, safe="[]")
+    data = unquote_to_bytes(run)
+    masked = _mask_bytes(data, lambda text: _redact_plain(text, secret))
+    return run if masked == data else quote(masked, safe="[]")
 
 
 def _redact_plain(text: str, secret: str) -> str:
@@ -102,21 +124,34 @@ def _base64_patterns(secret: str) -> tuple[tuple[str, ...], frozenset[str]]:
     return tuple(needles), frozenset(windows)
 
 
+def encoded_forms(secret: str) -> list[bytes]:
+    """The bytes an upstream may have seen or stored ``secret`` as: UTF-8, and latin-1 if it fits.
+
+    프록시는 자격을 latin-1 로 보낸다 (#1277) — ASCII 자격은 둘이 같아 하나다.
+    """
+    forms = [secret.encode()]
+    if not secret.isascii():
+        with contextlib.suppress(UnicodeEncodeError):  # latin-1 밖의 글자 — UTF-8 형태뿐이다
+            forms.append(secret.encode("latin-1"))
+    return forms
+
+
 def _base64_needles(secret: str) -> list[str]:
-    data = secret.encode()
     needles = []
-    for lead in range(3):
-        encoded = base64.b64encode(bytes(lead) + data).decode()
-        # 앞의 채움 바이트와 섞인 글자, 뒤에 올 미지의 바이트와 섞일 마지막 묶음을 뺀다
-        stable = encoded[(lead * 8 + 5) // 6 : 4 * ((lead + len(data)) // 3)]
-        needles += [stable, stable.replace("+", "-").replace("/", "_")]
+    for data in encoded_forms(secret):
+        for lead in range(3):
+            encoded = base64.b64encode(bytes(lead) + data).decode()
+            # 앞의 채움 바이트와 섞인 글자, 뒤에 올 미지의 바이트와 섞일 마지막 묶음을 뺀다
+            stable = encoded[(lead * 8 + 5) // 6 : 4 * ((lead + len(data)) // 3)]
+            needles += [stable, stable.replace("+", "-").replace("/", "_")]
     return [n for n in needles if len(n) >= _MIN_INNER_CHARS]
 
 
 MIN_SECRET_BYTES = next(n for n in range(1, 64) if len(_base64_needles("x" * n)) == 6)
-"""가림이 보장되는 키의 최소 UTF-8 바이트 수 (#903) — 세 정렬 모두에서 키 바이트만으로 정해지는
-base64 글자열이 8자 이상인 가장 짧은 길이 (지금은 8). 더 짧은 키는 어떤 정렬의 base64 가 가려지지
-않아 원문이 되돌아간다 — 프록시는 그런 키로 기동하지 않는다 (``egress.__main__``)."""
+"""가림이 보장되는 키의 최소 바이트 수 (#903) — 세 정렬 모두에서 키 바이트만으로 정해지는 base64
+글자열이 8자 이상인 가장 짧은 길이 (지금은 8). 더 짧은 키는 어떤 정렬의 base64 가 가려지지 않아
+원문이 되돌아간다 — 프록시는 ``encoded_forms`` 중 가장 짧은 것이 이보다 짧은 키로 기동하지 않는다
+(``egress.__main__``)."""
 
 
 def _holds_window(token: str, windows: frozenset[str]) -> bool:
@@ -229,6 +264,8 @@ __all__ = [
     "MIN_SECRET_BYTES",
     "REDACTED",
     "WITHHELD_MESSAGE",
+    "encoded_forms",
     "error_body",
     "redact",
+    "redact_header",
 ]
