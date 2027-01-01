@@ -2929,7 +2929,10 @@ runtime 이 에이전트보다 먼저 해시 이름 (`aaestro-` + 16진수 20자
   `ACC_002` 를 받는다), `misconfigured` (레지스트리가 피호출자 자신의 자격을 거절 — 운영자가 고칠
   설정이고 상태가 바뀔 때 한 번 ERROR 로그), `malformed` (지나치게 긴 표도 여기서 센다), `too_deep`, `unsupported`. SDK 가 JSON-RPC 오류 코드로 거절한 요청도 센다 (#724) — 해석할
   수 없는 JSON, JSON-RPC 모양이 아닌 요청, 잘못된 params, 틀린 `A2A-Version` 은 `malformed`, 없는
-  메서드는 `unsupported`. 응답 코드로 세므로 검사를 지난 뒤 SDK 가 낸 같은 코드도 든다. 해석할 수 없는 본문은 SDK 에 닿기 전에 `-32700` 으로 답하고, SDK 가 이런
+  메서드는 `unsupported`. 응답 코드로 세므로 검사를 지난 뒤 SDK 가 낸 같은 코드도 든다. 위의 본문 상한 말고도 다음 셋은 SDK 에 닿기 전,
+  호출자 확인보다 먼저 답하고 모두 `malformed` 로 세며 받은 값을 싣지 않는다: 해석할 수 없는 본문 (`-32700`, `id: null`),
+  짝 없는 surrogate 가 든 요청 `id` (`-32600`, `id: null`, #1277), 짝 없는 surrogate 가 어느 자리든 (키 포함) 든
+  `params` (`-32602`, #1296). SDK 가 이런
   거절에 요청마다 남기는 로그 (일부는 traceback 이 붙은 ERROR) 는 버린다 — 집계는 메트릭이 한다.
   SDK 의 내부 오류는 그대로 ERROR 로 남는다. 호출자 이름은 라벨이 아니다 —
   확인되지 않은 주장이다. Control API 와 A2A 포트의 에이전트 카드는 둘 다 push 알림을

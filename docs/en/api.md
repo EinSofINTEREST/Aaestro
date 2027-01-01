@@ -3276,7 +3276,10 @@ With or without a registry, an agent's A2A port answers two things only: the age
   rejects with a JSON-RPC error code are counted too (#724): unparseable JSON, a request that is
   not JSON-RPC, invalid params and a wrong `A2A-Version` as `malformed`, an unknown method as
   `unsupported`. They are counted by the response code, so the same codes raised by the SDK after
-  the guard admitted a request count as well. An unparseable body is answered with `-32700` before it reaches the SDK, and the
+  the guard admitted a request count as well. Besides the size cap above, three refusals are answered before the request reaches the SDK
+  and before the caller is checked, all counted as `malformed` and none carrying the received value: an unparseable body
+  (`-32700`, `id: null`), a request `id` with an unpaired surrogate (`-32600`, `id: null`, #1277), and `params` with an
+  unpaired surrogate anywhere, keys included (`-32602`, #1296). The
   SDK's per-request logs for these refusals (ERROR with a traceback for some) are dropped — the
   metric does the counting. The SDK's internal errors are still logged at ERROR. The caller's name is not a label: it is an unverified claim. The agent card on
   both the Control API and the A2A port advertises no push notifications, since the server refuses

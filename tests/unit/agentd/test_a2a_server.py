@@ -1159,6 +1159,91 @@ async def test_an_unreturnable_id_is_refused_before_the_caller_is_checked(inject
     assert _counted(metrics) == {"malformed": 1.0}
 
 
+PARAMS_POSITIONS: dict[str, tuple[tuple[str | int, ...], Any]] = {
+    # 형태가 틀린 자리 — SDK 의 오류 문자열이 받은 값을 되실어 -32603 이 되던 것 (#1296)
+    "params": ((), "@"),
+    "metadata": (("metadata",), "@"),
+    "parts": (("message", "parts"), "@"),
+    "message-metadata": (("message", "metadata"), "@"),
+    "part-metadata": (("message", "parts", 0, "metadata"), "@"),
+    "extensions": (("message", "extensions"), "@"),
+    "reference-task-ids": (("message", "referenceTaskIds"), "@"),
+    # 형태는 맞는 자리
+    "message-id": (("message", "messageId"), "@"),
+    "context-id": (("message", "contextId"), "@"),
+    "task-id": (("message", "taskId"), "@"),
+    "role": (("message", "role"), "@"),
+    "part-text": (("message", "parts", 0), {"text": "@"}),
+    "part-data": (("message", "parts", 0), {"data": {"a": ["@"]}}),
+    "part-data-key": (("message", "parts", 0), {"data": {"@": 1}}),
+    "metadata-value": (("message", "metadata"), {"k": "@"}),
+    "metadata-key": (("metadata",), {"@": 1}),
+    "unknown-field": (("@",), 1),
+}
+"""``@`` 자리에 시험할 글자를 넣는다 — ``params`` 안의 위치와 그 자리에 둘 값."""
+
+
+def _params_with(position: str, raw: bytes) -> bytes:
+    """정상 위임의 ``params`` 한 자리를 바꾼 요청 본문."""
+    from tests.fixtures.builders import make_task
+
+    path, value = PARAMS_POSITIONS[position]
+    holder: dict = {"params": _sent(make_task().model_copy(update={"run_id": "direct-t"}))}
+    *parents, last = ("params", *path)
+    target: Any = holder
+    for key in parents:
+        target = target[key]
+    target[last] = value
+    return json.dumps(holder["params"]).encode().replace(b"@", raw)
+
+
+@pytest.mark.parametrize("mode", ["injected", "registry_mode"])
+@pytest.mark.parametrize("method", ["SendMessage", "SendStreamingMessage"])
+@pytest.mark.parametrize("position", PARAMS_POSITIONS)
+async def test_a_surrogate_anywhere_in_params_is_refused_before_the_task_runs(
+    mode, method, position, request, caplog
+):
+    """자리와 무관하게 같은 -32602 이고 한 번 센다 — 내부 오류 · ERROR · 받은 값이 없다 (#1296)."""
+    import logging
+
+    request.getfixturevalue(mode)
+    metrics = Metrics()
+    app = build_a2a_app(manifest(PLANNER), invoke, metrics=metrics)
+    headers = _admitted_headers(mode, app)
+    params = _params_with(position, b"leak\\ud800")
+
+    with caplog.at_level(logging.DEBUG):
+        answer = await _raw(app, _rpc(method, "@").replace(b'"@"', params), headers)
+
+    found = answer.json()
+    assert (answer.status_code, found["id"], found["error"]["code"]) == (200, "probe", -32602)
+    assert "leak" not in answer.text and "ud800" not in answer.text
+    assert _counted(metrics) == {"malformed": 1.0}
+    assert [r.name for r in caplog.records if r.levelno >= logging.WARNING] == []
+    assert "leak" not in ascii(caplog.text)
+
+
+@pytest.mark.parametrize(
+    "raw", ["한글 😀".encode(), b"\\ud55c", b"\\ud83d\\ude00"], ids=["utf8", "escape", "pair"]
+)
+@pytest.mark.parametrize("position", ["metadata-value", "metadata-key", "context-id"])
+async def test_non_ascii_params_still_run_the_task(injected, position, raw):
+    """비 ASCII 와 짝이 맞는 surrogate 는 정상 글자다 (#1296)."""
+    from aaestro.core.agent import TaskResult
+
+    async def done(task):
+        return TaskResult.completed(task, output={"answer": "ok"})
+
+    metrics = Metrics()
+    app = build_a2a_app(manifest(PLANNER), done, metrics=metrics)
+    body = _rpc("SendMessage", "@").replace(b'"@"', _params_with(position, raw))
+
+    answer = await _raw(app, body, _admitted_headers("injected", app))
+
+    assert "result" in answer.json()
+    assert _counted(metrics) == {}
+
+
 @pytest.mark.parametrize("raw_id", [b'"probe"', b'"\xed\x95\x9c"', b'"\\ud55c"', b"7", b"NaN"])
 async def test_the_sdk_receives_the_body_exactly_as_sent(injected, raw_id):
     """다시 직렬화하면 큰 수 · 중복 키 · 공백이 달라진다 — 받은 바이트 그대로 넘긴다 (#1277)."""
