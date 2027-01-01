@@ -565,14 +565,20 @@ POST /v1/drain           # graceful drain 개시
    drain 이 기다린다. 응답이 떠난 뒤의 정리 실패는 WARN 으로 남는다. A2A 로 받은 태스크는 대상이
    아니다 — 키 공간이 다르다 (03 A2A Client Rules 8). 그것은 호출자의 마감으로 멈춘다 (03 A2A Client Rules 4).
    runtime 의 cancel 요청은 태스크 timeout 이 아니라 전용 짧은 상한 (`DEFAULT_CANCEL_TIMEOUT_S`, 10초) 을 쓴다
-7. 본문에는 상한이 있다 (#774, `agentd.server.MAX_BODY_BYTES`, 4 MiB) — Control API 의 모든 인증 경로에
-   적용되고, 토큰 확인 **뒤에** 다 읽기 전에 본다: 선언한 `Content-Length` 가 넘으면 읽지 않고, 길이
-   선언이 없으면 누적이 넘는 청크에서 멈춰 `413` + `VAL_002` (`connection: close`) 이다. 읽다가 끊긴
-   요청은 본문 해독 실패와 같은 `400` 이다. 값은 JSON 본문 크기 기준이고 렌더의 태스크 입력 전송 상한
+7. 본문에는 상한이 있다 (#774, `core/body_caps.py` `AGENTD_BODY_MAX_BYTES`, 4 MiB) — Control API 의 모든 인증 경로에
+   적용되고, 토큰 확인 **뒤** 첫 본문 읽기에서 본다 (`body_limit.BodyCap`). 넘칠 때의 **공용 규칙** 은
+   control plane · agentd · Memory Service · 이그레스 프록시 · A2A 서버가 같다 (#1263): 총 수신량
+   `상한 + min(상한, 16 MiB)` 까지, 버리기 시작한 뒤 5초까지 읽어 버리고 `413` + `VAL_002` (`connection: close`)
+   이다 — 읽지 않고 닫으면 커널의 RST 로 클라이언트가 413 대신 끊김을 본다. 선언한 `Content-Length` 가 그
+   한도를 넘으면 한 바이트도 읽지 않는다. 한도를 넘으면 클라이언트는 413 대신 끊김을 볼 수 있다 (A2A 의
+   응답 모양과 읽어 버리는 조건은 03 A2A Client Rules 1). 읽다가 끊긴 요청은 본문 해독 실패와 같은 `400`
+   이다. 값은 JSON 본문 크기 기준이고 렌더의 태스크 입력 전송 상한
    (`RENDER_INPUT_MAX_BYTES`, 약 4 MB, 직렬화 크기) 과 단위가 다르다 (JSON 이스케이프로 최대 6배) —
-   노드 입력은 크기 상한이 없는 graph state 에서 오므로 control plane 의 1 MiB (`DEFAULT_BODY_LIMIT`) 보다
-   클 수 있다. `body_limit.read_capped` 가 control plane 의 `guard_body` 와 같은 구현이다
-8. runtime 은 agentd 의 typed 4xx 를 닫힌 집합 (`VAL_001` · `VAL_002` × 400 · 405 · 413) 만 그 코드로 복원하고 (비재시도, 문구는 runtime 고정 — 에이전트의 message · details 는 올리지 않는다), 그 밖의 코드 · 형식은 `RT_002` 다 (#791). `/stream` 은 그 상태일 때만 상한까지 본문을 읽고, 그 밖의 경로는 비2xx 본문을 상한 (`CONTROL_REFUSAL_BODY_MAX_BYTES`, 16 KiB) 까지만 읽는다 — 넘으면 복원 없이 `RT_002` 다. 해석할 수 없는 2xx 본문 · 스트림 프레임 (JSON · UTF-8 · 검증 · 깊은 중첩, 모양 · 상한을 어긴 `signals` 포함 — 필드가 없거나 null 인 응답은 그대로 받는다, #1093) 도 받은 값을 싣지 않는 비재시도 `RT_002` 이고, 결과를 쓰지 않는 `cancel` · `reload` · `drain` 은 2xx 본문을 해석하지 않는다 (#762). 스트림이 아닌 2xx 본문 (모든 경로 — `cancel` · `reload` · `drain` 포함) 은 상한 (`CONTROL_RESPONSE_BODY_MAX_BYTES`, 4 MiB — `agentd.server.MAX_BODY_BYTES` 와 같은 값, runtime 은 agentd 를 import 하지 않아 따로 둔다) 까지만 읽는다: 선언한 `Content-Length` 가 넘으면 읽지 않고, 선언이 없거나 ASCII 숫자가 아니면 누적이 넘는 청크에서 멈춘다 (`kind: body`). `/stream` 의 2xx 는 길이 선언을 보지 않고 프레임 (SSE 한 줄 — CR · LF · CRLF 사이의 바이트) 하나의 길이만 같은 상한으로 본다 — 줄 끝 없이 넘으면 그 청크에서 멈춘다 (`kind: frame`). 스트림 전체 길이는 태스크 timeout 이 묶는다. 넘으면 연결을 닫고 받은 값을 싣지 않는 비재시도 `RT_002` (`details`: `kind` · `size_bytes` · `limit`) 다 (#1221). Control API 응답의 identity 가 아닌 `content-encoding` 은 상태와 무관하게 풀지 않고 `RT_002` 다 (요청은 `accept-encoding: identity`)
+   노드 입력은 크기 상한이 없는 graph state 에서 오므로 control plane 의 1 MiB (`CONTROL_PLANE_BODY_MAX_BYTES`)
+   보다 클 수 있다. 보내는 쪽도 같은 상수로 전송 전에 잰다 (`refuse_oversized` 훅 — runtime `ControlClient`,
+   `HttpMemoryAccess`, A2A 호출자, `ResponseDelivery`): 비재시도 `VAL_002` (`details.kind: too_large`,
+   `size_bytes` · `limit`, 값 없음)
+8. runtime 은 agentd 의 typed 4xx 를 닫힌 집합 (`VAL_001` · `VAL_002` × 400 · 405 · 413) 만 그 코드로 복원하고 (비재시도, 문구는 runtime 고정 — 에이전트의 message · details 는 올리지 않는다), 그 밖의 코드 · 형식은 `RT_002` 다 (#791). `/stream` 은 그 상태일 때만 상한까지 본문을 읽고, 그 밖의 경로는 비2xx 본문을 상한 (`CONTROL_REFUSAL_BODY_MAX_BYTES`, 16 KiB) 까지만 읽는다 — 넘으면 복원 없이 `RT_002` 다. 해석할 수 없는 2xx 본문 · 스트림 프레임 (JSON · UTF-8 · 검증 · 깊은 중첩, 모양 · 상한을 어긴 `signals` 포함 — 필드가 없거나 null 인 응답은 그대로 받는다, #1093) 도 받은 값을 싣지 않는 비재시도 `RT_002` 이고, 결과를 쓰지 않는 `cancel` · `reload` · `drain` 은 2xx 본문을 해석하지 않는다 (#762). 스트림이 아닌 2xx 본문 (모든 경로 — `cancel` · `reload` · `drain` 포함) 은 상한 (`CONTROL_RESPONSE_BODY_MAX_BYTES`, 4 MiB — 요청 상한 `AGENTD_BODY_MAX_BYTES` 와 값은 같지만 방향이 다른 별개의 상한이다) 까지만 읽는다: 선언한 `Content-Length` 가 넘으면 읽지 않고, 선언이 없거나 ASCII 숫자가 아니면 누적이 넘는 청크에서 멈춘다 (`kind: body`). `/stream` 의 2xx 는 길이 선언을 보지 않고 프레임 (SSE 한 줄 — CR · LF · CRLF 사이의 바이트) 하나의 길이만 같은 상한으로 본다 — 줄 끝 없이 넘으면 그 청크에서 멈춘다 (`kind: frame`). 스트림 전체 길이는 태스크 timeout 이 묶는다. 넘으면 연결을 닫고 받은 값을 싣지 않는 비재시도 `RT_002` (`details`: `kind` · `size_bytes` · `limit`) 다 (#1221). Control API 응답의 identity 가 아닌 `content-encoding` 은 상태와 무관하게 풀지 않고 `RT_002` 다 (요청은 `accept-encoding: identity`)
 
 ## Execution Loop (agentd internals)
 

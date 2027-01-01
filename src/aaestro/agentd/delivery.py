@@ -20,7 +20,7 @@ from aaestro.core.body_caps import DELIVER_BODY_MAX_BYTES, refuse_oversized
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 
 DELIVER_PATH = "/v1/access/a2a/deliver"
-"""control plane 라우트 — ``orchestrator.access_api.DELIVER_ROUTE`` 와 같다."""
+"""control plane 라우트 — ``orchestrator.bodies.DELIVER_ROUTE`` 와 같다."""
 REQUEST_TIMEOUT_S = 10.0
 """한 번의 전달 상한 — 실행기가 태스크의 남은 마감으로 한 번 더 자른다."""
 
