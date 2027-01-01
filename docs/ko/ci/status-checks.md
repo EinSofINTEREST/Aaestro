@@ -23,14 +23,23 @@
 | `Type Check` | `ci-quality.yml` / `typecheck` | `make typecheck` — mypy (`src/aaestro/core` strict) | Yes |
 | `Test` | `ci-quality.yml` / `test` | `make test` — pytest unit + 커버리지 70% 강제 | Yes |
 | `Integration Test` | `ci-quality.yml` / `integration` | `make test-integration` — Docker 기반 통합 테스트. Postgres 16 · redis-stack 서비스 컨테이너로 checkpointer 테스트를 실행 | Yes |
-| `Commit Lint` | `ci-convention.yml` / `commit-lint` | PR 의 모든 커밋 메시지 `[카테고리]:` 포맷 강제 | Yes |
+| `Commit Lint` | `ci-convention.yml` / `commit-lint` | merge 커밋 (부모 2개 이상, 제목 무관) 을 뺀 PR 의 모든 커밋 메시지 `[카테고리]:` 포맷 강제 | Yes |
 | `PR Title Lint` | `ci-convention.yml` / `pr-title-lint` | PR 타이틀 `[카테고리#이슈번호] 제목` (또는 `[카테고리#이슈번호]: 제목`) 엄격 강제 (PR only) | Yes |
-| `Linked Issue Check` | `ci-convention.yml` / `linked-issue` | closing reference 최소 1개 검증 (`closingIssuesReferences.totalCount ≥ 1`, PR only; bot allowlist 적용) | Yes |
+| `Linked Issue Check` | `ci-convention.yml` / `linked-issue` | closing reference 최소 1개 검증 (`closingIssuesReferences.totalCount ≥ 1`, PR only; bot allowlist 적용). PR 의 base 가 기본 브랜치일 때만 실행 | Yes |
 | `Docs Sync Check` | `ci-docs.yml` / `docs-sync` | `docs/en` ↔ `docs/ko` 구조 미러 + 언어 선택자 존재 검증 | Yes |
 | `Review Presence` | `ci-review.yml` / `judge` (commit status) | 리뷰로 인정할 것이 최소 1개인지 보고 — [Review Presence](#review-presence) 참고. 정보성이며 머지 게이트 아님 (Ruleset 미등록) | No |
 | `Benchmark Regression` | `ci-bench.yml` / `bench` | main push 에서 `make bench` JSON 을 `bench-baseline` artifact 로 저장, PR 에서는 그것과 비교해 평균이 25% 이상 느려지면 경고 (annotation + summary). 입력을 읽을 수 없거나 기준선이 없으면 비교를 생략. 실패하지 않는다 — 정보성, 머지 게이트 아님 | No |
 | `Branch Name Lint` | `ci-convention.yml` / `branch-lint` | `{카테고리}/#{이슈번호}/{요약}` 위반 경고 — 정보성 | No |
 | `E2E Test` | `ci-nightly.yml` / `e2e` | Nightly 전체 스택 실행 (fake LLM provider) — 머지 게이트 아님 | No |
+
+## 메타 브랜치로 가는 PR
+
+Ruleset `main-merge-gate` 는 기본 브랜치 (`~DEFAULT_BRANCH`) 만 대상으로 하므로, base 가
+메타 브랜치인 PR 에서는 위의 어떤 체크도 *필수* 가 아니다
+([conventions.md](conventions.md#15-메타-브랜치로-가는-sub-pr)). 품질 · 문서 · 컨벤션
+워크플로는 거기서도 돌지만, `Linked Issue Check` 는 job `if` 로 건너뛴다. 기본 브랜치에서는
+달라지는 것이 없다: job 이 돌고 체크는 그대로 필수다. GitHub 문서에 따르면 조건으로 건너뛴
+job 은 성공으로 보고되며, 필수 체크여도 머지를 막지 않는다.
 
 ## Review Presence
 
