@@ -1571,16 +1571,10 @@ class AgentLauncher:
         배포 매니저는 이것이 거짓일 때만 그 배포의 주체 기억을 놓는다 — 남은 몫이 운영자 몫으로
         읽혀 사용자 합계에서 빠지지 않게.
         """
-        return (
-            any(dep == deployment and not la.stopped for (dep, _, _), la in self.launched.items())
-            or any(dep == deployment for dep, _, _ in (*self._reserved, *self._admitted))
-            or any(dep == deployment for dep, _ in self._settling.values())
-            or any(o.deployment == deployment for o in self._orphans.values())
-            or any(dep == deployment for dep, _ in (*self.sidecars_held, *self.sidecars_reserved))
-        )
+        return bool(self.agents_held(deployment))
 
     def agents_held(self, deployment: str) -> set[str]:
-        """`holds` 가 세는 표들의 에이전트 이름 — 기록이 잃은 이름을 해체가 찾는다 (#1261)."""
+        """이 배포의 몫을 세는 표들의 에이전트 이름 — 기록이 잃은 이름을 해체가 찾는다 (#1261)."""
         running = (key for key, la in self.launched.items() if not la.stopped)
         pairs = [
             *((dep, name) for dep, name, _ in (*running, *self._reserved, *self._admitted)),

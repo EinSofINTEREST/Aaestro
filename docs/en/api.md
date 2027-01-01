@@ -931,7 +931,7 @@ ready replica. Peer display names (`metadata.display_name`) travel separately in
 | `degraded` | the deployment is `ready`, but at least one replica is not right now (see `state` below) |
 | `failed` | a step failed; **everything this deployment started was stopped again** |
 | `stopped` | torn down through `DELETE` |
-| `lost` | after a restart, at least one container was gone — or a container could not be removed, or a rolled-back start was still being cleaned up by the engine, or the deployer's limits row could not be decoded at reattach, or the deployment record row itself is damaged; tear it down again to finish |
+| `lost` | after a restart, at least one container was gone — or a container could not be removed, or a rolled-back start was still being cleaned up by the engine, or the deployer's limits row could not be decoded at reattach, or the deployment record row itself is damaged, or a teardown could not list the deployment's containers; tear it down again to finish |
 
 `degraded` is never stored. It is computed when the deployment is read, from the supervision
 state of its replicas, and turns back into `ready` by itself once they recover. Everything that
@@ -1029,7 +1029,14 @@ restart it is reattached or shown as `lost`, and tearing it down again removes w
 containers are found by their agent label. A container whose `aaestro.deployment` label names
 another deployment is left alone; one without the label (started before it existed) is removed
 only if no other live deployment declares that agent. A container whose labels cannot be read is
-not removed either: the deployment stays `lost` and the next teardown looks again. The MCP sidecars
+not removed either: the deployment stays `lost` and the next teardown looks again. The teardown of a `lost`
+deployment, damaged record or not, does not rely on the recorded agent names alone: it adds the agents the
+control plane still holds for that deployment (containers it failed to remove, starts still being cleaned up,
+sidecar shares) and those of the containers labeled `aaestro.deployment=<id>`, and looks at both again at the end.
+Whatever is left is named in `error` (`agent containers not removed: <agents>`). When an undamaged record's
+containers or labels cannot be read at the end, or one has no `aaestro.agent` label, the teardown still removes what
+it knows and the deployment stays `lost`; if nothing else is known to be left, `error` is
+`deployment containers could not be listed`. Remove a container without that label by hand, then tear down again. The MCP sidecars
 and the sidecar network belong to the deployment too: a teardown (and a rolled-back start) that
 cannot remove a sidecar or this deployment's sidecar network, cannot list the sidecars, or cannot
 read a sidecar's label (a label-less old sidecar whose owner cannot be checked is not removed) leaves the
