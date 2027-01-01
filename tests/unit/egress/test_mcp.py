@@ -1058,7 +1058,7 @@ async def test_a_non_ascii_session_id_carrying_the_proxy_credential_is_refused(t
 @pytest.mark.parametrize(
     ("raw_id", "returned"),
     [
-        (b'"\\ud800"', "?"),
+        (b'"\\ud800"', None),
         (b"NaN", None),
         (b"-Infinity", None),
         (b"1e999", None),

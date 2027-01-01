@@ -656,10 +656,14 @@ def _http_error(refused: Refusal) -> JSONResponse:
 
 
 def _returnable_id(request_id: Any) -> Any:
-    """응답에 실을 수 있는 JSON-RPC id — 짝 없는 surrogate 는 치환하고, 문자열 · 수가 아닌 값과
+    """응답에 실을 수 있는 JSON-RPC id — 짝 없는 surrogate 가 든 문자열, 문자열 · 수가 아닌 값,
     JSON 이 아닌 수는 id 를 모를 때의 ``null`` 이다 (#1277)."""
     if isinstance(request_id, str):
-        return request_id.encode("utf-8", "replace").decode()
+        try:
+            request_id.encode("utf-8")
+        except UnicodeEncodeError:
+            return None
+        return request_id
     if isinstance(request_id, bool):  # int 의 하위 타입이지만 JSON 의 수가 아니다
         return None
     if isinstance(request_id, int) or (isinstance(request_id, float) and math.isfinite(request_id)):

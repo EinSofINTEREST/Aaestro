@@ -834,7 +834,8 @@ class SdkRefusalCounter:
     SDK 디스패처가 guard 앞에서 거절한 요청을 셉니다 (#724). SDK 를 고치지 않으려 응답의
     JSON-RPC 오류 코드를 읽습니다. 해석할 수 없는 본문은 SDK 에 넘기지 않고 여기서 답합니다 —
     SDK 는 그 경우 요청마다 traceback 을 stderr 에 직접 쓰고 (``traceback.print_exc``), 깨진
-    UTF-8 · 너무 깊은 중첩은 내부 오류 (ERROR + traceback) 로 답합니다. 바깥의 ``BodyCap`` 이 올린
+    UTF-8 · 너무 깊은 중첩은 내부 오류 (ERROR + traceback) 로 답합니다. 응답에 되실을 수 없는
+    ``id`` 도 여기서 거절합니다 (#1277). 바깥의 ``BodyCap`` 이 올린
     상한 초과도 여기서 JSON-RPC 거절로 바꿉니다.
     """
 
@@ -856,11 +857,17 @@ class SdkRefusalCounter:
             # 클라이언트가 본문을 다 보내기 전에 끊었다 — 거절이 아니고 답할 상대도 없다
             return
         try:
-            body = _with_encodable_id(body)
+            request = json.loads(body)
         except (ValueError, RecursionError):
             # 원인 문자열을 싣지 않는다 — 깨진 UTF-8 의 메시지는 받은 바이트를 되비춘다
             await self._answer(send, build_error_response(None, JSONParseError()))
             self._counted(-32700)
+            return
+        if not _id_is_returnable(request):
+            # SDK 는 받은 id 를 응답에 되실어 500 이 된다 — 태스크를 돌리기 전에 거절한다 (#1277)
+            error = InvalidRequestError(message="request id is not encodable")
+            await self._answer(send, build_error_response(None, error))
+            self._counted(-32600)
             return
         replayed = False
 
@@ -918,18 +925,15 @@ class SdkRefusalCounter:
         await send({"type": "http.response.body", "body": content})
 
 
-def _with_encodable_id(body: bytes) -> bytes:
-    """요청 ``id`` 의 짝 없는 surrogate 를 치환한 본문 — 그 밖의 본문은 받은 바이트 그대로다.
-
-    SDK 는 받은 id 를 모든 응답에 되싣고, UTF-8 로 쓸 수 없으면 응답 대신 500 이 된다 (#1277)."""
-    request = json.loads(body)
+def _id_is_returnable(request: Any) -> bool:
+    """요청 ``id`` 를 응답에 실을 수 있나 — 짝 없는 surrogate 는 UTF-8 로 쓸 수 없다."""
     request_id = request.get("id") if isinstance(request, dict) else None
-    if not isinstance(request_id, str):
-        return body
-    encodable = request_id.encode("utf-8", "replace").decode()
-    if encodable == request_id:
-        return body
-    return json.dumps({**request, "id": encodable}).encode()
+    if isinstance(request_id, str):
+        try:
+            request_id.encode("utf-8")
+        except UnicodeEncodeError:
+            return False
+    return True
 
 
 def _error_code(body: bytes) -> int | None:
