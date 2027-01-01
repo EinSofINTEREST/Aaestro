@@ -306,6 +306,12 @@ authoring 라우트 (#1108), "사용자 배포와 상한" 의 배포 라우트 (
   계정 저장소에 없는 이름은 `NF_001` 이다. 로그 `account limits changed` 는 `username` · 덮어쓴 키 이름 · `operator_key` 를 싣는다.
   손상된 상한 행 (올바른 상한의 JSON 객체가 아니거나 `operator_key` 가 0 · 1 이 아님) 은 저장된 값 없이
   `500` `STOR_003` 이고, `PUT` 이 그 행을 바꿔 쓴다.
+  행의 `limits` 가 손상된 채 control plane 이 재시작하면 기동은 계속된다: 그 사용자의 `ready` 배포만 다시 붙지 않고
+  신원이 회수된 채 `lost` 가 된다 (`error`: `user limits of the deployer could not be decoded`). 다른 사용자 · 운영자의
+  배포는 붙는다. ERROR `user limits could not be decoded; their deployments are not reattached` (`deployer`, `error_code`)
+  가 행의 값 없이 계정당 한 번 남고, 그 사용자의 새 배포는 계속 `STOR_003` 이다. `PUT` 으로 행을 고쳐도 `lost` 배포는
+  다시 붙지 않는다 — 해체하고 다시 배포한다. 저장소 전체 장애 (열 수 없음 · 잠김 · 쿼리 실패) 는 여전히 기동을 막고
+  아무것도 `lost` 로 만들지 않는다.
   바꾼 상한은 그 계정의 다음 배포 또는 다음 control plane 재시작 (재부착) 부터 반영된다 — 컨테이너 기동 검사는 그때 읽어 둔 상한을
   보고 저장소를 직접 읽지 않는다.
 - **검증 범위.** 사용자 배포는 저장 · 초안 검증 (#1108) 과 같은 범위로 검증한다 — 자기 에이전트 · 그래프와 게시된 모듈만 finding 을
@@ -827,7 +833,7 @@ primary 와 같은 fallback 은 거절됩니다.
 | `degraded` | 배포는 `ready` 지만 지금 레플리카 하나 이상이 그렇지 않다 (아래 `state`) |
 | `failed` | 어느 단계가 실패했고, **이 배포가 띄운 것은 전부 다시 내려갔다** |
 | `stopped` | `DELETE` 로 해체됨 |
-| `lost` | 재시작 후 컨테이너 중 하나 이상이 사라져 있었다 — 또는 컨테이너를 지우지 못했거나, 되감긴 기동을 엔진이 아직 정리 중이었다. 다시 해체하면 마무리된다 |
+| `lost` | 재시작 후 컨테이너 중 하나 이상이 사라져 있었다 — 또는 컨테이너를 지우지 못했거나, 되감긴 기동을 엔진이 아직 정리 중이었거나, 재부착 때 배포한 사용자의 상한 행을 읽지 못했거나, 배포 기록 행 자체가 손상됐다. 다시 해체하면 마무리된다 |
 
 `degraded` 는 저장되지 않는다. 배포를 읽을 때 레플리카의 감시 상태로 계산하고, 레플리카가
 회복하면 저절로 `ready` 로 돌아온다. 배포에 작용하는 쪽은 모두 여전히 `ready` 를 본다: run 을
@@ -3011,6 +3017,17 @@ control plane 만 안다). control plane 이 호출자 신원의 그래프에서
   레플리카의 다음 기동이 지운다. 라벨이 없는 컨테이너 (라벨 도입 전에 뜬 것) 는 넘겨받지 않고 WARN 으로
   알린다 — 해체는 그래도 지운다. 그런 컨테이너를 해체가 지우지 못하면 배포는 `stopped` 가 아니라
   `lost` 로 남는다.
+  손상된 행은 자기 몫만 멈춘다. 배포 기록 행에 읽지 못하는 열 (깨진 JSON · 틀린 타입 · UTF-8 이 아닌 글 · 모르는 상태) 이
+  있으면 저장된 상태가 무엇이었든 (`stopped` 포함) `lost` 로 읽힌다 — 목록 · 단건 · 배포 수 검사 모두. `error` 는
+  `deployment row could not be decoded: <열 이름들>` 이고, 다시 붙지 않으며, 기동 때 신원을 회수하고 ERROR
+  `deployment row could not be decoded; kept as lost until torn down` (`deployment_id`, `columns`, `error_code`) 를 남긴다.
+  행은 해체 전까지 고쳐 쓰지 않는다: `DELETE /v1/deployments/{id}` 가 `aaestro.deployment` 라벨로 컨테이너를 찾아 (그 에이전트
+  이름을 행 · `container_names` 에서 읽은 것에 더한다) 컨테이너 · 사이드카를 지우고 `stopped` 를 적는다. 손상된
+  `container_names` 행은 그 과정에서 다시 적는다. 컨테이너나 라벨을 읽지 못하거나 에이전트 라벨이 없는 컨테이너가 있으면
+  신원만 회수하고 행은 그대로 둔 채 `STOR_003` (`containers of a corrupted deployment could not be identified`) 으로
+  실패한다. `graph` 열을 읽지 못한 배포는 그래프 선언을 `in_use` 로 붙잡지 않는다 (에이전트 선언은 이름이 있으면 보호된다). `deployer` 를 읽지 못한 기록은 운영자 것으로 보인다.
+  상한 행이 손상된 deployer 는 `ready` 배포만 같은 방식으로 다룬다 (인증 절의 상한 문단 참조). 배포 id 가 글이 아닌 행이나
+  저장소 전체 장애는 기동을 막는다 (`STOR_003`). [복구 런북](runbooks/recovery.md#lost-에-걸린-배포) 참조.
 - **엔진이 아직 정리 중인 기동은 포트를 쥔다.** 컨테이너를 만드는 도중 배포가 실패하거나
   끊기면 엔진이 그 기동의 정리를 뒤에서 끝낸다. 그 전까지는 컨테이너가 생길 수 있고 A2A 포트도 예약된
   채 남는다. 되감긴 배포는 `failed` 가 아니라 `lost` 로 기록된다. 같은 에이전트의 새 배포는 막히지 않는다 —

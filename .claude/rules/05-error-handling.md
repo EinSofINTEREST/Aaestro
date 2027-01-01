@@ -288,6 +288,9 @@ ART_002: Artifact quota 초과 — 저장 거부
 STOR_001: Checkpoint 저장 실패
 STOR_002: Checkpoint 복원 실패
 STOR_003: Registry 저장소 오류 — sqlite 저장소 (권한 · 재료 · 빌드 · 배포 · run) 는 모든 공개 메서드의 sqlite 오류를 이 코드로 바꾸고 (원인 체인 보존), 잠금류 (busy · locked) 일시 장애만 retryable 로 가른다
+         계정 저장소 · 컨테이너 이름 표의 행 손상은 `details.kind: row` 다 — 재부착이 행 하나의 손상 (그 사용자의 배포만 `lost`) 과
+         저장소 전체 장애 (열 수 없음 · 잠김 · 쿼리 실패 — 기동을 막고 아무것도 `lost` 로 만들지 않는다) 를 이것으로 가른다.
+         배포 기록 행의 손상은 에러가 아니라 그 배포의 `lost` 다 (배포 id 를 읽지 못하는 행만 `STOR_003`, 02 Lifecycle Rules 5, #1261)
 
 CFG_001: 설정 파싱/검증 실패 — 이그레스 프록시의 평문 http 거절 · 원격 MCP 서버의 프록시 자격 되비침 (HTTP 502) 포함
 CFG_002: 그룹 정의 오류 / 스코프 해석 실패 (secrets 미해석 포함)

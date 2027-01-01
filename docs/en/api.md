@@ -349,6 +349,12 @@ direct requests, tasks, steer and `?deployment=` selectors stay operator-only.
   and `operator_key`.
   A damaged limits row (not a JSON object of valid limits, or an `operator_key` other than 0 / 1) answers
   `500` `STOR_003` without the stored value; `PUT` replaces the row.
+  If the control plane restarts while the row's `limits` are damaged, startup continues: only that user's `ready` deployments
+  are not reattached and become `lost` with their identities revoked (`error`: `user limits of the deployer could not be
+  decoded`). Other users' and operator deployments reattach. The ERROR `user limits could not be decoded; their deployments
+  are not reattached` (`deployer`, `error_code`) is logged once per account, without the row's value, and that user's new
+  deployments keep answering `STOR_003`. Fixing the row with `PUT` does not reattach the `lost` deployments — tear them down
+  and deploy again. A store-wide failure (cannot open, locked, failed query) still stops startup and marks nothing `lost`.
   A changed limit takes effect from that account's next deployment or the next control plane restart (reattach): the container
   start check uses the limits read then, never the store itself.
 - **Validation scope.** A user's deployment is validated like their saves and drafts (#1108): only their own agents and graphs
@@ -912,7 +918,7 @@ ready replica. Peer display names (`metadata.display_name`) travel separately in
 | `degraded` | the deployment is `ready`, but at least one replica is not right now (see `state` below) |
 | `failed` | a step failed; **everything this deployment started was stopped again** |
 | `stopped` | torn down through `DELETE` |
-| `lost` | after a restart, at least one container was gone — or a container could not be removed, or a rolled-back start was still being cleaned up by the engine; tear it down again to finish |
+| `lost` | after a restart, at least one container was gone — or a container could not be removed, or a rolled-back start was still being cleaned up by the engine, or the deployer's limits row could not be decoded at reattach, or the deployment record row itself is damaged; tear it down again to finish |
 
 `degraded` is never stored. It is computed when the deployment is read, from the supervision
 state of its replicas, and turns back into `ready` by itself once they recover. Everything that
@@ -3360,6 +3366,20 @@ applies the budget of the `caller → callee` connection in the caller's graph a
   start of that replica removes them. A container without the label (started before it existed) is
   not kept; a warning names it, and tearing the deployment down still removes it. A teardown that
   cannot remove such a container leaves the deployment `lost` instead of `stopped`.
+  A damaged row stops only what it belongs to. A deployment record row with an unreadable column (broken JSON, wrong type,
+  text that is not UTF-8, unknown status) reads as `lost` whatever status was stored, `stopped` included — in the list, in a
+  single read and in the deployment count. Its `error` is `deployment row could not be decoded: <column names>`; it is not
+  reattached, its identities are revoked at startup and the ERROR `deployment row could not be decoded; kept as lost until
+  torn down` (`deployment_id`, `columns`, `error_code`) is logged. The row is not rewritten until teardown:
+  `DELETE /v1/deployments/{id}` finds the containers by the `aaestro.deployment` label (adding their agent names to those read
+  from the row and `container_names`), removes containers and sidecars and records `stopped`; damaged `container_names` rows
+  are rewritten on the way. If the containers or their labels cannot be read, or one has no agent label, only the identities
+  are revoked, the row stays and the request fails with `STOR_003` (`containers of a corrupted deployment could not be
+  identified`). A deployment whose `graph` column is unreadable does not keep its graph declaration `in_use` (agent
+  declarations stay protected when their names are known). A record whose `deployer` is unreadable shows as the operator's. A deployer
+  whose limits row is damaged is handled the same way for their `ready` deployments only (see the limits paragraphs under Authentication). A row
+  whose deployment id is not text, or a failure of the whole store, stops startup (`STOR_003`). See the
+  [recovery runbook](runbooks/recovery.md#deployment-stuck-in-lost).
 - **A cancelled start still being cleaned up keeps its ports.** When a deploy fails or is cut
   while a container is still being created, the engine finishes cleaning that start up in the
   background; until then the container may still appear and its A2A port stays reserved. The
