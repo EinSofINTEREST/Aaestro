@@ -504,7 +504,9 @@ class McpTermination:
         # httpx 는 값을 UTF-8 로 풀기도 한다 — 다음 요청이 같은 바이트로 돌려주게 latin-1 로 읽는다
         issued = httpx.Headers(answer.headers.raw, encoding="latin-1").get(SESSION_HEADER)
         token = upstream.token
-        if token is not None and issued is not None and redact(issued, token) != issued:
+        # 두 해석 모두 본다 — ASCII 밖의 자격이 UTF-8 로 되비치면 latin-1 글에는 안 보인다
+        seen = (issued, answer.headers.get(SESSION_HEADER))
+        if token is not None and any(v is not None and redact(v, token) != v for v in seen):
             # 세션 id 는 서명해 그대로 돌려줘야 쓸 수 있다 — 가리면 세션이 깨지고, 그대로면
             # 자격이 에이전트에 닿는다. 응답 전체를 거절한다 (#390)
             await answer.aclose()
