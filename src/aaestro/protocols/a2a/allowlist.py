@@ -232,7 +232,7 @@ class Allowlist:
             raise not_allowed("unknown", callee, owner=callee, reason="undeclared caller")
         expected = issue_token(self.secret, edge)
         # 타이밍 공격을 피해 상수 시간 비교
-        if not hmac.compare_digest(expected, token):
+        if not hmac.compare_digest(expected.encode(), token.encode()):
             raise not_allowed("unknown", callee, owner=callee, reason="invalid edge token")
 
 
