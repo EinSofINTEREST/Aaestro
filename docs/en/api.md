@@ -3384,12 +3384,17 @@ applies the budget of the `caller → callee` connection in the caller's graph a
   become `lost` rather than being deleted quietly. Reattaching also reserves the recorded A2A ports,
   so a new deployment cannot be given a port a surviving container still holds; a `lost` deployment
   keeps them until its containers are actually removed (a recorded port already held by another
-  replica makes the deployment `lost`). A deployment interrupted while `starting`, or one left
-  `lost` with no recorded replicas (a failed start whose cleanup also failed), has no replicas to
-  pick up: its leftover containers are found by agent label and kept only when their
-  `aaestro.deployment` label names that deployment. They count toward the quota, their A2A port
+  replica makes the deployment `lost`). The containers of a deployment that is not picked up — one
+  interrupted while `starting`, or one that is `lost`, whether it already was or this reattach marked it — keep
+  running. They are found by agent label and kept only when their
+  `aaestro.deployment` label names that deployment. They count toward the host and group quota and the
+  deployer's limits until they are removed, their A2A port
   (label `aaestro.a2a_port`) is reserved, and the next stop of the agent (a teardown) or the next
-  start of that replica removes them. A container without the label (started before it existed) is
+  start of that replica removes them. Counting is all: they get no traffic, no health monitoring and no
+  identity back. Each counts as the larger of its declared and actual limits. If the limits cannot be read it counts by its
+  declaration (WARN `left agent container limits unreadable`, `counted_by`); if the manifest cannot be read, by its
+  actual limits toward the host total and the deployer's limits only (WARN `left agent manifest unreadable; its
+  containers counted by their limits`); if neither can be read it is not counted, but the teardown still removes it. A container without the label (started before it existed) is
   not kept; a warning names it, and tearing the deployment down still removes it. A teardown that
   cannot remove such a container leaves the deployment `lost` instead of `stopped`.
   A damaged row stops only what it belongs to. A deployment record row with an unreadable column (broken JSON, wrong type,

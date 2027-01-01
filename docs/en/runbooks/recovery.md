@@ -177,6 +177,10 @@ A deployment is `lost` when the runtime cannot prove it is clean or gone. Its `e
 The old shared sidecar network (`aaestro-<agent>--mcp`) failing to delete does **not** make a
 deployment `lost`.
 
+The agent containers of a `lost` deployment keep running and keep counting toward the host and group quota and the deployer's
+limits until a teardown removes them, also after a control plane restart. They get no traffic. If new deployments are
+refused with `RT_006`, tear the `lost` ones down first.
+
 **Resolve it**
 
 1. Read the cause: `GET /v1/deployments/{id}` (`error`), and the control plane log for the warnings above.

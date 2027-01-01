@@ -1282,7 +1282,7 @@ async def test_a_restart_counts_left_sidecars_by_their_limits_without_declaratio
 
     totals, group = restarted.launcher.sidecars_reserved[(record.deployment_id, ALPHA)]
     assert (totals.cpu_cores, group) == (1.0, None)
-    warned = [e for e in logs if e["event"].startswith("lost deployment manifest unreadable")]
+    warned = [e for e in logs if e["event"].startswith("left agent manifest unreadable")]
     assert [e["agent"] for e in warned] == [ALPHA]
     sized(workspace, BETA, "1.25")
     await refused_at_launch(restarted, SECOND)
@@ -3257,7 +3257,8 @@ async def test_a_lost_deployment_keeps_its_ports_until_the_containers_are_gone(
     assert set(ports.assigned.values()) == held
     assert ports.allocate("dep-probe", GAMMA) not in held
 
-    docker._remove_failures = 1  # noqa: SLF001 — 첫 제거만 실패한다
+    # launcher 가 둘 다, 라벨 정리가 첫째를 지우지 못한다 (#1282)
+    docker._remove_failures = 3  # noqa: SLF001
     unfinished = await second.teardown(record.deployment_id)
     assert unfinished.status == DeploymentStatus.LOST, "남은 컨테이너가 있는데 STOPPED 로 적었다"
     assert len(ports.assigned) == 2, "제거에 실패한 컨테이너의 포트는 gamma 와 남은 하나다"
@@ -3577,9 +3578,7 @@ async def test_teardown_does_not_remove_a_container_whose_labels_cannot_be_read(
     first = wired_manager(workspace, docker, store)
     record = await first.deploy(WIRED)
     second = wired_manager(workspace, docker, store)
-    second.secrets = EnvSecretSource({})  # 다시 세울 수 없다 — launcher 밖에 남는 lost 배포
-    [lost] = await second.reattach()
-    assert lost.status == DeploymentStatus.LOST
+    second.secrets = EnvSecretSource({})  # 다시 세울 수 없다 — lost
     alpha = next(a.container_id for a in record.agents if a.name == ALPHA)
     readable = docker.labels_of
 
@@ -3596,6 +3595,10 @@ async def test_teardown_does_not_remove_a_container_whose_labels_cannot_be_read(
             "labeled",
             lambda labels: () if labels.get("aaestro.agent") == ALPHA else listed(labels),
         )
+    # 재부착도 주인을 가르지 못한다 — launcher 가 넘겨받지 않는다
+    [lost] = await second.reattach()
+    assert lost.status == DeploymentStatus.LOST
+    assert not second.launcher.orphans_of(ALPHA, deployment=record.deployment_id)
 
     with structlog.testing.capture_logs() as logs:
         unfinished = await second.teardown(record.deployment_id)
@@ -3814,7 +3817,7 @@ async def test_a_portless_replica_that_survives_removal_keeps_the_teardown_open(
         catalog=manager.catalog,
         author=manager.author,
         store=manager.store,
-        secrets=EnvSecretSource({}),  # 붙지 않고 lost — launcher 는 이 컨테이너를 모른다
+        secrets=EnvSecretSource({}),  # 붙지 않고 lost — 컨테이너는 남는다
         launcher=AgentLauncher(
             engine=DockerEngine(client=docker), health_interval_s=10.0, health_sleep=Tick()
         ),
@@ -3824,7 +3827,8 @@ async def test_a_portless_replica_that_survives_removal_keeps_the_teardown_open(
     await second.reattach()
     assert all(a.a2a_port is None for a in record.agents)
 
-    docker._remove_failures = 1  # noqa: SLF001 — 라벨 제거 하나만 실패한다
+    # launcher 가 둘 다, 라벨 정리가 첫째를 지우지 못한다 (#1282)
+    docker._remove_failures = 3  # noqa: SLF001
     unfinished = await second.teardown(record.deployment_id)
     assert unfinished.status == DeploymentStatus.LOST
 
@@ -6841,7 +6845,8 @@ async def test_teardown_keeps_the_port_of_an_old_named_container_it_could_not_re
     ports = second.launcher.ports
     assert ports is not None and len(ports.assigned) == 2
 
-    docker._remove_failures = 1  # noqa: SLF001 — 첫 제거만 실패한다
+    # launcher 가 둘 다, 라벨 정리가 첫째를 지우지 못한다 (#1282)
+    docker._remove_failures = 3  # noqa: SLF001
     unfinished = await second.teardown(record.deployment_id)
 
     assert unfinished.status == DeploymentStatus.LOST

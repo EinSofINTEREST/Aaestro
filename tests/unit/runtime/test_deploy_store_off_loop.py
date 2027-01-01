@@ -811,14 +811,17 @@ async def test_leftover_containers_read_declarations_off_the_loop(
     """재부착의 남은 컨테이너 넘겨받기 — 그래프 선언은 파일을 읽으므로 루프 밖이다."""
     manager = manager_on(workspace, docker, InMemoryDeploymentStore())
     record = await manager.deploy(TWO)
+    # 이름 없는 LOST 기록 — 이름을 그래프에서 읽는다
+    lost = dataclasses.replace(record, status=DeploymentStatus.LOST, declared=(), agents=())
+    manager.store.upsert(lost)
     gate = Gate()
     gated_graph(monkeypatch, gate)
 
-    keeping = asyncio.create_task(manager._keep_leftovers(record))  # noqa: SLF001
+    keeping = asyncio.create_task(manager._unattached(lost))  # noqa: SLF001
     await held_off_the_loop(gate, keeping)
     gate.release.set()
 
-    await keeping
+    assert await keeping is not None
     await manager.launcher.stop_all()
 
 

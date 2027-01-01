@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 import structlog
@@ -128,6 +128,7 @@ class _Orphan:
     deployment: str
     replica: int
     manifests: tuple[AgentManifest, ...]
+    """비어 있으면 선언을 읽지 못했다 — 그룹을 몰라 ``held`` 로 호스트 · 사용자 합계에만 든다."""
     a2a_port: int | None = None
     """이 자리가 쥔 포트 — 컨테이너가 지워질 때, 그 자리를 쥔 다른 것이 없으면 놓는다 (#676)."""
     held: tuple[float, int] | None = None
@@ -670,28 +671,42 @@ class AgentLauncher:
         *,
         deployment: str,
         replica: int,
-        manifest: AgentManifest,
+        manifest: AgentManifest | None,
         a2a_port: int | None = None,
     ) -> None:
         """Take over a container a previous process left behind (#676).
 
-        재부착이 찾은, 기록에 레플리카가 없는 배포의 남은 컨테이너를 넘겨받는다 — 기동이 남긴 것
+        재부착이 붙이지 않은 배포의 남은 컨테이너를 넘겨받는다 — 기동이 남긴 것
         (`_own_orphans`) 과 같이 quota 에 세고, 그 에이전트의 다음 정지 · 그 레플리카의 다음 기동이
         지운다. ``a2a_port`` 는 호출자가 이미 예약한 것이고 지워질 때 놓는다.
 
-        실제 한도를 읽어 선언보다 크면 그만큼 더 센다 (#649). 읽지 못하면 선언으로 센다 — 넘겨받지
-        않으면 아예 세지 않게 된다 (`_held_by` 가 ERROR 를 남긴다).
+        실제 한도를 읽어 선언보다 크면 그만큼 더 센다 (#649). 읽지 못하면 선언으로 세고, 선언도
+        없으면 몫 없이 추적만 한다 (WARN) — `restore_sidecars` 와 같은 결이다 (#1282).
         """
-        held = await self._held_by(handle.container_id, handle.agent, handle.image, deployment)
+        manifests = () if manifest is None else (manifest,)
+        orphan = _Orphan(handle, deployment, replica, manifests, a2a_port)
+        # 한도를 기다리기 전에 올린다 — 그 사이 해체가 지우면 기록이 빠지고, 되살리지 않는다
+        self._orphans[handle.container_id] = orphan
+        held = await self._held_by(
+            handle.container_id, handle.agent, handle.image, deployment, report=False
+        )
+        if held is None:
+            log.warning(
+                "left agent container limits unreadable",
+                deployment_id=deployment,
+                agent=handle.agent,
+                container_id=handle.short_id,
+                image=handle.image,
+                counted_by="nothing" if manifest is None else "declaration",
+            )
+        elif handle.container_id in self._orphans:
+            self._orphans[handle.container_id] = replace(orphan, held=held)
         log.warning(
-            "agent container left by an interrupted deployment; kept for removal",
+            "agent container left by an interrupted or lost deployment; kept for removal",
             deployment_id=deployment,
             agent=handle.agent,
             container_id=handle.short_id,
             image=handle.image,
-        )
-        self._orphans[handle.container_id] = _Orphan(
-            handle, deployment, replica, (manifest,), a2a_port, held
         )
 
     def orphan_removed(self, container_id: str, *, release_port: bool = True) -> None:
@@ -833,6 +848,8 @@ class AgentLauncher:
         for dep, helds in self._settling.values():
             slots.setdefault((dep, helds[0].name), []).append(helds)
         for orphan in self._orphans.values():
+            if not orphan.manifests:
+                continue  # 선언이 없어 자리로 셀 수 없다 — 아래에서 실제 한도로 센다
             owner = (orphan.deployment, orphan.handle.agent)
             slots.setdefault(owner, []).append(list(orphan.manifests))
             if orphan.held is not None:
@@ -882,6 +899,13 @@ class AgentLauncher:
                 members = members.plus(reserved)
             if mine(owner[0]):
                 users = users.plus(reserved)
+        for orphan in self._orphans.values():
+            if orphan.manifests or orphan.held is None:
+                continue
+            share = ResourceTotals(cpu_cores=orphan.held[0], memory_bytes=orphan.held[1])
+            host = host.plus(share)
+            if mine(orphan.deployment):
+                users = users.plus(share)
         try:
             if group is not None:
                 check_group_totals(group, members, agent=manifest.name)

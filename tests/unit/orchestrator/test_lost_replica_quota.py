@@ -1,0 +1,272 @@
+"""Replicas of a ``lost`` deployment hold their quota until a teardown removes them (#1282).
+
+재부착이 붙이지 않은 배포의 컨테이너는 떠 있다 — 어느 경로로 ``lost`` 가 됐든 정상 재부착과 같은
+몫으로 센다. ``world`` 의 세 배포 (alice · 운영자: 에이전트 + 사이드카, bob: 에이전트) 는
+컨테이너마다 1 코어다.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+import pytest
+from structlog.testing import capture_logs
+
+from aaestro.core.errors import AaestroError, ErrorCode
+from aaestro.orchestrator.accounts import SqliteAccountStore
+from aaestro.runtime.launcher import NANO_CPUS_PER_CORE
+from tests.unit.orchestrator.test_corrupt_rows_at_startup import BAD_TEXT, MARKER, World
+from tests.unit.orchestrator.test_corrupt_rows_at_startup import world as world  # noqa: F401
+from tests.unit.runtime.test_deployments import ALPHA, BETA, PAIR, SECOND, graph_doc, write
+from tests.unit.runtime.test_deployments import docker as docker  # noqa: F401
+from tests.unit.runtime.test_deployments import healthy as healthy  # noqa: F401
+from tests.unit.runtime.test_deployments import workspace as workspace  # noqa: F401
+
+if TYPE_CHECKING:
+    from aaestro.runtime.deployments import DeploymentManager
+
+
+def least_host(manager: DeploymentManager) -> float:
+    """1 코어 에이전트 하나를 더 띄울 수 있는 최소 호스트 한도 (0.5 코어 간격)."""
+    launcher = manager.launcher
+    beta = manager.catalog.agent(BETA)
+    for cores in (n / 2 for n in range(1, 41)):
+        launcher.host_cpu_cores = cores
+        try:
+            launcher.admit(beta, deployment="dep-new")
+        except AaestroError as err:
+            assert err.code == ErrorCode.RT_006
+        else:
+            launcher.host_cpu_cores = None
+            return cores
+    raise AssertionError("no host limit admits the launch")
+
+
+def lose(world: World, monkeypatch: pytest.MonkeyPatch, how: str) -> DeploymentManager:
+    """alice 의 배포를 ``how`` 로 잃는 새 프로세스 — 컨테이너는 그대로 떠 있다."""
+    if how == "limits":
+        world.spoil_limits(MARKER)
+    elif how == "names":
+        world.spoil_names("agent", BAD_TEXT)
+    elif how == "already lost":
+        world.spoil("status", "lost")
+    elif how == "row":
+        for column in ("agents", "declared", "graph"):
+            world.spoil(column, BAD_TEXT)
+        # 이름을 알려 줄 것이 컨테이너 라벨뿐이다
+        world.sql(
+            world.deployments_path,
+            "DELETE FROM container_names WHERE deployment_id = ?",
+            world.ids["alice"],
+        )
+    manager = world.manager()
+    if how == "isolation":
+        real = manager.launcher.engine.verify_isolation
+
+        async def mismatched(agent: str, image: str, container_id: str, *rest: Any) -> None:
+            if container_id in world.containers("alice"):
+                raise RuntimeError("inspect failed")
+            await real(agent, image, container_id, *rest)
+
+        monkeypatch.setattr(manager.launcher.engine, "verify_isolation", mismatched)
+    elif how == "not adopted":
+        adopt = manager.launcher.adopt
+
+        async def refused(agent: str, **kwargs: Any) -> bool:
+            return kwargs["deployment"] != world.ids["alice"] and await adopt(agent, **kwargs)
+
+        monkeypatch.setattr(manager.launcher, "adopt", refused)
+    return manager
+
+
+LOST = ["limits", "names", "already lost", "row", "isolation", "not adopted"]
+
+
+async def test_a_normal_reattach_is_the_baseline(world):
+    manager = world.manager()
+    await manager.reattach()
+    assert least_host(manager) == 6.0
+
+
+@pytest.mark.parametrize("how", LOST)
+async def test_a_lost_deployment_holds_the_host_quota_until_it_is_torn_down(
+    world, monkeypatch, how
+):
+    manager, alice = lose(world, monkeypatch, how), world.ids["alice"]
+    with capture_logs() as logs:
+        await manager.reattach()
+
+    assert manager.get(alice).status == "lost"
+    assert least_host(manager) == 6.0
+    # 세기만 한다 — 라우팅 · 감시 대상이 아니고 신원은 살아나지 않는다
+    assert not manager.launcher.replicas_of(ALPHA, deployment=alice)
+    assert not [key for key in manager.launcher._monitors if key[0] == alice]
+    assert manager.launcher.clients(deployment=alice) == {}
+    if how != "already lost":  # 이 기록은 대역이 상태만 바꿨다 — 회수는 잃을 때 한다
+        assert world.live_identities() == {"bob", "operator"}
+    assert not [e for e in logs if e["event"].startswith("leftover container not kept")]
+
+    assert (await manager.teardown(alice)).status == "stopped"
+    assert world.containers("alice") == set()
+    assert not manager.launcher.holds(alice)
+    assert least_host(manager) == 4.0
+
+
+@pytest.mark.parametrize("how", LOST)
+async def test_containers_removed_by_hand_do_not_keep_the_deployment_lost(world, monkeypatch, how):
+    manager, alice = lose(world, monkeypatch, how), world.ids["alice"]
+    await manager.reattach()
+    for container in world.containers("alice"):
+        world.docker.remove(container)  # docker rm
+
+    torn = await manager.teardown(alice)
+
+    assert torn.status == "stopped", torn.error
+    assert not manager.launcher.holds(alice)
+    assert least_host(manager) == 4.0
+
+
+async def test_a_failed_removal_keeps_the_share(world, monkeypatch):
+    manager, alice = lose(world, monkeypatch, "limits"), world.ids["alice"]
+    await manager.reattach()
+    world.docker._remove_failures = 99
+
+    assert (await manager.teardown(alice)).status == "lost"
+    assert least_host(manager) == 6.0
+
+    world.docker._remove_failures = 0
+    assert (await manager.teardown(alice)).status == "stopped"
+    assert least_host(manager) == 4.0
+
+
+@pytest.mark.parametrize("how", ["names", "already lost"])
+async def test_a_lost_deployment_counts_against_its_deployer(world, monkeypatch, how):
+    """alice 는 에이전트 + 사이드카로 2 코어를 쥔다 — 1 코어를 더하면 2.5 를 넘는다."""
+    accounts = SqliteAccountStore(world.accounts_path)
+    accounts.set_limits("alice", {"cpu": "2.5"}, operator_key=True)
+    manager = lose(world, monkeypatch, how)
+    await manager.reattach()
+
+    with pytest.raises(AaestroError) as refused:
+        await manager.deploy(SECOND, deployer="alice")
+    assert refused.value.code == ErrorCode.RT_006
+
+    await manager.teardown(world.ids["alice"])
+    await manager.deploy(SECOND, deployer="alice")
+    await manager.launcher.stop_all()
+
+
+async def test_a_replica_adopted_and_let_go_is_counted_once(world):
+    """형제가 사라져 놓은 레플리카는 launcher 목록이 이미 센다 — 라벨로 찾은 것과 겹치지 않는다."""
+    write(world.workspace / "graphs" / f"{PAIR}.yaml", graph_doc(PAIR, [ALPHA, BETA]))
+    first = world.manager()
+    pair = (await first.deploy(PAIR)).deployment_id
+    [gone] = [la for la in first.launcher.launched.values() if la.agent == BETA]
+    world.docker.remove(gone.handle.container_id)
+    manager = world.manager()
+    await manager.reattach()
+
+    assert manager.get(pair).status == "lost"
+    assert manager.launcher.replicas_of(ALPHA, deployment=pair)
+    assert not manager.launcher.orphans_of(ALPHA, deployment=pair)
+    assert least_host(manager) == 8.0  # 6.0 + 남은 alpha 와 그 사이드카
+    await first.launcher.stop_all()
+
+
+def resize(world: World, monkeypatch: pytest.MonkeyPatch, cores: float | None) -> None:
+    """alice 에이전트 컨테이너의 실제 CPU 한도 — None 이면 읽지 못한다."""
+    real = world.docker.hardening_of
+    mine = world.docker.labeled({"aaestro.deployment": world.ids["alice"], "aaestro.replica": "0"})
+
+    def found(container_id: str) -> dict[str, Any]:
+        if container_id not in mine:
+            return real(container_id)
+        if cores is None:
+            raise RuntimeError("inspect failed")
+        return {**real(container_id), "NanoCpus": int(cores * NANO_CPUS_PER_CORE)}
+
+    monkeypatch.setattr(world.docker, "hardening_of", found)
+
+
+@pytest.mark.parametrize(
+    ("declared", "actual", "least", "counted_by"),
+    [
+        pytest.param(True, 3.0, 8.0, None, id="actual-above-declared"),
+        pytest.param(True, 0.5, 6.0, None, id="declared-above-actual"),
+        pytest.param(True, None, 6.0, "declaration", id="limits-unreadable"),
+        pytest.param(False, 3.0, 8.0, None, id="manifest-unreadable"),
+        pytest.param(False, None, 5.0, "nothing", id="both-unreadable"),
+    ],
+)
+async def test_the_share_is_the_larger_of_declared_and_actual_as_far_as_they_can_be_read(
+    world, monkeypatch, declared, actual, least, counted_by
+):
+    """사이드카 (#910) 와 같은 규칙 — 모두 읽지 못하면 세지 못하고 WARN 만 남는다."""
+    resize(world, monkeypatch, actual)
+    world.spoil("status", "lost")
+    await world.manager().teardown(world.ids["operator"])  # 같은 에이전트를 쓰는 배포를 뺀다
+    least -= 2.0
+    manager, alice = world.manager(), world.ids["alice"]
+    manifest = world.workspace / "agents" / ALPHA / "manifest.yaml"
+    text = manifest.read_text("utf-8")
+    if not declared:
+        manifest.unlink()
+
+    with capture_logs() as logs:
+        await manager.reattach()
+
+    assert least_host(manager) == least
+    warned = [e for e in logs if e["event"] == "left agent container limits unreadable"]
+    assert [e["counted_by"] for e in warned] == ([counted_by] if counted_by else [])
+    manifest.write_text(text, "utf-8")
+    assert (await manager.teardown(alice)).status == "stopped"
+    assert not manager.launcher.holds(alice)
+    assert least_host(manager) == 2.0
+
+
+async def test_a_container_removed_while_its_limits_are_read_is_not_counted(world, monkeypatch):
+    """한도를 기다리는 사이 해체가 지운 컨테이너를 되살려 세지 않는다."""
+    manager, alice = lose(world, monkeypatch, "already lost"), world.ids["alice"]
+    launcher = manager.launcher
+    held_by = launcher._held_by
+
+    async def removed_meanwhile(container_id: str, *args: Any, **kwargs: Any) -> Any:
+        found = await held_by(container_id, *args, **kwargs)
+        if container_id in launcher._orphans:
+            launcher.orphan_removed(container_id)
+        return found
+
+    monkeypatch.setattr(launcher, "_held_by", removed_meanwhile)
+    await manager.reattach()
+
+    assert not launcher.orphans_of(ALPHA, deployment=alice)
+
+
+async def test_a_replica_with_an_unreadable_manifest_still_counts_against_its_deployer(
+    world, monkeypatch
+):
+    accounts = SqliteAccountStore(world.accounts_path)
+    accounts.set_limits("alice", {"cpu": "2.5"}, operator_key=True)
+    manager = lose(world, monkeypatch, "already lost")
+    (world.workspace / "agents" / ALPHA / "manifest.yaml").unlink()
+    await manager.reattach()
+    manager._deployers["dep-new"] = "alice"
+
+    with pytest.raises(AaestroError) as refused:
+        manager.launcher.admit(manager.catalog.agent(BETA), deployment="dep-new")
+    assert refused.value.code == ErrorCode.RT_006
+
+
+async def test_the_share_is_never_dropped_between_the_reservation_and_the_count(world, monkeypatch):
+    """재부착의 선예약은 남은 레플리카를 세기 시작한 뒤에 놓는다 — 그 사이의 기동이 본다 (#1050)."""
+    manager = lose(world, monkeypatch, "limits")
+    keep, seen = manager._keep_leftovers, []
+
+    async def spy(*args: Any) -> None:
+        seen.append(least_host(manager))
+        await keep(*args)
+
+    monkeypatch.setattr(manager, "_keep_leftovers", spy)
+    await manager.reattach()
+
+    assert seen == [6.0]

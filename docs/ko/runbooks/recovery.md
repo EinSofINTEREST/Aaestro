@@ -163,6 +163,9 @@ iteration checkpoint 를 남기지 않은 run 은 재개할 수 없다 (`STOR_00
 
 옛 공용 사이드카 네트워크 (`aaestro-<agent>--mcp`) 의 삭제 실패는 배포를 `lost` 로 만들지 **않는다**.
 
+`lost` 배포의 에이전트 컨테이너는 계속 떠 있고, 해체가 지울 때까지 — control plane 을 재시작한 뒤에도 — 호스트 · 그룹
+quota 와 그 deployer 의 상한에 센다. 요청은 가지 않는다. 새 배포가 `RT_006` 으로 거절되면 `lost` 배포부터 해체한다.
+
 **해소 절차**
 
 1. 원인을 읽는다: `GET /v1/deployments/{id}` 의 `error`, 위 경고가 있는지 control plane 로그.
