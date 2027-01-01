@@ -263,6 +263,10 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
       재시도는 `GRAPH_006` 이 된다. 성공하면 스레드에 `Decision recorded: <verdict>.`, `GRAPH_006` (이미
       결정 · 대기 아님) 이면 `This approval has already been decided.` 를 보낸다. 그 밖의 실패는 로그
       (코드만) 와 `failed` 계수만 남고 응답이 없다. 버튼은 `edit` 를 제공하지 않는다.
+    - 눌림이 왔을 때 게이트웨이 저장소를 읽지 못하면 메시지를 `pending` 으로 두고 (ERROR `channel gate notice
+      not read, message left pending`) 나중에 다시 처리한다. control plane 에는 아무것도 보내지 않은
+      상태다. 그 사이 게이트가 결정됐으면 이미 결정됐다는 답이 간다.
+      보관된 눌림의 한계는 9절에 있다.
 11. **평가** (#1092). 바인딩이 `deliver: [feedback_prompt]` 를 선언하면 `completed` 로 끝난 run 의 메시지에 👍 · 👎
     버튼 둘이 붙는다 (값 `rate-up:<run_id>` · `rate-down:<run_id>`): `run_result` 도 선언했으면 결과 글에, 아니면 고정 문구
     `The run completed. How was the result?` 에 붙는다. 실패하거나 멈춘 run 에는 버튼이 없다. 그래프가 `human_rating` 을
@@ -293,11 +297,11 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
 - **pending 복구.** 저장소에 `pending` 으로 남은 메시지는 기동 때와, 게이트웨이가 도는 동안 60초마다 다시 처리한다
   (`PENDING_RETRY_INTERVAL_S` — 한 번의 처리는 세션 만들기 · 보내기와 재배포 교체의 만들기 · 보내기가 각각 세 번이라
   많아야 열두 번 부르므로 메시지 하나가 control plane 을 두드리는 것은 분당 열두 번까지다. `ignored` 답은 세션 조회 한 번을 더한다). 이미 큐에 있거나 처리 중인 메시지는 다시 넣지 않고, 다시 넣는 메시지는 받은 순서대로 들어가 같은 대화
-  순서 잠금을 지난다. 한계: 한 대화의 앞 메시지가 `pending` 인 동안 뒤 메시지가 먼저 처리될 수 있다. 받은 뒤 한 시간이
+  순서 잠금을 지난다 (버튼 눌림은 이 잠금을 지나지 않는다, 9절). 한계: 한 대화의 앞 메시지가 `pending` 인 동안 뒤 메시지가 먼저 처리될 수 있다. 받은 뒤 한 시간이
   지나도 `pending` 인 메시지 (`PENDING_MAX_AGE_S` — 저장소 시계로 기록한 inbox `received_at` 부터 잰다. 재시작해도 다시
   세지 않으므로 오래된 메시지가 재시작 뒤 늦게 run 이 되지 않는다) 는 기동 때든 도는 중이든 다시 보내지 않는다 (큐에 있거나 처리 중인 메시지는 빼고).
   다시 넣은 메시지가 작업자 · 대화 잠금을 기다리거나 보내기 재시도 사이에 한 시간을 넘기면 보내기 시도마다 직전에 다시 보고
-  역시 보내지 않으며 같은 확인으로 간다 (새로 받은 메시지는 다시 보지 않는다).
+  역시 보내지 않으며 같은 확인으로 간다 (새로 받은 메시지와 버튼 눌림은 다시 보지 않는다, 9절).
   닫기 전에 control plane 이 이미 받았는지 확인한다: inbox 행에 기록한 세션이 없으면 보낸 적이 없으므로 조회 없이 닫는다 —
   새 메시지와 같은 관문을 지난 뒤다 (3: `users.allow` 밖 보낸 사람이나 맞는 바인딩이 없으면 안내 없이 `inbound`/`denied` 로
   닫는다. 닫기 실패 · 게이트웨이 중단으로 관문을 지나지 못했을 수 있는 메시지가 그런 대화에 아무것도 보내지 않게). 있으면
@@ -309,7 +313,7 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
   `ignored` 가 된 턴 (8) 은 제출 실패다: 실패로 닫고 (ERROR `channel message failed`, `result` `ignored`)
   코드 없는 안내를 보낸다 (그 턴에 감시가 있으면 감시에 맡겨 한 번만 간다). 턴이 없으면
   실패로 닫는다 (ERROR `channel message pending too long, closed`, `error_code` `TO_001`, `inbound`/`failed` 로 센다).
-  안내는 8 과 같은 규칙 (에이전트 대상, `deliver: [run_failed]` 를 선언한 그래프 바인딩) 일 때만 보낸다. 확인의 실패
+  안내는 8 과 같은 규칙 (에이전트 대상, `deliver: [run_failed]` 를 선언한 그래프 바인딩) 일 때만 보내고, 버튼 눌림에는 보내지 않는다. 확인의 실패
   (매핑을 읽지 못함 · 세션 조회 실패 — control plane 에 닿지 못함 · 그 밖의 오류) 는 확인 실패다 — 닫지도 보내지도 않는다 — WARN `channel pending message not
   checked` 를 남기고 다음 주기에 다시 본다 (따로 상한은 없다). 기록한 세션이 `401` 로 답하면 감시의 `401` 과 같이 (한계 절)
   주기 끝에 판정한다: 같은 주기의 다른 조회 — 다른 메시지의 상한 확인, 또는 이어지는 `poll_runs` 회차의 감시 확인 — 가 토큰을
@@ -550,6 +554,14 @@ run 은 보거나 결정하거나 평가하지 못한다. run 목록 · drain ·
   모든 run 을 다시 1분 동안 5초 주기로 묻는다. 그만큼 오래 지켜본 run 의 승인 알림 · 종료 전달 · 재전송은 최대 60초
   늦을 수 있다.
 - 승인 버튼은 승인 · 반려만 한다. 대화에서 state 를 고치는 `edit` 는 제공하지 않는다.
+- 저장소를 읽지 못해 `pending` 으로 보관된 승인 눌림 (3절 10):
+  - 받은 지 한 시간 (`PENDING_MAX_AGE_S`) 이 지나도 `pending` 이면 결정 없이 닫히고 (ERROR `channel message pending too
+    long, closed`, `TO_001`) 승인자에게 아무것도 보내지 않는다. 바인딩이 `run_failed` 를 선언했어도 같다.
+  - 재처리 큐에서 기다리다 한 시간을 넘긴 눌림은 결정이 전달될 수 있다. 상한은 다시 큐에 넣을 때와 세션에 보내기 직전에만
+    보는데, 눌림은 세션에 보내지 않는다.
+  - 한 게이트의 Approve 와 Reject 를 모두 눌러 둘 다 보관되면 누른 순서대로 결정된다는 보장이 없다 (작업자가 여럿이고
+    눌림은 순서 잠금을 지나지 않는다). control plane 은 하나만 받고, 다른 쪽은 `This approval has already been decided.`
+    를 받는다.
 - 평가 (#1092):
   - 완료 메시지를 보낸 지 7일이 지나면 눌림에 응답이 없다 (WARN 만). `Rating recorded` 메시지를 보낸 지 7일이 지나면 그
     답글은 보통 메시지라 새 요청을 시작한다.

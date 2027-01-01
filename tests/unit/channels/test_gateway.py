@@ -788,6 +788,10 @@ class FailingStore(ChannelStore):
         self._maybe_fail("run_delivery")
         return await super().run_delivery(channel, run_id)
 
+    async def gate_notice(self, channel, gate_id):
+        self._maybe_fail("gate_notice")
+        return await super().gate_notice(channel, gate_id)
+
     async def rating_prompt(self, channel, chat, message_id):
         self._maybe_fail("rating_prompt")
         return await super().rating_prompt(channel, chat, message_id)
