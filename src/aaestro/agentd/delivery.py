@@ -16,10 +16,11 @@ from typing import Any
 
 import httpx
 
+from aaestro.core.body_caps import DELIVER_BODY_MAX_BYTES, refuse_oversized
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 
 DELIVER_PATH = "/v1/access/a2a/deliver"
-"""control plane 라우트 — ``orchestrator.access_api.DELIVER_ROUTE`` 와 같다."""
+"""control plane 라우트 — ``orchestrator.bodies.DELIVER_ROUTE`` 와 같다."""
 REQUEST_TIMEOUT_S = 10.0
 """한 번의 전달 상한 — 실행기가 태스크의 남은 마감으로 한 번 더 자른다."""
 
@@ -48,7 +49,8 @@ class ResponseDelivery:
         plane 이 그 확인 기록으로 정한다 (#372).
 
         Raises:
-            AaestroError: VALIDATION/``VAL_002`` (``details.kind: budget`` for ``overflow: fail``),
+            AaestroError: VALIDATION/``VAL_002`` (``details.kind: budget`` for ``overflow: fail``,
+                ``too_large`` before sending),
                 FORBIDDEN/``ACC_001`` if the control plane refuses this identity, the ticket
                 record or the connection,
                 GRAPH/``GRAPH_001`` if it has nowhere to keep the originals,
@@ -138,7 +140,19 @@ class ResponseDelivery:
 
     def _client(self) -> httpx.AsyncClient:
         if self.http is None:
-            self.http = httpx.AsyncClient(base_url=self.base_url, timeout=REQUEST_TIMEOUT_S)
+            self.http = httpx.AsyncClient(
+                base_url=self.base_url,
+                timeout=REQUEST_TIMEOUT_S,
+                event_hooks={
+                    "request": [
+                        refuse_oversized(
+                            DELIVER_BODY_MAX_BYTES,
+                            message="response delivery body exceeds the control plane's limit",
+                            agent=self.agent,
+                        )
+                    ]
+                },
+            )
         return self.http
 
 

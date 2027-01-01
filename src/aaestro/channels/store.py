@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS inbox (
     text             TEXT NOT NULL,
     reply_to         TEXT NOT NULL,
     button           TEXT,
+    replied_to       TEXT,
     status           TEXT NOT NULL,
     received_at      TEXT NOT NULL,
     session_id       TEXT,
@@ -113,23 +114,21 @@ CREATE TABLE IF NOT EXISTS gate_notices (
     updated_at       TEXT NOT NULL,
     PRIMARY KEY (channel, gate_id)
 );
+CREATE TABLE IF NOT EXISTS rating_prompts (
+    channel          TEXT NOT NULL,
+    chat             TEXT NOT NULL,
+    message_id       TEXT NOT NULL,
+    run_id           TEXT NOT NULL,
+    rating           TEXT NOT NULL,
+    created_at       TEXT NOT NULL,
+    PRIMARY KEY (channel, chat, message_id)
+);
 CREATE INDEX IF NOT EXISTS gate_notices_by_run ON gate_notices (channel, run_id, signature);
 """
 # 정리 규칙 (prune): done inbox · 끝난 (sent · failed · closed) run_deliveries · turn_watches ·
-# 끝난 gate_notices · 쓰이지 않고 pending 메시지도 없는 sessions 만 보존 기간 뒤 지운다.
+# 끝난 gate_notices · rating_prompts · 쓰이지 않고 pending 메시지도 없는 sessions 만 보존 기간 뒤
+# 지운다.
 # pending · watching · retry · sending 은 재시작이 이어받는다.
-
-
-def _add_missing_button_column(conn: sqlite3.Connection) -> None:
-    """button 컬럼이 없던 옛 파일에 더한다 — `CREATE TABLE IF NOT EXISTS` 는 그러지 않는다."""
-    if any(row["name"] == "button" for row in conn.execute("PRAGMA table_info(inbox)")):
-        return
-    try:
-        conn.execute("ALTER TABLE inbox ADD COLUMN button TEXT")
-    except sqlite3.OperationalError:
-        # 같은 옛 파일을 연 다른 프로세스가 먼저 더했으면 성공이다
-        if not any(r["name"] == "button" for r in conn.execute("PRAGMA table_info(inbox)")):
-            raise
 
 
 def _utc_now() -> datetime:
@@ -147,6 +146,7 @@ def _message_of(row: sqlite3.Row) -> InboundMessage:
         text=row["text"],
         reply_to=row["reply_to"],
         button=row["button"],
+        replied_to=row["replied_to"],
     )
 
 
@@ -158,6 +158,25 @@ class RunWatch:
     chat: str
     is_direct: bool
     reply_to: str
+
+
+@dataclass(frozen=True)
+class RunDelivery:
+    """Where and how far a run's end was sent (#1092). ``kind`` is None until a send starts."""
+
+    chat: str
+    reply_to: str
+    state: str
+    kind: str | None
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class RatingPrompt:
+    """The rating a confirmation message stands for — a reply to it is a comment (#1092)."""
+
+    run_id: str
+    rating: str
 
 
 @dataclass(frozen=True)
@@ -242,7 +261,6 @@ class ChannelStore:
                 )
                 conn.row_factory = sqlite3.Row
                 conn.executescript(_SCHEMA)
-                _add_missing_button_column(conn)
             except (sqlite3.Error, OSError) as err:
                 # 반쯤 초기화된 연결을 남기면 재시도가 스키마 없는 연결을 받는다
                 if conn is not None:
@@ -282,6 +300,7 @@ class ChannelStore:
             message.text,
             message.reply_to,
             message.button,
+            message.replied_to,
             PENDING,
             self.clock().isoformat(),
         )
@@ -291,8 +310,8 @@ class ChannelStore:
             lambda conn: (
                 conn.execute(
                     "INSERT INTO inbox (channel, delivery_key, platform, session_key, "
-                    "chat, user, is_direct, text, reply_to, button, status, received_at) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?) "
+                    "chat, user, is_direct, text, reply_to, button, replied_to, status, "
+                    "received_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) "
                     "ON CONFLICT(channel, delivery_key) DO NOTHING",
                     row,
                 ).rowcount
@@ -580,6 +599,47 @@ class ChannelStore:
         )
         return rowcount > 0
 
+    async def run_delivery(self, channel: str, run_id: str) -> RunDelivery | None:
+        """The delivery record of a run, or None if this channel never watched it."""
+        row = await self._run(
+            "run delivery could not be read",
+            channel,
+            lambda conn: conn.execute(
+                "SELECT chat, reply_to, state, kind, updated_at FROM run_deliveries "
+                "WHERE channel = ? AND run_id = ?",
+                (channel, run_id),
+            ).fetchone(),
+        )
+        return None if row is None else RunDelivery(**dict(row))
+
+    async def add_rating_prompt(
+        self, channel: str, chat: str, message_id: str, prompt: RatingPrompt
+    ) -> None:
+        """Remember a sent confirmation, so that replies to it become comments."""
+        row = (channel, chat, message_id, prompt.run_id, prompt.rating, self.clock().isoformat())
+        await self._run(
+            "rating prompt could not be recorded",
+            channel,
+            lambda conn: conn.execute(
+                "INSERT OR REPLACE INTO rating_prompts (channel, chat, message_id, run_id, "
+                "rating, created_at) VALUES (?,?,?,?,?,?)",
+                row,
+            ),
+        )
+
+    async def rating_prompt(self, channel: str, chat: str, message_id: str) -> RatingPrompt | None:
+        """The rating behind a confirmation message, or None for any other message."""
+        row = await self._run(
+            "rating prompt could not be read",
+            channel,
+            lambda conn: conn.execute(
+                "SELECT run_id, rating FROM rating_prompts "
+                "WHERE channel = ? AND chat = ? AND message_id = ?",
+                (channel, chat, message_id),
+            ).fetchone(),
+        )
+        return None if row is None else RatingPrompt(**dict(row))
+
     async def claim_gate_notice(
         self, channel: str, gate_id: str, run_id: str, signature: str, chat: str, reply_to: str
     ) -> bool:
@@ -667,20 +727,23 @@ class ChannelStore:
             ),
         )
 
-    async def prune(self, channel: str, retention: timedelta) -> tuple[int, int, int, int, int]:
+    async def prune(
+        self, channel: str, retention: timedelta
+    ) -> tuple[int, int, int, int, int, int]:
         """Delete finished rows older than ``retention``.
 
         끝난 행만 지운다 — 처리 중 · 재시도 · ``sending`` (재시작이 다시 보내지 않게 하는 표식) 은
-        남긴다. 다섯 표는 한 트랜잭션이다. 세션 매핑은 보존 기간 동안 쓰이지 않았고 그 대화에
+        남긴다. 여섯 표는 한 트랜잭션이다. 세션 매핑은 보존 기간 동안 쓰이지 않았고 그 대화에
         pending 메시지가 없을 때만 지운다 — 그 대화의 다음 메시지는 새 세션을 연다.
 
         Returns:
-            Deleted rows of (inbox, run deliveries, gate notices, turn watches, session map).
+            Deleted rows of (inbox, run deliveries, gate notices, turn watches, session map,
+            rating prompts).
         """
         # 시각은 모두 같은 UTC isoformat 문자열이라 문자열 비교가 시간순과 같다
         cutoff = (self.clock() - retention).isoformat()
 
-        def work(conn: sqlite3.Connection) -> tuple[int, int, int, int, int]:
+        def work(conn: sqlite3.Connection) -> tuple[int, int, int, int, int, int]:
             conn.execute("BEGIN")
             try:
                 inbox = conn.execute(
@@ -721,11 +784,15 @@ class ChannelStore:
                     "AND i.session_key = sessions.session_key AND i.status = ?)",
                     (channel, cutoff, PENDING),
                 ).rowcount
+                prompts = conn.execute(
+                    "DELETE FROM rating_prompts WHERE channel = ? AND created_at < ?",
+                    (channel, cutoff),
+                ).rowcount
                 conn.execute("COMMIT")
             except BaseException:
                 conn.execute("ROLLBACK")
                 raise
-            return inbox, deliveries, notices, turns, sessions
+            return inbox, deliveries, notices, turns, sessions, prompts
 
         return await self._run("channel store could not be pruned", channel, work)
 

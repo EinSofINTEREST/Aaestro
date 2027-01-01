@@ -30,6 +30,7 @@ from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.observability.metrics import Metrics
 from tests.fixtures.waiting import spin, until
 from tests.unit.channels.test_gateway import ControlPlane, inbox_has, no_sleep, running
+from tests.unit.channels.test_rating import RUN, accepted, rate_then_comment
 
 APP_TOKEN = "xapp-1-app-secret"  # noqa: S105 — 테스트 값
 BOT_TOKEN = "xoxb-bot-secret"  # noqa: S105 — 테스트 값
@@ -190,6 +191,33 @@ async def test_receive_channel_top_level_message_roots_its_own_session(server, a
     first, second = await adapter.receive(), await adapter.receive()
 
     assert (first.session_key, second.session_key) == ("C1:3.3", "C1:4.4")
+
+
+@pytest.mark.parametrize(
+    ("overrides", "replied_to"),
+    [
+        ({}, None),
+        ({"ts": "1.1", "thread_ts": "1.1"}, None),  # thread 뿌리 자신
+        ({"thread_ts": "0.5"}, "0.5"),
+        ({"channel": "D9", "channel_type": "im", "thread_ts": "0.5"}, "0.5"),
+        ({"thread_ts": 5}, None),
+    ],
+    ids=["top-level", "root", "thread-reply", "dm-thread-reply", "malformed"],
+)
+async def test_receive_reply_names_the_thread_root(server, adapter, overrides, replied_to):
+    server.scripts.append([envelope("e1", event(**overrides))])
+    await adapter.connect()
+
+    assert (await adapter.receive()).replied_to == replied_to
+
+
+async def test_receive_press_in_a_thread_is_not_a_reply(server, adapter):
+    server.scripts.append([press(message={"ts": "5.5", "thread_ts": "0.5"})])
+    await adapter.connect()
+
+    message = await adapter.receive()
+
+    assert message.reply_to == "0.5" and message.replied_to is None
 
 
 # 2. 확인 시점
@@ -844,3 +872,46 @@ async def test_send_buttons_section_text_never_ends_in_half_an_entity(api, adapt
     section = json.loads(post.content)["blocks"][0]["text"]["text"]
     assert len(section) <= 3000
     assert not (section.rfind("&") != -1 and ";" not in section[section.rfind("&") :])
+
+
+@pytest.mark.parametrize(
+    ("text", "lengths"),
+    [
+        ("a" * 3000, [3000]),
+        ("a" * 3001, [3000, 1]),
+        ("a" * 2998 + "&&", [2998, 10]),  # 엔티티가 경계에 걸리면 다음 section 으로 넘긴다
+        ("a" * 2995 + "&&", [3000, 5]),
+        ("a" * 5000, [3000, 1000]),  # 최상위 text 와 같은 4000자까지
+    ],
+)
+async def test_send_buttons_splits_the_whole_body_into_sections(api, adapter, text, lengths):
+    await adapter.send(
+        OutboundMessage(chat="C1", reply_to=None, text=text, buttons=(Button("Yes", "approve"),))
+    )
+
+    (post,) = api.posted()
+    body = json.loads(post.content)
+    *sections, actions = body["blocks"]
+    parts = [section["text"]["text"] for section in sections]
+    assert [len(part) for part in parts] == lengths
+    assert "".join(parts) == body["text"]
+    assert {section["type"] for section in sections} == {"section"}
+    assert actions["type"] == "actions"
+
+
+async def test_rating_confirmation_is_top_level_so_its_thread_takes_the_comment(
+    server, api, adapter, tmp_path
+):
+    action = {"type": "button", "value": f"rate-up:{RUN}", "action_ts": "9.9"}
+    # "99.1" 은 WebApi 가 접수 회신에 준 ts — 사용자는 그 메시지의 thread 에 쓴다
+    reply = event(ts="100.1", thread_ts="99.1", text="well sourced")
+    server.scripts.append([press(actions=[action]), envelope("e2", reply)])
+    await adapter.connect()
+
+    plane = await rate_then_comment(adapter, slack_manifest(), "C1", "4.4", tmp_path)
+
+    confirmation, answer = (json.loads(post.content) for post in api.posted())
+    assert confirmation["text"] == accepted("up") and "thread_ts" not in confirmation
+    assert answer["text"] == "Comment recorded." and answer["thread_ts"] == "99.1"
+    assert [r.get("comment") for r in plane.rated()] == [None, "well sourced"]
+    assert len(plane.requests) == 2  # 세션 호출이 없다

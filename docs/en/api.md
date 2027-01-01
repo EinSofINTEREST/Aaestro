@@ -103,7 +103,7 @@ The channel token ([channels.md](channels.md#the-channel-token)) reaches session
 operator token and an operator login session get the same) and — only for a session the channel created (`created_by`) — session lookup and
 posting a message (`GET /v1/sessions/{id}`, `POST /v1/sessions/{id}/messages`), and — only for a run the channel
 submitted (the run record's `submitted_by`, which the runs of a channel session carry) — run lookup, gate
-lookup, gate decisions and steer. For any other session or run (an operator's, an unknown one, a malformed
+lookup, gate decisions, steer and rating (`POST /v1/runs/{id}/feedback`, not reading feedback). For any other session or run (an operator's, an unknown one, a malformed
 id, a `direct-` run with no record) those routes answer the same `401` as any other route the token does not
 reach, so the existence is not revealed. Run submission, direct invoke, the deployment list and session
 listing and closing are operator-only. Session lookup carries `carried_to`: the id of the session that took this
@@ -421,7 +421,20 @@ that hangs up first is not logged.
 A JSON request body that repeats an object key (at any depth) is `400` `VAL_002`, with the
 `key` in `details` — never the value. A body over 1 MiB (the
 materials upload has its own cap that holds worst-case JSON escaping — see the materials route below) is `413`
-`VAL_002`; it is refused before parsing; reading stops as soon as a chunk takes the body past the limit.
+`VAL_002`; it is refused before parsing.
+
+**Request body caps.** The control plane, the agent's Control API, the Memory Service, the egress
+proxy and an agent's A2A server handle a body over their cap the same way. The rest is read and
+discarded, then the request is refused — `413` with `VAL_002` and `connection: close` (the A2A server
+answers differently, see [A2A enforcement](#a2a-enforcement)). Closing with unread data
+would reset the connection, and the client would see a dropped connection instead of the refusal.
+Discarding is bounded: at most the cap plus the smaller of the cap and 16 MiB is received in total,
+for up to 5 seconds from when discarding starts. Past either bound the server stops reading and
+closes, so the client may see a dropped connection instead of the `413`; a declared `Content-Length`
+above the byte bound is refused without reading a byte. The framework's own clients (to the Control
+API, the Memory Service, a peer agent and the response delivery route) measure the body first and do
+not send one over the receiver's cap: `VAL_002`, not retried, with `details` `kind: too_large`,
+`size_bytes` and `limit` (no values).
 
 `details` carries the specifics you need to act: which field failed, which version was
 expected, which agent is already deployed.
@@ -1543,7 +1556,8 @@ signals still need the graph at the version the run started with — if the vers
 run ends, they are not stored (the same WARN as a failed write). When the run ends as `completed`, `failed` or `stopped`
 (driver exit, a control plane shutdown that stops the driver, reject, a drain of a waiting run, gate expiry) the declared signals are read from the checkpoint and
 stored. A run of a fork continues the source checkpoint's counts, so the attempts and passes of the source before the fork point are part of its signals. A run that closes as `failed` because its fork could not be prepared also records its end signals. A failed write does not change the run's result — it is a WARN `run feedback not recorded`; a cancellation (such as a control plane shutdown) that arrives while the end signals are being recorded waits for them, but a second one (the shutdown timeout) stops the read, and reading the checkpoint is limited to 10 seconds (past it, the same WARN); then, or when the process is killed meanwhile, they are not stored and nothing records them again. When a resume in the same control plane takes the run over meanwhile, the signals of the earlier attempt are dropped; a resume by another control plane is not detected. Operator token
-only; a channel token is refused.
+only, except that the `POST` also takes the channel token for a run the channel submitted
+([channels](channels.md#the-channel-token)); for any other run, and for both `GET`s, the channel token is refused (`401`).
 
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
@@ -1554,7 +1568,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 | Field | |
 |---|---|
 | `rating` | `up` or `down`. |
-| `by` | Who rates, for the audit trail. Required; the same rule and caveat as the `by` of a [steer](#post-v1runsrun_idsteer). |
+| `by` | Who rates, for the audit trail. Required; the same rule and caveat as the `by` of a [steer](#post-v1runsrun_idsteer). For a comment from a chat channel it is the person who replied, who may never have rated. |
 | `comment` | Optional, at most 1000 characters, no control characters. It is stored but never returned or logged — responses carry `comment_chars` only. |
 
 `201`: `{"run_id", "seq"}`. Ratings are append-only. `seq` is a store-wide counter that moves to a new value on every
@@ -1580,9 +1594,12 @@ empty).
 | `404` | `NF_001` | There is no record: the run is unknown, the record was pruned by `aaestro feedback-prune`, or its graph did not declare `feedback` when it started (for a rating: or did not declare `human_rating`). |
 | `400` | `VAL_002` | The body is malformed or has an unknown key, `rating` is not `up` or `down`, `by` breaks its rule, or `comment` is too long or has control characters. The received value is not echoed. |
 
-The audit log line `run feedback rating recorded` carries `run_id`, `graph`, `rating` and `comment_chars`. Records past
-`retention_days` are deleted by [`aaestro feedback-prune`](modules.md#feedback-collection), not by these routes; channel
-ratings are not part of this route set yet.
+The audit log line `run feedback rating recorded` carries `run_id`, `graph`, `rating`, `comment_chars`,
+`requested_by` (`operator` | `channel`, the token that asked) and `submitted_by` (who submitted the run). Records past
+`retention_days` are deleted by [`aaestro feedback-prune`](modules.md#feedback-collection), not by these routes. Ratings from
+a chat channel (`by` starts with `channel:`) come through the same `POST`: see [channels](channels.md#3-what-happens-to-a-message), step 11.
+A comment added there is one more rating with the same value and the `comment`. Its `by` is the person who replied, not
+the one who rated, so counting raters by `by` also counts people who only commented (`comment_chars` above 0).
 
 ### `POST /v1/runs/{run_id}/steer`
 
@@ -1933,14 +1950,13 @@ checkpointer: a direct task reads and writes no graph run's state, and does not 
 (`max_concurrent_tasks`) with graph tasks.
 
 The agent's Control API caps the request body of every authenticated route at 4 MiB
-(`agentd.server.MAX_BODY_BYTES`, #774), measured on the JSON body. That is not the unit of the
+(`AGENTD_BODY_MAX_BYTES`, #774), measured on the JSON body. That is not the unit of the
 promptset render's transfer cap for a task input (`RENDER_INPUT_MAX_BYTES`, about 4 MB of
 serialized data): JSON escaping can make a body up to 6 times larger than the data it carries. A
 graph node's input comes from graph state, which has no size cap, so it can be larger than the
-control plane's own 1 MiB body cap. A larger declared `Content-Length` is refused without reading
-the body, and a body without one is refused as soon as what was read passes the cap — `413` with
-`VAL_002` and `connection: close`, after the token check (no token, `401`). A request cut off while
-its body is read gets `400` (`VAL_002`).
+control plane's own 1 MiB body cap. The cap is checked after the token check (no token, `401`); an
+oversized body is handled as in [Errors](#errors). A request cut off while its body is read gets
+`400` (`VAL_002`).
 
 ### `POST /v1/agents/{name}/invoke`, `POST /v1/agents/{name}/stream`
 
@@ -2576,7 +2592,7 @@ In registry mode:
   route answers the same `401` with `MEM_001`, whatever the body contains. The only route open
   without identity is `GET /v1/health` (liveness only); the API documentation paths are not served.
   Unknown routes (`404`) and methods (`405`) are answered before identity: `405` in the typed error shape (`VAL_002`), `404` as the plain, code-less default response (`{"detail":"Not Found"}`), the same as the control plane and agentd.
-- **Request bodies are capped at 1 MiB** (`MAX_BODY_BYTES`), on every route that takes one, operator routes included. The cap is checked after the credential and before the body is parsed: a larger declared `Content-Length` is refused without reading the body, and a body without one is refused as soon as what was read passes the cap — `413` with `VAL_002` and `connection: close`. A caller without a credential gets `401` first, whatever the size. For an identified agent the refusal (and an unreadable UTF-8 body) is audited and counted like any malformed body: one `undeclared` / `failed` line.
+- **Request bodies are capped at 1 MiB** (`MEMORY_BODY_MAX_BYTES`), on every route that takes one, operator routes included. The cap is checked after the credential and before the body is parsed; a larger body is `413` with `VAL_002` and `connection: close`, handled as in [Errors](#errors). A caller without a credential gets `401` first, whatever the size. For an identified agent the refusal (and an unreadable UTF-8 body) is audited and counted like any malformed body: one `undeclared` / `failed` line.
 - **Request bodies reject unknown keys** (`400` with `VAL_002`; the received value is not echoed). A typo in a
   narrowing field such as `spaces` or `kinds` is refused, not silently widened. **Deploy order:** start the
   Memory Service before (or together with) the agents — a newer agentd may send a field an older Memory
@@ -2834,13 +2850,10 @@ envelope of [Errors](#errors) and carries a code. The header goes only with the 
 Request bodies are capped (#1243): 16 MiB for model and decision provider calls and 4 MiB for remote
 MCP servers. There is no setting; a body of exactly the cap is accepted. The cap is checked after the
 caller is identified — on the provider listener, after the decision too — so a request without an
-identity gets the same `401` whatever its body. A larger body is read and discarded without being kept
-in memory, then answered `413` with `VAL_002` and `connection: close`, without the
-`x-aaestro-egress-error-code` header. Discarding is bounded: up to twice the cap received in total, and
-5 seconds from when discarding starts. Past either bound the proxy stops reading and closes, so the
-client may see a dropped connection instead of the `413`; a declared `Content-Length` above twice the
-cap is refused without reading a byte. A request cut off while its body was being received is `400`
-`VAL_002`. CONNECT tunnels are not affected: the proxy does not interpret what goes through them.
+identity gets the same `401` whatever its body. A larger body is read and discarded, then answered
+`413` with `VAL_002` and `connection: close`, without the `x-aaestro-egress-error-code` header. The
+bounds on discarding are the shared ones ([Errors](#errors)). A request cut off while its body was
+being received is `400` `VAL_002`. CONNECT tunnels are not affected: the proxy does not interpret what goes through them.
 
 In a deployment that goes through the proxy, the agent measures model requests (`anthropic`,
 `openai-compat`) and remote MCP `tools/call` requests against the same caps and does not send one that
@@ -3209,11 +3222,13 @@ With or without a registry, an agent's A2A port answers two things only: the age
   passed the credential check is still refused before a task is created when its body is malformed
   (`[validation:VAL_001]` / `[validation:VAL_002]`) or its delegation chain is too deep
   (`[a2a:A2A_005]`) — the same `-32004` answer, counted as `malformed` / `too_deep` (#773).
-- **Request bodies are capped at 1 MiB** (`MAX_BODY_BYTES`). The cap is checked before the caller
-  is: a larger declared `Content-Length` is refused without reading the body, and a body without one
-  is refused as soon as what was read passes the cap. The answer is `-32600` ("request body too
-  large"), counted as `malformed`, and it closes the connection (`connection: close`) since the body
-  was not read to the end (#744).
+- **Request bodies are capped at 1 MiB** (`A2A_BODY_MAX_BYTES`). The cap is checked before the caller
+  is. The answer is `-32600` ("request body too large") over HTTP `200`, counted as `malformed` only,
+  and it closes the connection (`connection: close`, #744). For an oversized request alone, the server
+  then checks the caller from the headers (nothing is counted or logged for that check) and discards
+  the rest only for a caller it accepts, within the bounds in [Errors](#errors). If the caller is not
+  accepted or cannot be judged, it stops reading. A calling agent does not send an oversized
+  delegation at all (`VAL_002`, `too_large`; not retried and not counted by its circuit breaker).
 - **Tasks cannot be read back or cancelled.** `GetTask`, `ListTasks`, `SubscribeToTask`,
   `CancelTask`, the push-notification config requests and `GetExtendedAgentCard` are refused with
   "This operation is not supported" (`-32004`). The answer is the same for every caller and for
@@ -3334,7 +3349,7 @@ applies the budget of the `caller → callee` connection in the caller's graph a
   from the caller's graph is `403` (`ACC_001`). The A2A entry (registry mode) passes the verified
   ticket hash along; a task without a ticket fails with `ACC_001` instead of sending the original.
   A permission agent called across deployments has no connection budget: its answer goes out as is (#933).
-  The body limit is 4 MiB.
+  The body limit is 4 MiB; a callee does not send a larger one (`VAL_002`, `too_large`).
 - Delivery failure fails the task: the callee never sends the original instead. The task's
   remaining time is the deadline (`TO_001`).
 - A deployment in token mode (no registry) that declares a `response_budget` is refused with

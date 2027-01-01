@@ -15,7 +15,7 @@ import pytest
 from aaestro.access.registry import AccessRegistry
 from aaestro.access.store import InMemoryAccessStore
 from aaestro.catalog import Catalog
-from aaestro.orchestrator.bodies import DEFAULT_BODY_LIMIT
+from aaestro.core.body_caps import CONTROL_PLANE_BODY_MAX_BYTES
 from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.runstore import InMemoryRunStore
 from tests.fixtures.access import WORKER, access_workspace
@@ -172,7 +172,7 @@ async def test_a_reason_with_control_characters_is_refused(api):
 
 
 async def test_an_oversized_hold_is_413(api):
-    body = HOLD | {"summary": "x" * (DEFAULT_BODY_LIMIT + 1)}
+    body = HOLD | {"summary": "x" * (CONTROL_PLANE_BODY_MAX_BYTES + 1)}
 
     response = await api.post("/v1/access/pending", json=body, headers=ENFORCING)
 
@@ -180,7 +180,7 @@ async def test_an_oversized_hold_is_413(api):
 
 
 async def test_without_a_credential_the_oversized_body_is_still_401(api):
-    body = HOLD | {"summary": "x" * (DEFAULT_BODY_LIMIT + 1)}
+    body = HOLD | {"summary": "x" * (CONTROL_PLANE_BODY_MAX_BYTES + 1)}
 
     response = await api.post(
         "/v1/access/pending", json=body, headers={"authorization": "Bearer nope"}

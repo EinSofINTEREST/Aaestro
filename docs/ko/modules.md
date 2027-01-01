@@ -892,7 +892,7 @@ spec:
 - **반복 상한.** `GRAPH_004` 로 끝난 run 은 노드별 통과 수를 이미 checkpoint 의 `_iterations` 에 남긴다 — 순환 edge
   노드의 통과 수가 그 edge 의 `max_iterations` 와 같다.
 - **저장 · API** (#1090). run 이 끝나면 신호를 (run 을 시작할 때의 선언대로) checkpoint 밖에도 저장하고 [피드백 라우트](api.md#post-v1runsrun_idfeedback-get-v1runsrun_idfeedback-get-v1feedback)
-  로 읽고 평가한다. 채널 평가는 #1092 다.
+  로 읽고 평가한다. 채널은 대화에서 평가와 코멘트를 받을 수 있다 ([channels](channels.md), `deliver: [feedback_prompt]`, #1092).
 - **정리.** 피드백 기록의 자동 정리는 없다 — 운영자가 `aaestro feedback-prune` 을 (cron 등으로) 돌려 (인자는 `--env` · `--config-dir`,
   기계 판독 출력은 `aaestro --json feedback-prune`) `expires_at` (기록 생성 시각 + 그래프의 `retention_days`) 이 지난 기록과 그 평가를
   `orchestrator.run_store` 파일에서 지운다. 출력의 `deleted` 는 지운 기록 수다. 끝나지 않은 (running · draining · 승인

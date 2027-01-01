@@ -26,7 +26,9 @@ from aaestro.channels.store import (
     CLOSED,
     RETRY,
     SEND_FAILED,
+    SENDING,
     SENT,
+    RatingPrompt,
     channel_message_id,
 )
 from aaestro.core.errors import (
@@ -114,6 +116,22 @@ APPROVAL_REQUEST = "approval_request"
 VERDICTS = frozenset({"approve", "reject"})
 DECISION_ACCEPTED = "Decision recorded: {verdict}."
 ALREADY_DECIDED_NOTICE = "This approval has already been decided."
+RUN_RESULT = "run_result"
+FEEDBACK_PROMPT = "feedback_prompt"
+FEEDBACK_PROMPT_TEXT = "The run completed. How was the result?"
+"""결과 전달 없이 ``feedback_prompt`` 만 선언했을 때 평가 버튼을 붙이는 글."""
+RATINGS = {"rate-up": "up", "rate-down": "down"}
+"""평가 버튼 값의 접두 → control plane 의 평가 값."""
+RATABLE_STATES = frozenset({SENDING, SENT, SEND_FAILED})
+"""플랫폼이 받았을 수 있는 전달 상태 — 그 밖에서는 평가 버튼이 정상적으로 존재할 수 없다."""
+RATING_ACCEPTED = "Rating recorded: {rating}. Reply to this message to add a comment."
+RATING_REFUSED_NOTICE = "This run does not take ratings."
+RATING_FAILED_NOTICE = "Your rating may not have been recorded."
+COMMENT_ACCEPTED = "Comment recorded."
+COMMENT_REFUSED_NOTICE = (
+    "Your comment was not recorded: it must be at most 1000 characters without control characters."
+)
+COMMENT_FAILED_NOTICE = "Your comment may not have been recorded."
 IGNORED_TURN = "ignored"
 SUBMISSION_IGNORE = "submission"
 """턴의 ``ignored_by`` 중 실패 — run 이 되지 못한 제출 (control plane ``IgnoreCause``)."""
@@ -590,10 +608,24 @@ class Gateway:
         if self._gated(message, log):
             return DENIED
         if message.button is not None:
-            # 눌림은 빈 입력의 run 이 아니라 승인 결정이다
+            # 눌림은 빈 입력의 run 이 아니라 평가 또는 승인 결정이다
+            if message.button.partition(":")[0] in RATINGS:
+                return await self._rate(message, log, notices)
             return await self._decide(message, log, notices)
         binding = self._channel.spec.binding_for(message.chat, message.is_direct)
         assert binding is not None  # noqa: S101 — _gated 가 바인딩 없는 메시지를 거절했다
+        if message.replied_to is not None:
+            try:
+                prompt = await self._store.rating_prompt(
+                    self._channel.name, message.chat, message.replied_to
+                )
+            except AaestroError as err:
+                # 코멘트일 수 있는 글을 새 run 으로 보내지 않는다 — 재처리가 다시 본다
+                log.error("channel rating prompt not read, message left pending",
+                          error_code=err.code)  # fmt: skip
+                return None
+            if prompt is not None:
+                return await self._comment(message, prompt, log, notices)
         async with self._in_order(message.session_key):
             return await self._converse(message, binding, log, notices)
 
@@ -936,13 +968,13 @@ class Gateway:
         보존 기간이 지난 끝난 행을 지운다. 실패해도 감시 · 수신은 계속한다.
         """
         try:
-            inbox, deliveries, notices, turns, sessions = await self._store.prune(
+            inbox, deliveries, notices, turns, sessions, prompts = await self._store.prune(
                 self._channel.name, STORE_RETENTION
             )
         except AaestroError as err:
             self._log.warning("channel store prune failed", error_code=err.code)
             return
-        if inbox or deliveries or notices or turns or sessions:
+        if inbox or deliveries or notices or turns or sessions or prompts:
             self._log.info(
                 "channel store pruned",
                 inbox=inbox,
@@ -950,6 +982,7 @@ class Gateway:
                 gate_notices=notices,
                 turn_watches=turns,
                 session_map=sessions,
+                rating_prompts=prompts,
             )
 
     def _due(self, key: str, now: float) -> bool:
@@ -1062,14 +1095,23 @@ class Gateway:
         if status not in RUN_ENDED:
             return
         binding = self._channel.spec.binding_for(watch.chat, watch.is_direct)
-        kind = {"completed": "run_result", "failed": "run_failed"}.get(str(status))
-        if binding is None or kind not in binding.deliver:
+        kind = {"completed": RUN_RESULT, "failed": "run_failed"}.get(str(status))
+        deliver = () if binding is None else binding.deliver
+        asks = status == "completed" and FEEDBACK_PROMPT in deliver
+        if asks and RUN_RESULT not in deliver:
+            kind = FEEDBACK_PROMPT
+        if binding is None or kind not in deliver:
             await self._store.settle(name, watch.run_id, CLOSED)
             log.info("channel run ended, nothing to deliver", status=status)
             return
         text = self._run_text(view, binding, kind)
+        buttons = (
+            (Button("👍", f"rate-up:{watch.run_id}"), Button("👎", f"rate-down:{watch.run_id}"))
+            if asks
+            else ()
+        )
         await self._send_watched(
-            OutboundMessage(chat=watch.chat, reply_to=watch.reply_to, text=text),
+            OutboundMessage(chat=watch.chat, reply_to=watch.reply_to, text=text, buttons=buttons),
             kind,
             lambda: self._store.mark_sending(name, watch.run_id, kind),
             lambda end: self._store.settle(name, watch.run_id, end),
@@ -1259,7 +1301,7 @@ class Gateway:
         linked = f"{base}\nUI: {self._ui_url}"
         return linked if self._adapter.fits(linked) else base  # 한도를 넘으면 링크를 뺀다
 
-    async def _decide(self, message: InboundMessage, log: Any, notices: _Notices) -> str:
+    async def _decide(self, message: InboundMessage, log: Any, notices: _Notices) -> str | None:
         """Turn an approver's button press into a gate decision (#1083).
 
         버튼 값은 신뢰하지 않는 입력이다 — 이 채널이 이 대화에 알린 게이트만 결정한다. 결정 호출은
@@ -1276,7 +1318,12 @@ class Gateway:
         if verdict not in VERDICTS or identifier_problem(gate_id) is not None:
             log.warning("channel decision button is malformed")
             return FAILED
-        notice = await self._store.gate_notice(name, gate_id)
+        try:
+            notice = await self._store.gate_notice(name, gate_id)
+        except AaestroError as err:
+            # 아직 아무것도 부르지 않았다 — 눌림을 잃지 않게 재처리가 다시 본다
+            log.error("channel gate notice not read, message left pending", error_code=err.code)
+            return None
         # retry 는 플랫폼이 확실히 받지 못한 알림 — 그 버튼은 정상적으로 존재할 수 없다
         if notice is None or notice.chat != message.chat or notice.state == RETRY:
             log.warning("channel decision names a gate this chat was not told about")
@@ -1297,17 +1344,115 @@ class Gateway:
             log.info("channel decision recorded", verdict=verdict)
             status = COMPLETED
         outbound = OutboundMessage(chat=message.chat, reply_to=notice.reply_to, text=reply)
-        notices.append(functools.partial(self._confirm_decision, outbound, log))
+        notices.append(functools.partial(self._confirm_press, outbound, log))
         return status
 
-    async def _confirm_decision(self, outbound: OutboundMessage, log: Any) -> None:
+    async def _rate(self, message: InboundMessage, log: Any, notices: _Notices) -> str | None:
+        """Turn an allowed user's button press into a run rating (#1092).
+
+        버튼 값은 신뢰하지 않는 입력이다 — 이 채널이 이 대화에 완료를 전한 run 만 평가한다.
+        """
+        name = self._channel.name
+        pressed, _, run_id = (message.button or "").partition(":")
+        if identifier_problem(run_id) is not None:
+            log.warning("channel rating button is malformed")
+            return FAILED
         try:
-            await self._adapter.send(outbound)
-        except Exception as err:  # noqa: BLE001 — 확인 전송 실패는 이미 접수된 결정을 되돌리지 않는다
-            log.warning("channel decision reply failed", cause=type(err).__name__)
-            self._counters[OUTBOUND, FAILED].inc()
+            delivery = await self._store.run_delivery(name, run_id)
+        except AaestroError as err:
+            # 아직 아무것도 부르지 않았다 — 눌림을 잃지 않게 재처리가 다시 본다
+            log.error("channel run delivery not read, message left pending", error_code=err.code)
+            return None
+        if (
+            delivery is None
+            or delivery.chat != message.chat
+            or delivery.kind not in (RUN_RESULT, FEEDBACK_PROMPT)
+            or delivery.state not in RATABLE_STATES
+            # 정리가 남기는 기록 (sending, 오래된 pending 이 있을 때의 전부) 도 기한은 같다
+            or datetime.fromisoformat(delivery.updated_at) < self._store.clock() - STORE_RETENTION
+        ):
+            log.warning("channel rating names a run this chat was not told about")
+            return FAILED
+        log = log.bind(run_id=run_id)
+        rating = RATINGS[pressed]
+        prompt = RatingPrompt(run_id, rating)
+        refusal = await self._record_rating(prompt, message.user, log)
+        if refusal is not None:
+            outbound = OutboundMessage(message.chat, delivery.reply_to, refusal)
+            notices.append(functools.partial(self._confirm_press, outbound, log))
+            return FAILED
+        outbound = OutboundMessage(
+            chat=message.chat,
+            # thread 가 한 겹인 플랫폼은 최상위로 보내야 이 회신에 답글 (코멘트) 을 달 수 있다
+            reply_to=delivery.reply_to if self._adapter.replies_nest else None,
+            text=RATING_ACCEPTED.format(rating=rating),
+        )
+        notices.append(functools.partial(self._confirm_press, outbound, log, prompt))
+        return COMPLETED
+
+    async def _comment(
+        self, message: InboundMessage, prompt: RatingPrompt, log: Any, notices: _Notices
+    ) -> str:
+        """Record a reply to a rating confirmation as a comment on that rating (#1092).
+
+        평가는 append-only 라 같은 등급의 평가가 코멘트와 함께 한 건 더 남는다. 본문은 로그에 싣지
+        않는다 (길이만).
+        """
+        log = log.bind(run_id=prompt.run_id, text_chars=len(message.text))
+        comment = " ".join(message.text.split())  # control plane 은 개행을 받지 않는다
+        reply: str | None
+        if not comment:
+            log.warning("channel rating comment refused", error_code=ErrorCode.VAL_002)
+            reply = COMMENT_REFUSED_NOTICE
         else:
-            self._counters[OUTBOUND, COMPLETED].inc()
+            # 허용 사용자 누구나 단다 — `by` 는 평가자가 아니라 답글을 단 사람이다
+            reply = await self._record_rating(prompt, message.user, log, comment)
+        outbound = OutboundMessage(message.chat, message.reply_to, reply or COMMENT_ACCEPTED)
+        notices.append(functools.partial(self._confirm_press, outbound, log))
+        return COMPLETED if reply is None else FAILED
+
+    async def _record_rating(
+        self, prompt: RatingPrompt, user: str, log: Any, comment: str | None = None
+    ) -> str | None:
+        """Post one rating; None when it was recorded, else the notice to answer with.
+
+        재시도하지 않는다 — 멱등 키가 없어 평가가 두 번 쌓인다.
+        """
+        by = f"channel:{self._channel.name}:{user}"
+        try:
+            await self._control.rate(prompt.run_id, prompt.rating, by, comment)
+        except AaestroError as err:
+            if err.code == ErrorCode.NF_001:
+                log.warning("channel run does not take ratings", error_code=err.code)
+                return RATING_REFUSED_NOTICE
+            if comment is not None and err.code == ErrorCode.VAL_002:
+                log.warning("channel rating comment refused", error_code=err.code)
+                return COMMENT_REFUSED_NOTICE
+            log.error("channel rating failed", error_code=err.code)
+            return RATING_FAILED_NOTICE if comment is None else COMMENT_FAILED_NOTICE
+        log.info("channel rating recorded", rating=prompt.rating)
+        return None
+
+    async def _confirm_press(
+        self, outbound: OutboundMessage, log: Any, prompt: RatingPrompt | None = None
+    ) -> None:
+        """Send a reply to a press or comment; with ``prompt`` its replies become comments."""
+        try:
+            message_id = await self._adapter.send(outbound)
+        except Exception as err:  # noqa: BLE001 — 확인 전송 실패는 이미 접수된 입력을 되돌리지 않는다
+            log.warning("channel button reply failed", cause=type(err).__name__)
+            self._counters[OUTBOUND, FAILED].inc()
+            return
+        self._counters[OUTBOUND, COMPLETED].inc()
+        if prompt is None:
+            return
+        try:
+            await self._store.add_rating_prompt(
+                self._channel.name, outbound.chat, message_id, prompt
+            )
+        except AaestroError as err:
+            # 평가는 이미 남았다 — 이 회신의 답글만 코멘트가 되지 못한다
+            log.warning("channel rating prompt not recorded", error_code=err.code)
 
     def _run_text(self, view: dict[str, Any], binding: Binding, kind: str) -> str:
         if kind == "run_failed":
@@ -1315,6 +1460,8 @@ class Gateway:
             code = error.get("code") if isinstance(error, dict) else None
             shown = f" ({code})" if isinstance(code, str) and code in ErrorCode else ""
             return FAILURE_NOTICE.format(code=shown)
+        if kind == FEEDBACK_PROMPT:
+            return FEEDBACK_PROMPT_TEXT
         state = view.get("state")
         value = state.get(binding.target.result_key) if isinstance(state, dict) else None
         if value is None:

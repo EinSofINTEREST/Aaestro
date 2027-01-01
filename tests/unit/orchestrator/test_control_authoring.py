@@ -15,12 +15,12 @@ import yaml
 
 from aaestro.authoring import DECLARATION_LOCK_NAME, Author
 from aaestro.catalog import Catalog
+from aaestro.core.body_caps import CONTROL_PLANE_BODY_MAX_BYTES
 from aaestro.core.errors import ErrorCode
 from aaestro.core.identifiers import is_ulid
 from aaestro.core.manifest import GroupManifest, ModelOverride
 from aaestro.materials import InMemoryMaterialStore
 from aaestro.orchestrator import control
-from aaestro.orchestrator.bodies import DEFAULT_BODY_LIMIT
 from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.runstore import InMemoryRunStore
 from tests.fixtures.declarations import publish_global_memorysets
@@ -675,7 +675,7 @@ async def test_a_create_whose_key_is_already_taken_fails_without_overwriting(
 @pytest.mark.parametrize("kind", ["graphs", "agents"])
 async def test_a_create_body_over_the_cap_is_413(api, workspace, kind):
     head, tail = b'{"apiVersion": "', b'"}'
-    body = head + b"a" * (DEFAULT_BODY_LIMIT + 1 - len(head) - len(tail)) + tail
+    body = head + b"a" * (CONTROL_PLANE_BODY_MAX_BYTES + 1 - len(head) - len(tail)) + tail
 
     response = await api.post(
         f"/v1/{kind}", content=body, headers={"content-type": "application/json"}

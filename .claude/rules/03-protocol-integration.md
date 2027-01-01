@@ -16,7 +16,7 @@
    - **예외 — 채널 게이트웨이** (`python -m aaestro.channels`): 메신저 (Slack · Telegram) 와 control plane 사이의
      **전달 전용 경계** 다. 도구를 호스팅하지 않고 에이전트 · 프로토콜 (A2A · MCP) 세션을 갖지 않는다.
      플랫폼 자격은 이 프로세스만 쥐고 (선언은 env 키 이름만), control plane 에는 채널 범위 토큰으로
-     세션 만들기 · 인증 확인 (`GET /v1/auth`, 본문 없는 204 — 토큰 증명만) 과, **채널이 만든 세션에 한해** 세션 조회 · 메시지 보내기, **채널이 제출한 run 에 한해** run 조회 · 게이트 조회 · 게이트 결정 · steer 에만 닿는다
+     세션 만들기 · 인증 확인 (`GET /v1/auth`, 본문 없는 204 — 토큰 증명만) 과, **채널이 만든 세션에 한해** 세션 조회 · 메시지 보내기, **채널이 제출한 run 에 한해** run 조회 · 게이트 조회 · 게이트 결정 · steer · 평가 (`POST /v1/runs/{id}/feedback` — 피드백 조회는 운영자 전용, #1092) 에만 닿는다
      (run 제출 · direct invoke · 배포 목록 · 세션 목록과 닫기는 운영자 전용이고, 운영자의 세션 · run 이나 모르는 것은 다른 운영자 라우트와 같은 401). 대화마다 세션 하나 — 이력 · 큐 · run 은 control plane 이 쥔다 — 에이전트 컨테이너에 직접 닿지 않는다.
      메시지 본문은 untrusted input 이라 바인딩의 `input_key` 값으로만 전달된다
      (`docs/en/channels.md`). 채널은 운영자 자산이고 그룹에 속하지 않는다 — 그룹은 리소스 스코프이지
@@ -98,7 +98,7 @@ spec:
    - **거절은 피호출자가 센다**: `aaestro_a2a_refusals_total{callee, reason}` — guard 가 거절한
      요청과, SDK 가 JSON-RPC 오류 코드로 거절한 요청 (깨진 JSON · JSON-RPC 모양이 아닌 요청 ·
      잘못된 params · 틀린 `A2A-Version` 은 `malformed`, 없는 메서드는 `unsupported` — 응답 코드로
-     세므로 guard 를 지난 뒤 SDK 가 낸 같은 코드도 든다) 을 함께 센다 (#724). 본문은 1 MiB (`MAX_BODY_BYTES`) 까지 — 호출자 확인보다 먼저 보고, 선언 길이가 넘으면 읽지 않고, 길이 선언이 없으면 누적이 넘는 순간 `-32600` 으로 답한다 (`malformed`, #744). guard 가 거절한 send 는 `-32004` 와 코드 · 피호출자만 실은 고정 메시지로 답한다 — 헤더의 호출자 이름은 응답에도 로그에도 싣지 않고, 내부 오류 (-32603) 가 아니라 요청마다 ERROR 로 남지 않는다 — 레지스트리가 피호출자 자신의 자격을 거절한 `misconfigured` (운영자가 고칠 설정) 만 ERROR 다 (#744) — 그것도 상태가 나빠질 때 한 번 (그 뒤 레지스트리가 새로 확인한 (`fresh`) 통과가 있으면 다시 — 캐시 적중은 세지 않는다) 이고 반복은 메트릭만 센다 (#773). 자격을 통과한 send 의 깨진 본문 (`VAL_001` · `VAL_002`) · 깊이 초과 (`A2A_005`) 도 태스크를 만들기 전에 같은 `-32004` 로 답하고 `malformed` · `too_deep` 으로 센다 — 실행기에서 거절하면 SDK 가 -32603 과 요청마다 ERROR 를 낸다 (#773). 수신 거절이 만드는 에러 객체에도 확인되지 않은 호출자 이름을 싣지 않는다 (`unknown`, #773). 상한 거절은 본문을 다 읽지 않으므로 `connection: close` 로 연결을 닫는다. 해석할 수 없는 본문은 SDK 에 넘기지 않고 앱이 `-32700` 으로 답하며, SDK 가 이런 거절에
+     세므로 guard 를 지난 뒤 SDK 가 낸 같은 코드도 든다) 을 함께 센다 (#724). 본문은 1 MiB (`A2A_BODY_MAX_BYTES`) 까지 — 호출자 확인보다 먼저 보고, 넘으면 HTTP 200 의 `-32600` 으로 답한다 (`malformed` 로만 센다, #744). 넘친 요청만 헤더로 호출자를 확인해 (`InboundGuard.recognizes` — 세지 않고 남기지 않는다) 확인된 호출자의 본문은 02 API Rules 7 의 한도로 읽어 버리고, 확인되지 않았거나 판정할 수 없으면 더 읽지 않고 닫는다 (#1263). guard 가 거절한 send 는 `-32004` 와 코드 · 피호출자만 실은 고정 메시지로 답한다 — 헤더의 호출자 이름은 응답에도 로그에도 싣지 않고, 내부 오류 (-32603) 가 아니라 요청마다 ERROR 로 남지 않는다 — 레지스트리가 피호출자 자신의 자격을 거절한 `misconfigured` (운영자가 고칠 설정) 만 ERROR 다 (#744) — 그것도 상태가 나빠질 때 한 번 (그 뒤 레지스트리가 새로 확인한 (`fresh`) 통과가 있으면 다시 — 캐시 적중은 세지 않는다) 이고 반복은 메트릭만 센다 (#773). 자격을 통과한 send 의 깨진 본문 (`VAL_001` · `VAL_002`) · 깊이 초과 (`A2A_005`) 도 태스크를 만들기 전에 같은 `-32004` 로 답하고 `malformed` · `too_deep` 으로 센다 — 실행기에서 거절하면 SDK 가 -32603 과 요청마다 ERROR 를 낸다 (#773). 수신 거절이 만드는 에러 객체에도 확인되지 않은 호출자 이름을 싣지 않는다 (`unknown`, #773). 상한 거절은 본문이 남았을 수 있어 `connection: close` 로 연결을 닫는다. 해석할 수 없는 본문은 SDK 에 넘기지 않고 앱이 `-32700` 으로 답하며, SDK 가 이런 거절에
      요청마다 남기는 로그 (ERROR · traceback 포함) 는 버린다 — 집계는 메트릭이 한다. SDK 의 내부
      오류 ERROR 는 그대로다. 호출자 이름은 라벨이 아니고 거절 로그의 `a2a_caller` 도 아니다 (확인되지 않은
      주장이다). 레지스트리에 닿지 못해 판정하지 못한 호출 (`unreachable`) 은 거부
@@ -120,7 +120,7 @@ spec:
    안에서 돌고, 전부 연결 전 실패일 때만 대기 뒤 다음 시도다. 재시도는 위임 태스크의 마감 (호출 시작 +
    `min(태스크 timeout_s, 호출 timeout)`) 안에서만 — 다음 대기가 남은 시간 이상이면 기다리지 않고 마지막 실패를 올리며,
    재시도한 시도는 호출 timeout 과 `config.timeout_s` 를 남은 시간으로 줄이고 같은 `task_id` 를 쓴다. circuit breaker 는
-   호출당 한 번만 센다 (표 발급 실패는 세지 않는다). 재시도마다 WARN `operation failed, retrying` (05 Retry Rules 4).
+   호출당 한 번만 센다 (표 발급 실패와, 피호출자 상한을 넘는 본문의 전송 전 거절 `VAL_002` `too_large` 는 세지 않는다 — 재시도도 하지 않는다). 재시도마다 WARN `operation failed, retrying` (05 Retry Rules 4).
    위임 태스크의 마감 (`config.timeout_s`) 은 호출 timeout 이하로 실려 가고, 피호출자는 본문의
    `config` 중 그 값 하나만 읽어 자기 상한을 **줄이기만** 한다 — 호출자가 포기한 태스크가 피호출자에서
    끝까지 돌지 않게 (#395). 양수가 아니면 `VAL_002`
@@ -443,13 +443,12 @@ CONNECT 목적지는 거절하지 않고 **보류** 한다 — 프록시가 레�
    재배포하지 않는다 — 새로 띄운 사이드카는 해시 이름뿐이라 옛 프록시 · 옛 agentd 이미지 (프록시 없는 배포) 는
    #476 이름을 계산해 닿지 못한다 (커스텀 이미지는 새 base 로 다시 굽는다). 넘겨받은 옛 이름 사이드카는 옛 구성과도 맞다
 6. **요청 본문에는 상한이 있다** (#1243): 모델 · 결정 provider 중계는 16 MiB, 원격 MCP 는 4 MiB
-   (`body_limit.EGRESS_PROVIDER_BODY_MAX_BYTES` · `EGRESS_MCP_BODY_MAX_BYTES` — agentd 와 같은 모듈 상수, 설정 키 없음).
+   (`core/body_caps.py` `EGRESS_PROVIDER_BODY_MAX_BYTES` · `EGRESS_MCP_BODY_MAX_BYTES`, 설정 키 없음).
    상한과 같은 크기는 통과한다. 자격 확인 (신원, provider 창구는 판정까지) 뒤에 본다 — 신원이 없는 요청은 본문과 무관하게
-   같은 `401` 이다. 넘는 본문은 메모리에 쌓지 않고 읽어 버린 뒤 `413` + `VAL_002` (`connection: close`,
-   `x-aaestro-egress-error-code` 헤더 없음) 이다 (`egress/body.py` `read_or_drain`) — 읽지 않고 닫으면 클라이언트가
-   413 대신 연결 끊김을 본다. 버리는 한도는 총 수신량이 상한의 2배 (`DRAIN_FACTOR`) · 버리기 시작한 뒤 5초
-   (`DRAIN_TIMEOUT_S`) 다. 한도를 넘으면 더 읽지 않고 닫으므로 클라이언트는 끊김을 볼 수 있고, 선언한
-   `Content-Length` 가 2배를 넘으면 한 바이트도 읽지 않는다. 받다가 끊긴 요청은 `400` `VAL_002` 다.
+   같은 `401` 이다. 넘는 본문은 읽어 버린 뒤 `413` + `VAL_002` (`connection: close`,
+   `x-aaestro-egress-error-code` 헤더 없음) 이다. 읽어 버리는 한도와 끊김은 공용 규칙 (02 API Rules 7,
+   `body_limit.BodyCap`) 이다. 버리는 조각은 쌓지 않는다 (그때까지 받은 상한 안의 조각은 거절할 때까지
+   메모리에 남는다). 받다가 끊긴 요청은 `400` `VAL_002` 다.
    CONNECT 터널은 본문을 해석하지 않으므로 대상이 아니다.
    **agentd 는 보내기 전에 거절한다**: 프록시를 거치는 배포 (`AAESTRO_MCP_PROXY_URL`) 에서 모델 요청 (anthropic ·
    openai-compat) 과 원격 MCP `tools/call` 의 직렬화한 본문이 같은 상한을 넘으면 `VAL_002` 다
@@ -488,7 +487,7 @@ v0.1 은 **전달 전용 공유 프록시** 하나로 시작한다. 격리 요�
 | A2A 본문 필수 필드 누락 (callee 측 거절) | `validation` | `VAL_001` | 아니오 |
 | A2A 본문 · 식별자 형식 오류 (callee 측 거절) | `validation` | `VAL_002` | 아니오 |
 | 보낼 본문을 인코딩할 수 없음 — A2A 위임 입력 · MCP tool 인자 · 결정 provider 요청 · 모델 요청 · 임베딩 요청 (caller 측 전송 전 거절 — 짝 없는 surrogate · JSON 이 아닌 값, `details.kind: not_encodable`, 값 없음, circuit breaker 에 세지 않음. MCP 는 tool 실패로 모델에 돌아가고 결정 쓰임은 unavailable 로 원래 경로) | `validation` | `VAL_002` | 아니오 |
-| 보낼 본문이 이그레스 프록시의 상한을 넘음 — 모델 요청 · 원격 MCP `tools/call` (caller 측 전송 전 거절, `details.kind: too_large`, 값 없음, circuit breaker 에 세지 않음. MCP 는 tool 실패로 모델에 돌아감) | `validation` | `VAL_002` | 아니오 |
+| 보낼 본문이 받는 쪽의 상한을 넘음 — 모델 요청 · 원격 MCP `tools/call` (이그레스 프록시), Agent Control API · Memory Service · A2A 위임 · 응답 전달 요청 (caller 측 전송 전 거절, `details.kind: too_large`, 값 없음, 재시도하지 않고 A2A circuit breaker 에 세지 않음. MCP 는 tool 실패로 모델에 돌아감) | `validation` | `VAL_002` | 아니오 |
 | 이그레스 목적지·원격 MCP 도구·모델 provider·결정 provider 판정 거부 | `forbidden` | `ACC_001` | 아니오 |
 | 판정 불가 (레지스트리 도달 불가, 캐시 없음) | `network` | `ACC_002` | 예 |
 | 강제 지점이 받은 판정 대상 (CONNECT 목적지 · 원격 MCP 도구 이름) 이 target 규칙 (1–512자, 공백 · 제어 · 서식 문자 (범주 C*) 없음) 을 어김 — 레지스트리에 묻지 않고 거절 | `validation` | `VAL_002` | 아니오 |

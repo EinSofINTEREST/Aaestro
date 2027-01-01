@@ -112,6 +112,8 @@ def test_validate_bad_spec_rejected(spec):
         {**CHAT, "deliver": ["run_failed", "run_failed"]},
         {**CHAT, "deliver": ["run_stopped"]},
         {**DIRECT, "deliver": ["run_failed"]},
+        {**DIRECT, "deliver": ["feedback_prompt"]},
+        {**CHAT, "deliver": ["feedback_prompt", "feedback_prompt"]},
         # 세션 대상 필드 (#1166) — 규칙은 세션 대상과 한 모델이다
         {**CHAT, "target": {**CHAT["target"], "history_turns": 5}},
         {**CHAT, "target": {**CHAT["target"], "history_key": "q"}},
@@ -178,6 +180,13 @@ def test_validate_deliver_with_result_key_loads():
 
     assert loaded.deliver == ("run_result", "run_failed")
     assert loaded.target.result_key == "report"
+
+
+def test_validate_feedback_prompt_needs_no_result_key():
+    loaded = make(bindings=[{**CHAT, "deliver": ["feedback_prompt"]}]).spec.bindings[0]
+
+    assert loaded.deliver == ("feedback_prompt",)
+    assert loaded.target.result_key is None
 
 
 def test_validate_deliver_defaults_to_nothing():

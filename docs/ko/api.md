@@ -93,7 +93,7 @@ enforcer 토큰은 강제 지점 라우트 (판정 · 신원 · 변경 알림) �
 본문 없는 `204`, 토큰을 증명할 뿐이다. 운영자 토큰 · operator 로그인 세션도 같다) 에 닿고, **채널이 만든
 세션** (`created_by`) 에 한해 세션 조회 · 메시지 보내기 (`GET /v1/sessions/{id}`, `POST /v1/sessions/{id}/messages`) 에,
 **채널이 제출한 run** (run 기록의 `submitted_by` — 채널 세션의 run 이 이것을 단다) 에 한해 run 조회 · 게이트 조회 ·
-게이트 결정 · steer 에 닿는다. 운영자의 세션 · run, 모르는 것, 형식이 틀린 id, 기록 없는 `direct-` run 에 이 라우트들을 부르면
+게이트 결정 · steer · 평가 (`POST /v1/runs/{id}/feedback`, 피드백 조회는 아니다) 에 닿는다. 운영자의 세션 · run, 모르는 것, 형식이 틀린 id, 기록 없는 `direct-` run 에 이 라우트들을 부르면
 토큰이 닿지 못하는 다른 라우트와 같은 `401` 이라 있는지 드러나지 않는다. run 제출 · direct invoke · 배포 목록 ·
 세션 목록과 닫기는 운영자 전용이다. 세션 조회는 `carried_to` 를 싣는다 — 조용해진 이 세션을 이어받은 세션의 id, 없으면
 `null`. 이어받은 세션은 `created_by` 를 물려받으므로 채널 토큰은 이미 읽을 수 있는 id 만 본다. control plane 을 채널
@@ -374,8 +374,17 @@ started`) 과 그 ERROR 가 남는다. 호출자가 먼저 끊은 요청은 기�
 
 JSON 요청 본문에 같은 객체 키가 (어느 깊이에서든) 반복되면 `400` `VAL_002` 이고, `details` 에는
 키 이름 (`key`) 만 싣는다 — 값은 싣지 않는다. 본문이 1 MiB 를 넘으면
-(재료 업로드는 최악의 JSON 이스케이프까지 담는 별도 상한 — 아래 재료 라우트 참고) `413` `VAL_002` 이다. 파싱 전에 거절하며 상한을 넘는
-청크를 받는 즉시 읽기를 멈춘다.
+(재료 업로드는 최악의 JSON 이스케이프까지 담는 별도 상한 — 아래 재료 라우트 참고) `413` `VAL_002` 이다. 파싱 전에 거절한다.
+
+**요청 본문 상한.** control plane, 에이전트의 Control API, Memory Service, 이그레스 프록시, 에이전트의 A2A 서버는
+상한을 넘는 본문을 같은 방식으로 처리한다. 나머지를 읽어 버린 뒤 `413` + `VAL_002` (`connection: close`) 로
+거절한다 (A2A 서버는 응답 모양이 다르다 — [A2A 강제](#a2a-강제)). 읽지 않은 데이터가
+남은 채 닫으면 연결이 reset 돼 클라이언트는 거절 대신 끊김을 본다. 버리는 데는 한도가 있다: 총 수신량은 상한에
+(상한과 16 MiB 중 작은 값) 을 더한 만큼까지, 버리기 시작한 뒤 5초까지다. 어느 쪽이든 넘으면 서버는 더 읽지 않고
+닫으므로 클라이언트는 `413` 대신 연결 끊김을 볼 수 있다. 선언한 `Content-Length` 가 바이트 한도를 넘으면 한
+바이트도 읽지 않고 거절한다. 프레임워크의 클라이언트 (Control API, Memory Service, peer 에이전트, 응답 전달
+라우트로 보내는 쪽) 는 본문을 먼저 재고 받는 쪽 상한을 넘으면 보내지 않는다: `VAL_002` 이고 재시도하지 않으며
+`details` 는 `kind: too_large` · `size_bytes` · `limit` 이다 (값은 싣지 않는다).
 
 `details` 에는 조치에 필요한 값이 담긴다 — 어느 필드가 틀렸는지, 어떤 버전을 기대했는지,
 어떤 에이전트가 이미 배포돼 있는지.
@@ -1382,7 +1391,8 @@ run 을 제출하거나 fork 할 때 만든다 (재개는 만들지 않는다) �
 선언한 신호 이름을 함께 남긴다: 나중에 그래프를 바꾸거나 지워도 이 run 이 어떤 신호를 보이고 평가를 받는지는 그대로다. 다만 종료 신호를 읽으려면 run 을
 시작한 버전의 그래프가 있어야 한다 — run 이 끝날 때 버전이 바뀌었거나 그래프가 없으면 저장하지 않는다 (쓰기 실패와 같은 WARN). run 이 `completed` ·
 `failed` · `stopped` 로 끝나면 (구동기 종료, 구동기를 끊는 control plane 종료, reject, 대기 중 drain, 게이트 만료) 선언한 신호를 checkpoint 에서 읽어 저장한다.
-fork run 의 기록은 원본 checkpoint 의 횟수를 이어받으므로 fork 지점 이전 원본의 시도 · 통과가 신호에 든다. fork 준비가 실패해 `failed` 로 닫힌 run 도 종료 신호를 남긴다. 기록 쓰기 실패는 run 결과를 바꾸지 않고 WARN `run feedback not recorded` 만 남긴다. 종료 신호를 기록하는 도중 온 취소 (control plane 종료 등) 는 기록을 기다리지만 두 번째 취소 (종료 timeout) 는 읽기를 끊고, checkpoint 읽기는 10초까지만 기다린다 (넘으면 같은 WARN) — 그때나 그 사이 프로세스가 강제로 끝나면 신호는 저장되지 않고 다시 기록하는 경로는 없다. 그 사이 같은 control plane 의 재개가 run 을 가져가면 앞 시도의 신호는 버린다 — 다른 control plane 의 재개는 알아채지 못한다. 운영자 토큰만 닿는다 — 채널 토큰은 거절된다.
+fork run 의 기록은 원본 checkpoint 의 횟수를 이어받으므로 fork 지점 이전 원본의 시도 · 통과가 신호에 든다. fork 준비가 실패해 `failed` 로 닫힌 run 도 종료 신호를 남긴다. 기록 쓰기 실패는 run 결과를 바꾸지 않고 WARN `run feedback not recorded` 만 남긴다. 종료 신호를 기록하는 도중 온 취소 (control plane 종료 등) 는 기록을 기다리지만 두 번째 취소 (종료 timeout) 는 읽기를 끊고, checkpoint 읽기는 10초까지만 기다린다 (넘으면 같은 WARN) — 그때나 그 사이 프로세스가 강제로 끝나면 신호는 저장되지 않고 다시 기록하는 경로는 없다. 그 사이 같은 control plane 의 재개가 run 을 가져가면 앞 시도의 신호는 버린다 — 다른 control plane 의 재개는 알아채지 못한다. 운영자 토큰만 닿는다 — 예외로 `POST` 는 채널이 제출한 run 에 한해 채널 토큰도 받는다
+([channels](channels.md#채널-토큰)). 그 밖의 run 과 두 `GET` 에서 채널 토큰은 거절된다 (`401`).
 
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
@@ -1393,7 +1403,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 | 필드 | |
 |---|---|
 | `rating` | `up` 또는 `down`. |
-| `by` | 평가한 사람 — 감사용. 필수이고 [steer](#post-v1runsrun_idsteer) 의 `by` 와 같은 규칙 · 같은 한계 (호출자의 주장) 다. |
+| `by` | 평가한 사람 — 감사용. 필수이고 [steer](#post-v1runsrun_idsteer) 의 `by` 와 같은 규칙 · 같은 한계 (호출자의 주장) 다. 채팅 채널의 코멘트에서는 답글을 단 사람이고, 그 사람은 평가한 적이 없을 수 있다. |
 | `comment` | 선택, 1000자 이하, 제어 문자 없음. 저장하되 응답 · 로그에는 싣지 않는다 — `comment_chars` (글자 수) 만 나간다. |
 
 `201`: `{"run_id", "seq"}`. 평가는 추가만 된다. `seq` 는 저장소 전체의 카운터이고 기록이 바뀔 때마다 새 값이 된다. 응답의 `seq` 는 이 평가가 만든 값이다. run 을 시작할 때 그래프가
@@ -1417,8 +1427,11 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 | `404` | `NF_001` | 기록이 없다 — run 을 모르거나, 기록이 `aaestro feedback-prune` 으로 정리됐거나, 시작할 때 그 그래프가 `feedback` 을 선언하지 않았다 (평가는 `human_rating` 을 선언하지 않았을 때도). |
 | `400` | `VAL_002` | 본문이 깨졌거나 모르는 키가 있다, `rating` 이 `up` · `down` 이 아니다, `by` 가 규칙을 어겼다, `comment` 가 너무 길거나 제어 문자가 있다. 받은 값은 싣지 않는다. |
 
-감사 로그 `run feedback rating recorded` 는 `run_id` · `graph` · `rating` · `comment_chars` 를 싣는다. `retention_days` 가 지난
-기록은 라우트가 아니라 [`aaestro feedback-prune`](modules.md#피드백-수집) 이 지운다. 채널 평가는 이 라우트 묶음에 아직 없다.
+감사 로그 `run feedback rating recorded` 는 `run_id` · `graph` · `rating` · `comment_chars` · `requested_by` (`operator` | `channel`, 요청한
+토큰) · `submitted_by` (run 의 제출 주체) 를 싣는다. `retention_days` 가 지난
+기록은 라우트가 아니라 [`aaestro feedback-prune`](modules.md#피드백-수집) 이 지운다. 채팅 채널의 평가 (`by` 가 `channel:` 로 시작)
+도 같은 `POST` 로 온다: [channels](channels.md#3-메시지에-일어나는-일) 11. 거기서 단 코멘트는 `comment` 를 실은 같은 등급의 평가 한 건이다.
+그 `by` 는 평가한 사람이 아니라 답글을 단 사람이므로, `by` 로 평가자를 세면 코멘트만 단 사람 (`comment_chars` 가 0 보다 큰 것) 도 든다.
 
 ### `POST /v1/runs/{run_id}/steer`
 
@@ -1730,12 +1743,11 @@ run 의 state 도 읽거나 쓰지 않고, `orchestrator.max_concurrent_runs` �
 태스크 칸 (`max_concurrent_tasks`) 은 그래프 태스크와 함께 쓴다.
 
 에이전트의 Control API 는 인증이 필요한 모든 라우트의 요청 본문을 4 MiB
-(`agentd.server.MAX_BODY_BYTES`, #774) 로 제한한다. JSON 본문 크기 기준이다. 태스크 입력의 렌더 전송
+(`AGENTD_BODY_MAX_BYTES`, #774) 로 제한한다. JSON 본문 크기 기준이다. 태스크 입력의 렌더 전송
 상한 (`RENDER_INPUT_MAX_BYTES`, 직렬화 데이터 약 4 MB) 과는 단위가 다르다: JSON 이스케이프로 본문이
 담은 데이터보다 최대 6배 커질 수 있다. 그래프 노드의 입력은 크기 상한이 없는 그래프 state 에서 오므로
-control plane 자신의 본문 상한 1 MiB 보다 클 수 있다. 선언한 `Content-Length` 가 넘으면 본문을 읽지 않고
-거절하고, 길이 선언이 없으면 읽은 양이 상한을 넘는 순간 거절한다 — 토큰 확인 뒤의 `413` + `VAL_002`
-(`connection: close`) 이다 (토큰이 없으면 `401`). 본문을 읽다가 끊긴 요청은 `400` (`VAL_002`) 이다.
+control plane 자신의 본문 상한 1 MiB 보다 클 수 있다. 상한은 토큰 확인 뒤에 보고 (토큰이 없으면 `401`),
+넘는 본문은 [에러](#에러) 의 방식으로 처리한다. 본문을 읽다가 끊긴 요청은 `400` (`VAL_002`) 이다.
 
 ### `POST /v1/agents/{name}/invoke`, `POST /v1/agents/{name}/stream`
 
@@ -2318,7 +2330,7 @@ Memory Service 는 환경에 아래 둘이 **모두** 있으면 **레지스트�
 - **신원 확인은 요청 본문을 읽기 전에 한다.** 인식되는 신원이 없으면 본문이 무엇이든 모든 라우트가
   같은 `401` + `MEM_001` 로 답한다. 신원 없이 열린 라우트는 `GET /v1/health`(liveness 만) 뿐이고, API
   문서 경로는 열지 않는다. 없는 라우트(`404`)와 메서드(`405`)는 신원보다 먼저 답한다: `405` 는 typed 에러 모양(`VAL_002`), `404` 는 control plane · agentd 와 같이 코드 없는 기본 응답(`{"detail":"Not Found"}`)이다.
-- **요청 본문은 1 MiB 까지다** (`MAX_BODY_BYTES`) — 본문을 받는 모든 라우트가 같고 운영자 라우트도 포함이다. 자격 확인 뒤, 본문을 파싱하기 전에 본다: 선언한 `Content-Length` 가 넘으면 본문을 읽지 않고, 길이 선언이 없으면 누적이 넘는 순간 멈춰 `413` + `VAL_002` (`connection: close`) 로 답한다. 자격이 없는 호출자는 크기와 무관하게 `401` 이 먼저다. 신원이 확인된 에이전트의 이 거절 (깨진 UTF-8 본문 포함) 은 깨진 본문과 같이 감사 줄 · 메트릭 (`undeclared` · `failed`) 한 줄을 남긴다.
+- **요청 본문은 1 MiB 까지다** (`MEMORY_BODY_MAX_BYTES`) — 본문을 받는 모든 라우트가 같고 운영자 라우트도 포함이다. 자격 확인 뒤, 본문을 파싱하기 전에 본다. 넘는 본문은 `413` + `VAL_002` (`connection: close`) 이고 [에러](#에러) 의 방식으로 처리한다. 자격이 없는 호출자는 크기와 무관하게 `401` 이 먼저다. 신원이 확인된 에이전트의 이 거절 (깨진 UTF-8 본문 포함) 은 깨진 본문과 같이 감사 줄 · 메트릭 (`undeclared` · `failed`) 한 줄을 남긴다.
 - **요청 본문의 모르는 키는 거절한다** (`400` + `VAL_002`, 받은 값은 싣지 않는다). `spaces` · `kinds` 같은
   좁히는 필드의 오타가 조용히 빠져 더 넓게 읽는 일이 없다. **배포 순서:** Memory Service 를 에이전트보다
   먼저 (또는 같이) 올린다 — 새 agentd 가 보내는 필드를 옛 Memory Service 가 거절한다.
@@ -2546,11 +2558,9 @@ Provider 리스너에서 프록시 **자신이** 판정으로 거절한 응답�
 
 요청 본문에는 상한이 있다 (#1243): 모델 · 결정 provider 호출은 16 MiB, 원격 MCP 서버는 4 MiB 다. 설정 키는
 없고, 상한과 같은 크기는 통과한다. 상한은 호출자를 확인한 뒤에 본다 — provider 창구는 판정까지 마친 뒤다. 그래서
-신원이 없는 요청은 본문과 무관하게 같은 `401` 이다. 상한을 넘는 본문은 메모리에 쌓지 않고 읽어 버린 뒤 `413` +
-`VAL_002` (`connection: close`) 로 답한다. 이 응답에는 `x-aaestro-egress-error-code` 헤더가 없다. 버리는 데는
-한도가 있다: 총 수신량이 상한의 2배, 버리기 시작한 뒤 5초. 어느 쪽이든 넘으면 프록시는 더 읽지 않고 닫으므로
-클라이언트는 `413` 대신 연결 끊김을 볼 수 있다. 선언한 `Content-Length` 가 상한의 2배를 넘으면 한 바이트도 읽지
-않고 거절한다. 본문을 받다가 끊긴 요청은 `400` `VAL_002` 다. CONNECT 터널은 대상이 아니다 — 프록시는 그 안을
+신원이 없는 요청은 본문과 무관하게 같은 `401` 이다. 상한을 넘는 본문은 읽어 버린 뒤 `413` +
+`VAL_002` (`connection: close`) 로 답한다. 이 응답에는 `x-aaestro-egress-error-code` 헤더가 없다. 버리는 한도는
+공용 한도다 ([에러](#에러)). 본문을 받다가 끊긴 요청은 `400` `VAL_002` 다. CONNECT 터널은 대상이 아니다 — 프록시는 그 안을
 해석하지 않는다.
 
 프록시를 거치는 배포에서 에이전트는 모델 요청 (`anthropic` · `openai-compat`) 과 원격 MCP `tools/call` 요청을 같은
@@ -2880,10 +2890,12 @@ runtime 이 에이전트보다 먼저 해시 이름 (`aaestro-` + 16진수 20자
   (#744, #773). 자격을 통과한 호출자도 본문이 깨졌거나 (`[validation:VAL_001]` · `[validation:VAL_002]`)
   위임 체인이 너무 깊으면 (`[a2a:A2A_005]`) 태스크를 만들기 전에 같은 `-32004` 로 거절하고
   `malformed` · `too_deep` 으로 센다 (#773).
-- **요청 본문은 1 MiB 까지다** (`MAX_BODY_BYTES`). 상한은 호출자 확인보다 먼저 본다: 선언한
-  `Content-Length` 가 넘으면 본문을 읽지 않고 거절하고, 길이 선언이 없으면 읽은 양이 상한을 넘는
-  순간 거절한다. 응답은 `-32600` ("request body too large") 이고 `malformed` 로 센다. 본문을 다 읽지 않았으므로
-  연결을 닫는다 (`connection: close`) (#744).
+- **요청 본문은 1 MiB 까지다** (`A2A_BODY_MAX_BYTES`). 상한은 호출자 확인보다 먼저 본다. 응답은 HTTP `200` 의
+  `-32600` ("request body too large") 이고 `malformed` 로만 세며 연결을 닫는다 (`connection: close`, #744).
+  상한을 넘은 요청만 헤더로 호출자를 확인하고 (이 확인은 세지도 남기지도 않는다), 받아들이는 호출자의 본문만
+  [에러](#에러) 의 한도 안에서 읽어 버린다. 받아들이지 않거나 판정할 수 없으면 더 읽지 않는다. 호출자
+  에이전트는 넘는 위임을 아예 보내지 않는다 (`VAL_002`, `too_large` — 재시도하지 않고 circuit breaker 에 세지
+  않는다).
 - **태스크를 다시 읽거나 취소할 수 없다.** `GetTask`, `ListTasks`, `SubscribeToTask`, `CancelTask`,
   push 알림 설정 요청, `GetExtendedAgentCard` 는 "This operation is not supported" (`-32004`) 로
   거절한다. 응답은 누가 묻든, 어떤 task id 든 같으므로 태스크가 있는지 알려 주지 않는다.
@@ -2989,7 +3001,7 @@ control plane 만 안다). control plane 이 호출자 신원의 그래프에서
   없거나 만료됐거나 다른 피호출자의 것, 지어낸 해시, 회수된 호출자, 호출자 그래프에 연결 없음은 `403` (`ACC_001`) 이다.
   A2A 입구 (레지스트리 모드) 가 확인한 표 해시를 넘기고, 표가 없는 태스크는 원본 대신 `ACC_001` 로 실패한다.
   배포 너머로 불린 권한 에이전트는 연결 예산이 없다 — 응답은 원문 그대로 나간다 (#933).
-  본문 상한은 4 MiB 다.
+  본문 상한은 4 MiB 다. 피호출자는 넘는 본문을 보내지 않는다 (`VAL_002`, `too_large`).
 - 전달 실패는 태스크 실패다 — 피호출자는 원본을 대신 보내지 않는다. 마감은 태스크의 남은 시간 (`TO_001`) 이다.
 - 토큰 모드 (레지스트리 없음) 배포가 `response_budget` 을 선언하면 `VAL_002` 로 거절한다 (배포 · 재부착 · 재시작
   모두) — 거기서는 호출자 이름을 믿을 수 없다.

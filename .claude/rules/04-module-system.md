@@ -860,7 +860,7 @@ spec:
    저장한다 (`feedback.py` `run_signals`, 저장소는 `orchestrator.run_store` 와 같은 sqlite 파일). `decisions` 는 조회 때 결정 이력에서
    합치고 (`patched_fields` 는 키 이름만, `ratings` 는 `human_rating` 선언 때만 싣고 선언이 없으면 평가를 받지 않는다 `NF_001`) fork run 의 기록은 원본 checkpoint 의 횟수를 이어받으며, 기록 실패는 run 결과를 바꾸지 않는다 (WARN `run feedback not recorded`). 신호를 읽는 사이 같은 프로세스의 재개가 run 을 가져갔으면 옛 시도의 신호는 쓰지 않는다 (다른 control plane 의 재개는 알아채지 못한다). 운영자 라우트
    `POST /v1/runs/{run_id}/feedback` · `GET /v1/runs/{run_id}/feedback` · `GET /v1/feedback` 은 `docs/en/api.md` 에 있다. `retention_days`
-   가 지난 기록은 `aaestro feedback-prune` 이 지운다 (`docs/en/modules.md` Feedback collection), 채널 평가는 #1092 다
+   가 지난 기록은 `aaestro feedback-prune` 이 지운다 (`docs/en/modules.md` Feedback collection). 채널이 제출한 run 의 평가 · 코멘트는 채널 토큰도 `POST` 할 수 있다 (채널 바인딩의 `deliver: [feedback_prompt]`, `docs/en/channels.md`, #1092)
 
 ### State Compaction — 필드별 압축 정책
 
@@ -1046,7 +1046,7 @@ connections:
      바이트 수로 잰다. state 전체가 아니라 그 노드의 갱신만 재고, 비용은 출력 크기에 비례한다. 상한과 같으면 통과하고 넘으면
      병합하지 않고 노드가 `GRAPH_003` (`retryable=False`, `details`: `kind: size` · `field` (가장 큰 필드) · `size_bytes` ·
      `limit` · `node_id` — 값은 싣지 않는다) 으로 실패한다. checkpoint 에는 병합 전 state 가 남는다. 근거: Agent Control API 본문
-     상한 4 MiB (`agentd.server.MAX_BODY_BYTES`) — 직렬화 바이트라 JSON 이스케이프가 이미 들어 있고, 상한 크기의 출력 셋과
+     상한 4 MiB (`AGENTD_BODY_MAX_BYTES`) — 직렬화 바이트라 JSON 이스케이프가 이미 들어 있고, 상한 크기의 출력 셋과
      TaskRequest 봉투를 한 노드가 읽어도 4 MiB 안에 든다. JSON 으로 만들 수 없는 값은 `str` 로 재고 그래도 잴 수 없는 필드 (짝 없는
      surrogate · 순환 참조) 는 그 필드만 세지 않는다 — 필드마다 재므로 옆 필드는 그대로 재고, 크기 검사가 새 실패를 만들지 않는다. 병합은 압축보다 먼저라 `state.compaction`
      을 선언해도 한 노드의 큰 출력은 실패한다. 실패는 기존 노드 실패 규칙을 따른다 (mission run 실패, service 는 iteration 실패 →

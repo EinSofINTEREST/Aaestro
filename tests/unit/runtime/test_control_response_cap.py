@@ -87,9 +87,9 @@ def assert_too_large(err: AaestroError, *, kind: str, size: int) -> None:
 
 
 def test_the_real_cap_matches_the_agentd_request_cap():
-    from aaestro.agentd.server import MAX_BODY_BYTES
+    from aaestro.core.body_caps import AGENTD_BODY_MAX_BYTES
 
-    assert REAL_LIMIT == 4 * 1024 * 1024 == MAX_BODY_BYTES
+    assert REAL_LIMIT == 4 * 1024 * 1024 == AGENTD_BODY_MAX_BYTES
 
 
 # --- /invoke (2xx 본문) ----------------------------------------------------

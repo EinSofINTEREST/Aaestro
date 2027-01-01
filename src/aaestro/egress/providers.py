@@ -27,14 +27,15 @@ from fastapi import APIRouter, FastAPI, Request
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import JSONResponse, Response
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import Scope
 
 from aaestro.access.client import DecisionSource
 from aaestro.access.model import MAX_CREDENTIAL_CHARS, ResourceKind
-from aaestro.body_limit import EGRESS_PROVIDER_BODY_MAX_BYTES
+from aaestro.body_limit import BodyCap
+from aaestro.core.body_caps import EGRESS_MCP_BODY_MAX_BYTES, EGRESS_PROVIDER_BODY_MAX_BYTES
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.decision import DECISION_PROXY_PREFIX
 from aaestro.decision.providers import jev
-from aaestro.egress.body import read_or_drain
 from aaestro.egress.connect import (
     UNKNOWN_IDENTITY,
     Decider,
@@ -46,7 +47,7 @@ from aaestro.egress.connect import (
     refusal_body,
     resolve,
 )
-from aaestro.egress.mcp import MCP_PREFIX, UpstreamStream
+from aaestro.egress.mcp import MCP_PREFIX, MCP_ROUTE, UpstreamStream
 from aaestro.egress.redact import error_body, redact
 from aaestro.http_auth import AdmitBeforeRouting
 from aaestro.http_errors import ErrorBoundary, unroutable_problem
@@ -59,8 +60,6 @@ PROVIDERS_PATH = "/v1/providers"
 """프록시가 실제로 중계하는 provider 목록 (#644).
 
 catch-all 보다 먼저 붙어야 ``v1`` provider 로 잡히지 않는다."""
-MAX_BODY_BYTES = EGRESS_PROVIDER_BODY_MAX_BYTES
-"""요청 본문 상한 — 모델 · 결정 요청은 긴 대화 · 첨부를 싣는다."""
 UPSTREAM_TIMEOUT_S = 600.0
 """모델 호출은 길다 — 스트리밍 응답이 끝날 때까지 기다린다."""
 
@@ -224,6 +223,7 @@ def create_provider_app(
         openapi_url=None,
         redirect_slashes=False,
     )
+    app.add_middleware(BodyCap, limit=_body_limit)
     app.add_middleware(
         AdmitBeforeRouting,
         admit=_require_credential,
@@ -292,6 +292,11 @@ def create_provider_app(
         )  # fmt: skip
 
     return app
+
+
+def _body_limit(scope: Scope) -> int:
+    is_mcp = getattr(scope.get("route"), "path", None) == MCP_ROUTE
+    return EGRESS_MCP_BODY_MAX_BYTES if is_mcp else EGRESS_PROVIDER_BODY_MAX_BYTES
 
 
 async def _forward(
@@ -363,7 +368,7 @@ async def _forward(
                 "plain http is sent only to an upstream that resolves privately",
             )
         )
-    body = await read_or_drain(request, MAX_BODY_BYTES)
+    body = await request.body()
     index, resendable = pool.first()
     for attempt in range(2):
         headers[upstream.key_header] = _key_value(upstream, pool.keys[index])

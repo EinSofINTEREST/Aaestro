@@ -27,9 +27,12 @@ from aaestro.agentd.a2a_server import (
     build_a2a_app,
     parse_edges,
 )
+from aaestro.core.body_caps import A2A_BODY_MAX_BYTES
 from aaestro.core.errors import ErrorCode
 from aaestro.core.manifest import AgentManifest
+from aaestro.observability.metrics import Metrics
 from aaestro.protocols.a2a.allowlist import Edge
+from tests.fixtures import body_cap
 from tests.fixtures.keys import ECHO, PLANNER, RESEARCHER, WRITER
 
 
@@ -524,7 +527,6 @@ async def test_the_assembled_server_counts_every_refusal_by_reason(injected):
     호출자 이름은 라벨이 아니다: 확인되지 않은 값이라 위조되고 요청마다 새 시계열이 생긴다.
     """
     from aaestro.core.agent import TraceContext
-    from aaestro.observability.metrics import Metrics
     from aaestro.protocols.a2a.allowlist import issue_token
     from aaestro.protocols.a2a.sdk import CALLER_HEADER, TOKEN_HEADER
     from tests.fixtures.builders import make_task
@@ -610,8 +612,6 @@ async def test_sdk_refusal_counted_without_error_logs(
     """
     import logging
 
-    from aaestro.observability.metrics import Metrics
-
     metrics = Metrics()
     app = build_a2a_app(manifest(PLANNER), invoke, metrics=metrics)
 
@@ -649,9 +649,6 @@ async def test_sdk_internal_error_logs_still_reach_error(injected, caplog):
 
 async def test_sdk_refusal_counter_client_disconnect_answers_and_counts_nothing(injected):
     """본문을 다 보내기 전에 끊은 요청은 거절이 아니다 — 부분 본문을 -32700 으로 세지 않는다."""
-    from aaestro.observability.metrics import Metrics
-    from aaestro.protocols.a2a.server import SdkRefusalCounter
-
     metrics = Metrics()
     app = build_a2a_app(manifest(PLANNER), invoke, metrics=metrics)
     incoming = iter(
@@ -668,19 +665,14 @@ async def test_sdk_refusal_counter_client_disconnect_answers_and_counts_nothing(
     async def send(message):
         sent.append(message)
 
-    async def downstream(scope, receive, send):  # pragma: no cover - 닿으면 실패
-        raise AssertionError("a disconnected request must not reach the SDK")
-
-    counter = SdkRefusalCounter(downstream, guard=app.state.guard)
-    await counter({"type": "http", "method": "POST", "path": "/"}, receive, send)
+    await app({"type": "http", "method": "POST", "path": "/", "headers": []}, receive, send)
 
     assert sent == []
-    assert _refusals(metrics, "malformed") in (None, 0.0)  # 0 은 미리 노출된 시계열
+    assert _counted(metrics) == {}
 
 
 async def test_guard_refusal_is_not_counted_twice(injected):
     """guard 가 이미 센 거절은 SDK 거절로 다시 세지 않는다."""
-    from aaestro.observability.metrics import Metrics
 
     metrics = Metrics()
     app = build_a2a_app(manifest(PLANNER), invoke, metrics=metrics)
@@ -760,19 +752,230 @@ def _refusals(metrics, reason: str) -> float | None:
     )
 
 
-async def test_an_oversized_body_is_refused_as_malformed(injected):
-    """상한을 넘는 본문은 SDK 에 닿지 않고 -32600 으로 거절된다 — ``malformed`` 로 센다."""
-    from aaestro.observability.metrics import Metrics
-    from aaestro.protocols.a2a.server import MAX_BODY_BYTES
+LIMIT = A2A_BODY_MAX_BYTES
+NON_ASCII = {"latin1": "caf\xe9", "utf8": "caf\xc3\xa9"}
+"""비 ASCII 자격 — 와이어의 latin-1 · UTF-8 바이트를 서버가 latin-1 로 읽은 모양."""
+QUARTER = b" " * (LIMIT // 4)
 
+
+def _counted(metrics) -> dict[str, float]:
+    """센 거절 전부 — 0 으로 미리 노출된 시계열은 뺀다."""
+    return {
+        sample.labels["reason"]: sample.value
+        for family in metrics.registry.collect()
+        if family.name == "aaestro_a2a_refusals"
+        for sample in family.samples
+        if sample.name.endswith("_total") and sample.value
+    }
+
+
+def _oversize_case(case: str, app) -> dict:
+    """이름 붙인 자격의 헤더 — 레지스트리 모드의 대역 판정도 함께 단다."""
+    from aaestro.protocols.a2a.sdk import CALLER_HEADER, TOKEN_HEADER
+    from aaestro.protocols.a2a.tickets import MAX_TICKET_CHARS, TICKET_HEADER
+
+    mode, _, kind = case.partition(":")
+    if mode == "token":
+        good = _admitted_headers("injected", app)
+        return {
+            "valid": good,
+            "none": {},
+            "forged": {**good, TOKEN_HEADER: "forged"},
+            "undeclared": {**good, CALLER_HEADER: WRITER},
+            **{name: {**good, TOKEN_HEADER: value} for name, value in NON_ASCII.items()},
+        }[kind]
+    headers = _admitted_headers("registry_mode", app)
+    if kind == "none":
+        return {}
+    if kind == "long":
+        return {TICKET_HEADER: "t" * (MAX_TICKET_CHARS + 1)}
+    if kind in NON_ASCII:
+        # 대역이 아니라 실제 클라이언트로 — 표를 해시하고 JSON 으로 싣는 자리까지 지난다
+        app.state.guard.verifier = _denying_registry()
+        return {TICKET_HEADER: NON_ASCII[kind]}
+    if kind != "valid":
+        verdict = _verdicts()[kind]
+
+        class Registry:
+            async def verify_ticket(self, ticket):
+                return verdict
+
+        app.state.guard.verifier = Registry()
+    return {**headers, CALLER_HEADER: FORGED} if kind == "mismatch" else headers
+
+
+def _denying_registry():
+    import httpx
+
+    from aaestro.access.client import AccessClient
+
+    def deny(_request):
+        return httpx.Response(
+            200,
+            json={"agent": None, "decision": "deny", "decided_by": "unknown-ticket", "version": 1},
+        )
+
+    base = "http://registry.test"
+    http = httpx.AsyncClient(transport=httpx.MockTransport(deny), base_url=base)
+    return AccessClient(base_url=base, enforcer_token="identity", component="a2a", http=http)
+
+
+def _mode_of(case: str) -> str:
+    return "injected" if case.startswith("token") else "registry_mode"
+
+
+def assert_rpc_too_large(answer) -> None:
+    assert (answer.status_code, answer.json()["error"]["code"]) == (200, -32600)
+    assert answer.headers["connection"] == "close"
+
+
+@pytest.mark.parametrize("case", ["token:valid", "registry:valid"])
+@pytest.mark.parametrize(
+    ("declared", "count", "expected"),
+    [
+        (LIMIT * 3 // 2, 6, 6),
+        (LIMIT * 2 + 1, 9, 0),  # 한도를 넘는 선언 — 한 바이트도 읽지 않는다
+        (None, 6, 6),
+        (None, 12, 9),  # 한도를 넘긴 청크에서 멈춘다
+    ],
+)
+async def test_an_oversized_body_of_a_verified_caller_is_drained(
+    case, declared, count, expected, request
+):
+    """확인된 호출자는 끊김 대신 거절을 봐야 한다 — 한도까지 읽어 버린 뒤 ``malformed`` 하나."""
+    request.getfixturevalue(_mode_of(case))
+    metrics = Metrics()
+    app = build_a2a_app(manifest(PLANNER), invoke, metrics=metrics)
+    headers = _oversize_case(case, app)
+
+    answer, read = await body_cap.call(
+        app, "/", [QUARTER] * count, headers=headers, declared=declared
+    )
+
+    assert_rpc_too_large(answer)
+    assert read.chunks == expected
+    assert _counted(metrics) == {"malformed": 1.0}
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "token:none",
+        "token:forged",
+        "token:undeclared",
+        "token:latin1",
+        "token:utf8",
+        "registry:none",
+        "registry:long",
+        "registry:denied",
+        "registry:undecidable",
+        "registry:misconfigured",
+        "registry:mismatch",
+        "registry:latin1",
+        "registry:utf8",
+    ],
+)
+@pytest.mark.parametrize(
+    ("declared", "expected"),
+    [(LIMIT * 3 // 2, 0), (None, 5)],  # 선언이 없으면 넘긴 청크까지
+)
+async def test_an_oversized_body_of_an_unverified_caller_is_read_no_further(
+    case, declared, expected, request
+):
+    """확인되지 않은 호출자의 본문은 더 받지 않는다 — 사유 · 로그는 자격이 아니라 크기다."""
+    from structlog.testing import capture_logs
+
+    request.getfixturevalue(_mode_of(case))
+    metrics = Metrics()
+    app = build_a2a_app(manifest(PLANNER), invoke, metrics=metrics)
+    headers = _oversize_case(case, app)
+
+    with capture_logs() as logs:
+        answer, read = await body_cap.call(
+            app, "/", [QUARTER] * 6, headers=headers, declared=declared
+        )
+
+    assert_rpc_too_large(answer)
+    assert (read.calls, read.chunks) == (expected, expected)
+    assert _counted(metrics) == {"malformed": 1.0}
+    assert [entry for entry in logs if entry["log_level"] != "debug"] == []
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+@pytest.mark.parametrize("case", ["token:valid", "registry:valid"])
+async def test_a_real_peer_receives_the_oversize_refusal(case, chunked, request, monkeypatch):
+    request.getfixturevalue(_mode_of(case))
+    monkeypatch.setattr("aaestro.core.body_caps.A2A_BODY_MAX_BYTES", body_cap.SOCKET_LIMIT)
+    metrics = Metrics()
+    app = build_a2a_app(manifest(PLANNER), invoke, metrics=metrics)
+    headers = _oversize_case(case, app)
+
+    for answer in await body_cap.refused_over_a_socket(app, "/", chunked=chunked, headers=headers):
+        assert_rpc_too_large(answer)
+
+    assert _counted(metrics) == {"malformed": float(body_cap.ROUNDS)}
+
+
+@pytest.mark.parametrize("encoding", sorted(NON_ASCII))
+@pytest.mark.parametrize("method", ["SendMessage", "SendStreamingMessage"])
+async def test_a_non_ascii_token_is_denied_not_an_internal_error(injected, method, encoding):
+    """비 ASCII 토큰은 발급된 토큰일 수 없다 — 비교가 터져 -32603 이 되지 않는다."""
+    metrics = Metrics()
+    app = build_a2a_app(manifest(PLANNER), invoke, metrics=metrics)
+    headers = {
+        name: value.encode("latin-1")
+        for name, value in _oversize_case(f"token:{encoding}", app).items()
+    }
+
+    answer = await _ask(app, method, _new_task(), headers)
+
+    assert answer["error"]["code"] == UNSUPPORTED
+    assert f"a2a:{ErrorCode.A2A_004}" in answer["error"]["message"]
+    assert _counted(metrics) == {"denied": 1.0}
+
+
+@pytest.mark.parametrize(("source", "left"), [("FRESH", False), ("CACHE", True)])
+async def test_recognizing_a_caller_lowers_the_misconfigured_state_only_when_fresh(
+    registry_mode, source, left
+):
+    """FRESH 통과는 어느 경로가 물었든 상태를 내린다 — 뒤의 요청은 그 판정의 캐시만 본다."""
+    from aaestro.access.client import DecisionSource, Verdict
+
+    class Registry:
+        async def verify_ticket(self, ticket):
+            return Verdict(RESEARCHER, True, "declaration", DecisionSource[source])
+
+    app = build_a2a_app(manifest(PLANNER), invoke)
+    guard = app.state.guard
+    headers = _oversize_case("registry:valid", app)
+    guard.verifier = Registry()
+    guard._misconfigured_logged = True
+
+    assert await guard.recognizes(headers) is True
+    assert guard._misconfigured_logged is left
+
+
+async def test_recognizing_never_raises_the_misconfigured_state(registry_mode):
+    """버릴지 묻는 거절은 기록이 아니다 — 올리면 다음 misconfigured 의 ERROR 를 삼킨다."""
+    app = build_a2a_app(manifest(PLANNER), invoke)
+
+    assert await app.state.guard.recognizes(_oversize_case("registry:misconfigured", app)) is False
+    assert app.state.guard._misconfigured_logged is False
+
+
+async def test_a_body_within_the_limit_asks_nobody_whether_to_drain(registry_mode):
     metrics = Metrics()
     app = build_a2a_app(manifest(PLANNER), invoke, metrics=metrics)
 
-    answer = await _raw(app, b" " * (MAX_BODY_BYTES + 1))
+    async def unasked(headers):  # pragma: no cover - 닿으면 실패
+        raise AssertionError("only an oversized request is judged for draining")
 
-    assert answer.json()["error"]["code"] == -32600
-    assert answer.headers["connection"] == "close"
-    assert _refusals(metrics, "malformed") == 1.0
+    app.state.guard.recognizes = unasked
+
+    answer = await _raw(app, _rpc("GetTask", {"id": "t"}).ljust(LIMIT))
+
+    assert "error" in answer.json()
+    assert _counted(metrics) == {"unsupported": 1.0}
 
 
 def _counter(metrics, downstream):
@@ -782,71 +985,10 @@ def _counter(metrics, downstream):
     return SdkRefusalCounter(downstream, guard=app.state.guard)
 
 
-async def _unreached(scope, receive, send):  # pragma: no cover - 닿으면 실패
-    raise AssertionError("an oversized body must not reach the SDK")
-
-
-async def test_a_declared_oversized_body_is_refused_before_reading(injected):
-    """``Content-Length`` 가 상한을 넘으면 본문을 한 바이트도 읽지 않는다."""
-    from aaestro.observability.metrics import Metrics
-    from aaestro.protocols.a2a.server import MAX_BODY_BYTES
-
-    metrics, sent = Metrics(), []
-
-    async def receive():  # pragma: no cover - 닿으면 실패
-        raise AssertionError("the body must not be read")
-
-    async def send(message):
-        sent.append(message)
-
-    declared = str(MAX_BODY_BYTES + 1).encode()
-    scope = {
-        "type": "http",
-        "method": "POST",
-        "path": "/",
-        "headers": [(b"content-length", declared)],
-    }
-    await _counter(metrics, _unreached)(scope, receive, send)
-
-    assert json.loads(sent[-1]["body"])["error"]["code"] == -32600
-    assert (b"connection", b"close") in sent[0]["headers"]
-    assert _refusals(metrics, "malformed") == 1.0
-
-
-async def test_a_chunked_oversized_body_is_refused_once_it_passes_the_limit(injected):
-    """길이를 선언하지 않은 본문은 누적이 상한을 넘는 순간 멈춘다 — 남은 청크는 읽지 않는다."""
-    from aaestro.observability.metrics import Metrics
-    from aaestro.protocols.a2a.server import MAX_BODY_BYTES
-
-    metrics, sent = Metrics(), []
-    half = b" " * (MAX_BODY_BYTES // 2 + 1)
-    chunks = iter([half, half, b"never read"])
-    read = 0
-
-    async def receive():
-        nonlocal read
-        read += 1
-        return {"type": "http.request", "body": next(chunks), "more_body": True}
-
-    async def send(message):
-        sent.append(message)
-
-    scope = {"type": "http", "method": "POST", "path": "/", "headers": []}
-    await _counter(metrics, _unreached)(scope, receive, send)
-
-    assert read == 2
-    assert json.loads(sent[-1]["body"])["error"]["code"] == -32600
-    assert (b"connection", b"close") in sent[0]["headers"]
-    assert _refusals(metrics, "malformed") == 1.0
-
-
 async def test_a_body_at_the_limit_reaches_the_sdk(injected):
     """상한과 같은 본문은 거절하지 않는다 — 경계는 '넘으면' 이다."""
-    from aaestro.observability.metrics import Metrics
-    from aaestro.protocols.a2a.server import MAX_BODY_BYTES
-
     metrics, reached = Metrics(), []
-    body = b"{}" + b" " * (MAX_BODY_BYTES - 2)
+    body = b"{}" + b" " * (A2A_BODY_MAX_BYTES - 2)
 
     async def downstream(scope, receive, send):
         reached.append((await receive())["body"])
@@ -979,7 +1121,6 @@ async def test_a_refusal_after_admission_is_typed_quiet_and_counted_once(
     from a2a.utils.errors import A2AError
     from structlog.testing import capture_logs
 
-    from aaestro.observability.metrics import Metrics
     from aaestro.protocols.a2a.sdk import SdkPeerTransport
 
     request.getfixturevalue(mode)
@@ -1018,7 +1159,6 @@ async def test_a_misconfigured_callee_logs_error_once_per_state_change(registry_
     from structlog.testing import capture_logs
 
     from aaestro.access.client import DecisionSource, Verdict
-    from aaestro.observability.metrics import Metrics
     from aaestro.protocols.a2a.tickets import TICKET_HEADER
 
     class Flipping:

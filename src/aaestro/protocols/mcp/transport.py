@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 import structlog
 from tenacity import AsyncRetrying, RetryCallState, retry_if_exception, stop_after_attempt
 
-from aaestro.body_limit import EGRESS_MCP_BODY_MAX_BYTES
+from aaestro.core.body_caps import EGRESS_MCP_BODY_MAX_BYTES
 from aaestro.core.errors import AaestroError
 from aaestro.core.manifest import McpTransport, sidecar_host, sidecar_url
 from aaestro.observability.logging import LogField
