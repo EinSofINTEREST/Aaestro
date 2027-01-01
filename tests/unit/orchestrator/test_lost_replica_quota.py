@@ -195,6 +195,11 @@ async def test_a_replica_adopted_and_let_go_is_counted_once(world):
     await first.launcher.stop_all()
 
 
+def sidecars_of(world: World, who: str = "alice") -> set[str]:
+    labels = world.docker.labels_of
+    return {c for c in world.containers(who) if "aaestro.replica" not in labels(c)}
+
+
 def resize(world: World, monkeypatch: pytest.MonkeyPatch, cores: float | None) -> None:
     """alice 에이전트 컨테이너의 실제 CPU 한도 — None 이면 읽지 못한다."""
     real = world.docker.hardening_of
@@ -399,6 +404,80 @@ async def test_a_running_sidecar_is_counted_once_whether_or_not_its_agent_runs(
     assert world.containers("alice") == set()
     assert not manager.launcher.sidecars_reserved
     assert (least_host(manager), least_group(world, manager)) == (4.0, 4.0)
+
+
+@pytest.mark.parametrize("recorded", [True, False], ids=["replicas", "no-replicas"])
+@pytest.mark.parametrize("status", ["starting", "lost"])
+async def test_a_sidecar_that_is_already_gone_is_not_counted_with_its_agent(
+    world, status, recorded
+):
+    """선언이 아니라 남은 것을 센다 — 지워진 사이드카의 몫이 들어갈 수 있는 기동을 막지 않게."""
+    world.spoil("status", status)
+    if not recorded:
+        world.spoil("agents", "[]")
+    for container in sidecars_of(world):
+        world.docker.remove(container)
+    manager, alice = world.manager(), world.ids["alice"]
+    await manager.reattach()
+
+    assert (least_host(manager), least_group(world, manager)) == (5.0, 5.0)
+
+    assert (await manager.teardown(alice)).status == "stopped"
+    assert (least_host(manager), least_group(world, manager)) == (4.0, 4.0)
+
+
+@pytest.mark.parametrize("broken", ["list", "label"])
+async def test_sidecars_that_cannot_be_identified_are_counted_by_the_declaration(
+    world, monkeypatch, broken
+):
+    """남았는지 모르면 떠 있는 에이전트의 선언 몫을 그대로 둔다 — 과소 계산하지 않는다."""
+    world.spoil("status", "lost")
+    manager, mine = world.manager(), sidecars_of(world)
+    labeled, labels_of = world.docker.labeled, world.docker.labels_of
+
+    def listing(labels: dict[str, str]) -> Any:
+        if "aaestro.role" in labels:
+            raise RuntimeError("daemon hiccup")
+        return labeled(labels)
+
+    def labels(container_id: str) -> dict[str, str]:
+        if container_id in mine:
+            raise RuntimeError("daemon hiccup")
+        return labels_of(container_id)
+
+    if broken == "list":
+        monkeypatch.setattr(world.docker, "labeled", listing)
+    else:
+        monkeypatch.setattr(world.docker, "labels_of", labels)
+    with capture_logs() as logs:
+        await manager.reattach()
+
+    assert [e for e in logs if e["event"].startswith("left mcp sidecar")]
+    assert least_host(manager) == 6.0
+
+
+async def test_a_running_sidecar_is_counted_while_it_is_looked_up(world, monkeypatch):
+    """선예약을 놓은 뒤 남은 사이드카를 찾는 동안에도 그 몫이 빠지지 않는다."""
+    manager, mine, seen = lose(world, monkeypatch, "limits"), sidecars_of(world), []
+    launcher = manager.launcher
+    restore, held_by = launcher.restore_sidecars, launcher._held_by
+
+    async def restoring(*args: Any) -> None:
+        seen.append(least_host(manager))
+        await restore(*args)
+        seen.append(least_host(manager))
+
+    async def reading(container_id: str, *args: Any, **kwargs: Any) -> Any:
+        found = await held_by(container_id, *args, **kwargs)
+        if container_id in mine:
+            seen.append(least_host(manager))
+        return found
+
+    monkeypatch.setattr(launcher, "restore_sidecars", restoring)
+    monkeypatch.setattr(launcher, "_held_by", reading)
+    await manager.reattach()
+
+    assert seen == [6.0, 6.0, 6.0]
 
 
 async def test_exited_containers_hold_no_quota_and_are_removed_by_the_teardown(world, monkeypatch):

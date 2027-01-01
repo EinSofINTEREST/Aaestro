@@ -1051,7 +1051,9 @@ names takes them from its graph. A leftover sidecar whose limit cannot be read c
 share (with a warning). An agent whose manifest cannot be read counts by its sidecars' limits, toward
 the host total only (with a warning); if neither can be read, that sidecar is not counted. A sidecar
 with no deployment label (before #476) or whose label cannot be read is not counted (a warning is
-logged). A sidecar from before
+logged). A replica left behind counts without its declared sidecars — only sidecars actually found count, so one already
+removed holds nothing. If the sidecar list or a label cannot be read, a running replica keeps its declared sidecar share.
+A sidecar from before
 deployment ids (`aaestro-<agent>--mcp-<server>`, before #476 names) is removed, with its network, only if its label
 names this deployment, or it has no label and this deployment is the only live one that declares the
 agent. Failing to remove that old shared network is not counted as a leftover: the next teardown would

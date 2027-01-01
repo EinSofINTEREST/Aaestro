@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any
 import structlog
 
 from aaestro.core.errors import NETWORK_RETRY, AaestroError, ErrorCategory, ErrorCode
-from aaestro.core.manifest import ResourceSpec
+from aaestro.core.manifest import McpSpec, ResourceSpec
 from aaestro.core.routing import rendezvous
 from aaestro.memory.client import MEMORY_TOKEN_ENV, MEMORY_URL_ENV
 from aaestro.protocols.mcp.transport import MCP_SIDECARS_ENV
@@ -1940,12 +1940,28 @@ class AgentLauncher:
                 agent=agent,
                 counted_by="declaration" if manifest is not None else "nothing",
             )
+        if not unlabeled:
+            self._count_orphans_alone(deployment, agent)
         if not found:
             return
         if manifest is not None:
             self.reserve_sidecars(manifest, deployment=deployment, held=total)
         elif total.cpu_cores or total.memory_bytes:
             self.sidecars_reserved[key] = (total, None)
+
+    def _count_orphans_alone(self, deployment: str, agent: str) -> None:
+        """남은 사이드카를 다 찾았다 — 남은 레플리카의 선언에서 사이드카를 뺀다 (#1282).
+
+        이제 사이드카 몫은 찾은 것의 예약만 센다. 그 전에는 선언 몫을 그대로 둔다 — 찾는 동안이나
+        찾지 못했을 때 떠 있는 사이드카를 빠뜨리지 않게.
+        """
+        for container_id, orphan in self._orphans.items():
+            if (orphan.deployment, orphan.handle.agent) == (deployment, agent):
+                alone = tuple(
+                    m.model_copy(update={"spec": m.spec.model_copy(update={"mcp": McpSpec()})})
+                    for m in orphan.manifests
+                )
+                self._orphans[container_id] = replace(orphan, manifests=alone)
 
     async def _drain(self, launched: LaunchedAgent) -> None:
         """02 Lifecycle 4 — 진행 중 태스크가 끝나길 기다린 뒤에 정지한다.
