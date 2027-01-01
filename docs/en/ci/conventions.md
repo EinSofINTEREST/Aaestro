@@ -63,6 +63,28 @@ therefore verifies the `labeled` timeline-event actor against a maintainer allow
 (currently `juhy0987`) before merging — extend the allowlist deliberately, in the same
 PR that adds a collaborator.
 
+### 1.5 Sub PR Into a Meta Branch
+
+Work split into a meta issue and sub-issues collects its sub PRs on a meta branch
+(`{category}/#{meta issue}/{summary}`, cut from `main`).
+
+- Base is the meta branch, the title carries the sub-issue number, and the body says
+  `Refs #N` — GitHub registers closing keywords only for PRs into the default branch, so
+  `Linked Issue Check` is skipped.
+- The Ruleset does not cover meta branches: neither required checks nor conversation
+  resolution is enforced. The session checks both (and its own review) before merging with a
+  merge commit, then closes the sub-issue.
+- The `automerge` label and `pr-merge-gatekeeper` are not used for sub PRs.
+- Stacking a PR on a sub branch is still not allowed.
+
+### 1.6 Integration PR
+
+After all sub PRs are merged, the meta branch is proposed to `main` with a single
+`Closes #<meta issue>`. It is an ordinary PR into the default branch: all of 1.1 applies,
+and a human merges it (directly or by the `automerge` label, 1.4). Apart from merge commits
+that bring `main` in, nothing is committed to the meta branch directly. `Commit Lint` skips
+merge commits, so the sub PR merge commits (titled with the PR title) do not fail it.
+
 ---
 
 ## 2. CODEOWNERS Strategy

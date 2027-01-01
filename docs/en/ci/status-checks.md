@@ -24,14 +24,24 @@ as PR merge gates. The GitHub Ruleset and the PR template must match these names
 | `Type Check` | `ci-quality.yml` / `typecheck` | `make typecheck` — mypy (strict on `src/aaestro/core`) | Yes |
 | `Test` | `ci-quality.yml` / `test` | `make test` — pytest unit + coverage ≥ 70% enforced | Yes |
 | `Integration Test` | `ci-quality.yml` / `integration` | `make test-integration` — Docker-based integration tests; Postgres 16 + redis-stack service containers run the checkpointer tests | Yes |
-| `Commit Lint` | `ci-convention.yml` / `commit-lint` | Enforces `[카테고리]:` commit message format on all PR commits | Yes |
+| `Commit Lint` | `ci-convention.yml` / `commit-lint` | Enforces `[카테고리]:` commit message format on all PR commits except merge commits (two or more parents, whatever the title) | Yes |
 | `PR Title Lint` | `ci-convention.yml` / `pr-title-lint` | Enforces `[카테고리#이슈번호] 제목` (or `[카테고리#이슈번호]: 제목`) strictly (PR only) | Yes |
-| `Linked Issue Check` | `ci-convention.yml` / `linked-issue` | Requires ≥ 1 closing reference (`closingIssuesReferences.totalCount ≥ 1`, PR only; bot allowlist applies) | Yes |
+| `Linked Issue Check` | `ci-convention.yml` / `linked-issue` | Requires ≥ 1 closing reference (`closingIssuesReferences.totalCount ≥ 1`, PR only; bot allowlist applies). Runs only when the PR base is the default branch | Yes |
 | `Docs Sync Check` | `ci-docs.yml` / `docs-sync` | `docs/en` ↔ `docs/ko` structure mirror + language selector presence | Yes |
 | `Review Presence` | `ci-review.yml` / `judge` (commit status) | Reports whether ≥ 1 review counts — see [Review Presence](#review-presence). Informational, not a merge gate (not in the Ruleset) | No |
 | `Benchmark Regression` | `ci-bench.yml` / `bench` | Saves `make bench` JSON as the `bench-baseline` artifact on main pushes; on PRs compares against it and warns (annotation + summary) at ≥ 25% slower mean. Unreadable input or a missing baseline skips the comparison. Never fails — informational, not a merge gate | No |
 | `Branch Name Lint` | `ci-convention.yml` / `branch-lint` | Warns on `{category}/#{issue}/{summary}` violations — informational | No |
 | `E2E Test` | `ci-nightly.yml` / `e2e` | Nightly full-stack run with fake LLM provider — not a merge gate | No |
+
+## Pull Requests Into a Meta Branch
+
+The Ruleset `main-merge-gate` targets the default branch only (`~DEFAULT_BRANCH`), so no
+check above is *required* on a PR whose base is a meta branch
+([conventions.md](conventions.md#15-sub-pr-into-a-meta-branch)). The quality, docs and
+convention workflows still run there, except `Linked Issue Check`, whose job `if` skips it.
+On the default branch nothing changes: the job runs and the check stays required. GitHub
+documents that a job skipped by a condition reports success and does not block a merge even
+when the check is required.
 
 ## Review Presence
 

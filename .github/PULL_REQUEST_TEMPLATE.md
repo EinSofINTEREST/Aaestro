@@ -3,6 +3,7 @@
 ## 연관 이슈
 
 <!-- closing reference 필수 — Linked Issue Check 가 검증합니다 -->
+<!-- sub PR (base 가 메타 브랜치) 은 `Closes #` 대신 `Refs #N` -->
 
 Closes #
 

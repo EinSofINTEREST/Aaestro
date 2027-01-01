@@ -58,6 +58,27 @@ merge commit 방식으로 머지합니다:
 timeline 이벤트의 actor 를 메인테이너 allowlist (현재 `juhy0987`) 와 대조합니다 —
 협업자 추가 시 allowlist 확장은 같은 PR 에서 의도적으로 수행합니다.
 
+### 1.5 메타 브랜치로 가는 sub PR
+
+메타 이슈와 sub-issue 로 나눈 작업은 메타 브랜치 (`{category}/#{메타 이슈 번호}/{요약}`,
+`main` 에서 분기) 에 sub PR 을 모읍니다.
+
+- base 는 메타 브랜치, 제목에는 sub-issue 번호, 본문은 `Refs #N` 입니다 — GitHub 은 기본
+  브랜치로 가는 PR 에만 closing keyword 를 등록하므로 `Linked Issue Check` 는 건너뜁니다.
+- Ruleset 은 메타 브랜치에 걸리지 않습니다: 필수 체크도 Conversation resolution 도 강제되지
+  않습니다. 세션이 둘 다 (그리고 자체 검수를) 확인한 뒤 merge commit 으로 병합하고
+  sub-issue 를 닫습니다.
+- sub PR 에는 `automerge` 라벨과 `pr-merge-gatekeeper` 를 쓰지 않습니다.
+- sub 브랜치 위에 PR 을 쌓는 것은 여전히 금지입니다.
+
+### 1.6 통합 PR
+
+모든 sub PR 이 병합되면 메타 브랜치를 `Closes #<메타 이슈>` 하나와 함께 `main` 으로
+올립니다. 기본 브랜치로 가는 보통 PR 이므로 1.1 이 모두 적용되고, 사람이 머지합니다
+(직접 또는 `automerge` 라벨, 1.4). `main` 을 받아오는 merge 커밋 말고는 메타 브랜치에
+직접 커밋하지 않습니다. `Commit Lint` 는 merge 커밋을 검사하지 않으므로 sub PR 의 merge
+커밋 (제목이 PR 제목) 이 실려도 통과합니다.
+
 ---
 
 ## 2. CODEOWNERS 전략

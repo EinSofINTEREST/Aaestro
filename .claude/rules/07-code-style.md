@@ -287,6 +287,7 @@ class TaskStatus(StrEnum):
 | PR 제목 | `^\[(FEAT\|FIX\|REFAC\|DOCS\|CHORE)#[0-9]+\]:? .+` | `[DOCS#2] 룰셋 재작성` |
 | 브랜치 (정보성 경고) | `^(feature\|fix\|refactor\|docs\|chore)/#[0-9]+/[a-z0-9-]{1,30}$` | `feature/#3/docker-runtime-lifecycle` |
 
+- merge 커밋 (부모 2개 이상) 은 커밋 정규식 검사에서 뺀다.
 - 커밋 카테고리: FEAT (기능) · FIX (버그) · REFAC (구조 변경) · DOCS (문서 · 프롬프트 · 주석) · CHORE (빌드 · 설정 · 의존성). `HOTFIX` 는 이슈에만 있다.
 - 커밋 본문은 모듈 단위 변경점을 불릿으로. 문서 갱신은 `[DOCS]: ... (en+ko)` 로 표기 (아래 Documentation).
 - 테스트 이름 · 구조는 [06-testing.md](06-testing.md).
