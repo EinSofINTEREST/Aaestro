@@ -14,7 +14,7 @@ import os
 import unicodedata
 from collections.abc import Awaitable, Collection, Iterable, Mapping
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 import structlog
@@ -74,8 +74,6 @@ REGISTRY_ROOT_ENV_PREFIX = "AAESTRO_REGISTRY_ROOT_"
 읽지 않으므로 (비밀을 쥔 컴포넌트라 입력을 줄인다) 배포가 이 env 로 같은 루트를 실어 준다."""
 """원격 MCP 서버에 붙여도 되는 자격 이름 — 쉼표로. 선언의 ``auth.token_env`` 가 이 목록에 있을 때만
 그 값을 보낸다 (모델 키 같은 다른 비밀을 선언으로 끌어내지 못하게)."""
-
-UNENCODABLE_HOST = "has a host name that cannot be encoded for resolution — check its labels"
 
 DEFAULT_CONNECT_PORT = 8080
 DEFAULT_PROVIDER_PORT = 8081
@@ -247,9 +245,9 @@ def _decision_providers(
         keys = decision_keys(environ, name)
         if not keys:
             raise _config("decision provider has no key", [DECISION_PROVIDERS_ENV, key_env])
-        if not _host_is_encodable(provider.base_url):
-            raise _config(f"decision provider {name} base_url {UNENCODABLE_HOST}",
-                          [DECISION_PROVIDERS_ENV])  # fmt: skip
+        _refuse_unsendable(
+            provider.base_url, f"decision provider {name} base_url", [DECISION_PROVIDERS_ENV]
+        )
         plaintext = urlsplit(provider.base_url).scheme == "http"
         if plaintext and not plaintext_allowed(
             provider.allow_plaintext, url_target(provider.base_url), private
@@ -386,8 +384,7 @@ def _upstream(raw: str, setting: str, environ: Mapping[str, str], private: froze
             "fragment",
             [setting],
         )
-    if not _host_is_encodable(raw):
-        raise _config(f"provider upstream {UNENCODABLE_HOST}", [setting])
+    _refuse_unsendable(raw, "provider upstream", [setting])
     allowed = plaintext_allowed(
         environ.get(PLAINTEXT_UPSTREAM_ENV, "").lower() == "true", url_target(raw), private
     )
@@ -400,14 +397,36 @@ def _upstream(raw: str, setting: str, environ: Mapping[str, str], private: froze
     return raw
 
 
-def _host_is_encodable(url: str) -> bool:
-    """요청 때와 같은 판정 — httpx 가 ASCII 로 바꾼 이름을 해석기가 다시 인코딩한다 (#1249)."""
-    from aaestro.egress.connect import is_encodable
+def _refuse_unsendable(url: str, what: str, settings: list[str]) -> None:
+    """요청마다 실패할 upstream 은 기동하지 않는다 (#1249) — 요청 경로와 같은 변환을 미리 해 본다.
 
+    https 는 httpx 가 URL 을 그대로 풀고 (요청 객체가 ``xn--`` 이름을 되돌려 읽는다), 평문은
+    해석기의 코덱만 지난 뒤 해석한 주소로 바꿔 보낸다 (``_pinned_base``). 예외의 글에 든 값은
+    싣지 않는다.
+    """
+    from aaestro.egress.connect import ascii_host, with_ascii_host
+
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    named = ":" not in host and not host.replace(".", "").isdigit()  # 주소가 아니라 이름이다
+    sent = url
     try:
-        return is_encodable(httpx.URL(url).raw_host.decode("ascii"))
-    except httpx.InvalidURL:
-        return False
+        if parts.scheme == "http":
+            with_ascii_host(parts)
+            sent = urlunsplit(("http", "127.0.0.1", parts.path, "", ""))
+        elif named:
+            ascii_host(httpx.Request("POST", f"https://{host}").url.raw_host.decode("ascii"))
+    except (httpx.InvalidURL, UnicodeError):
+        raise_detached(
+            _config(
+                f"{what} has a host name that cannot be encoded for resolution — check its labels",
+                settings,
+            )
+        )
+    try:
+        httpx.Request("POST", sent)
+    except (httpx.InvalidURL, UnicodeError):
+        raise_detached(_config(f"{what} is not a URL that requests can be sent to", settings))
 
 
 def plaintext_allowed(switch: bool, target: str | None, private: Collection[str]) -> bool:

@@ -58,6 +58,7 @@ from aaestro.egress.connect import (
     refusal_body,
     relayed,
     resolve,
+    with_ascii_host,
 )
 from aaestro.egress.redact import error_body, redact_header
 
@@ -495,12 +496,11 @@ class McpTermination:
                         resource=ResourceKind.MCP_TOOL.value, target=server)  # fmt: skip
             return _http_error(refusal(404, ErrorCode.NF_001, "unknown mcp session"))
         try:
-            # 해석 · Host · SNI 가 같은 ASCII 이름을 쓴다 — Host 는 비ASCII 를 싣지 못한다 (#1249)
-            parts = parts._replace(netloc=httpx.URL(upstream.url).netloc.decode("ascii"))
+            parts = with_ascii_host(parts)
             address = await self._address(parts, upstream.target)
-        except (OSError, TimeoutError, httpx.InvalidURL, UnicodeError) as err:
+        except (OSError, TimeoutError, UnicodeError) as err:
             # 해석 실패는 주소 거절이 아니라 일시 장애일 수 있다 — CONNECT 와 같이 재시도하게.
-            # 뒤의 둘은 인코딩할 수 없는 호스트 이름이다 (#1249) — 선언은 요청마다 읽는다
+            # UnicodeError 는 인코딩할 수 없는 호스트 이름이다 (#1249) — 선언은 요청마다 읽는다
             log.warning("mcp upstream did not resolve", agent=agent,
                         resource=ResourceKind.EGRESS.value, target=upstream.target,
                         error_code="NET_001", **failure_fields(err))  # fmt: skip
@@ -522,11 +522,11 @@ class McpTermination:
             return _http_error(
                 refusal(403, ErrorCode.ACC_001, "remote mcp server resolves to a private address")
             )
-        outbound = self._outbound(request, parts, address, upstream, body, session)
         try:
+            outbound = self._outbound(request, parts, address, upstream, body, session)
             answer = await self.http.send(outbound, stream=True)
         except (httpx.HTTPError, httpx.InvalidURL, UnicodeError) as err:
-            # 뒤의 둘은 httpx 가 해석하지 못한 ``location`` 이다 (깨진 punycode 는 UnicodeError)
+            # 뒤의 둘은 httpx 가 해석하지 못한 URL 이다 — 선언의 경로나 응답의 ``location``
             log.warning("mcp upstream unreachable", agent=agent,
                         resource=ResourceKind.EGRESS.value, target=upstream.target,
                         error_code="NET_001", **failure_fields(err))  # fmt: skip

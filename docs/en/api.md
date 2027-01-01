@@ -3036,8 +3036,12 @@ and nothing is cached is `503` (`ACC_002`); a malformed CONNECT authority or des
 `401` on the provider listener. A host name that cannot be encoded for resolution — a label over 63
 characters, an empty label (`a..b`), characters IDNA cannot convert — counts as a malformed CONNECT
 destination. In the upstream of a model or decision provider it refuses to start (`CFG_001`, naming only
-the setting); in the declared URL of a remote MCP server, which is read per request, it is `502`
-(`NET_001`). Other non-ASCII names work and go out in their ASCII (`xn--…`) form. A malformed setting refuses to start (`CFG_001`), and so does the proxy
+the setting), and for an `https` upstream so does an `xn--` name that does not decode to a valid one. An
+upstream URL that no request can use for another reason (a control character in the path, `https://999.1.1.1`)
+also refuses to start, with a different message. In the declared URL of a remote MCP server, which is read
+per request, an unencodable name is `502` (`NET_001`). Other non-ASCII names in provider upstreams and MCP
+URLs work and go out in their ASCII (`xn--…`) form. CONNECT is different: the request line is read as
+latin-1, so a non-ASCII name sent as UTF-8 is refused or decided as another name — send the `xn--…` form. A malformed setting refuses to start (`CFG_001`), and so does the proxy
 when its registry feed or either listener ends — run it under a restart policy.
 
 The provider listener checks the caller before routing: a request with no identity gets the same `401`

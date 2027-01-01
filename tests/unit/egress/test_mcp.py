@@ -1361,15 +1361,11 @@ async def test_a_remote_mcp_server_that_breaks_mid_stream_is_logged_by_its_name(
 
 
 @pytest.mark.parametrize(
-    ("host", "cause"),
-    [
-        ("a" * 64 + ".corp.example", "UnicodeError"),
-        ("a..b.corp.example", "UnicodeError"),
-        ("한" * 60 + ".corp.example", "InvalidURL"),
-    ],
+    "host",
+    ["a" * 64 + ".corp.example", "a..b.corp.example", "한" * 60 + ".corp.example"],
     ids=["long-label", "empty-label", "non-ascii"],
 )
-async def test_an_unencodable_server_host_is_a_502_without_a_traceback(tmp_path, host, cause):
+async def test_an_unencodable_server_host_is_a_502_without_a_traceback(tmp_path, host):
     """선언은 요청마다 읽으므로 기동이 막지 못한다 — 해석 실패와 같이 답한다 (#1249)."""
     registry, server = Identities(), Server()
     registry.allowed.add(host)
@@ -1382,7 +1378,7 @@ async def test_an_unencodable_server_host_is_a_502_without_a_traceback(tmp_path,
     assert response.status_code == 502 and response.json()["error"]["code"] == "NET_001"
     assert server.seen == []
     (unresolved,) = [e for e in logs if e["event"] == "mcp upstream did not resolve"]
-    assert (unresolved["error_code"], unresolved["cause"]) == ("NET_001", cause)
+    assert (unresolved["error_code"], unresolved["cause"]) == ("NET_001", "UnicodeError")
     assert not [e for e in logs if "exc_info" in e or e["log_level"] == "error"]
 
 
@@ -1402,3 +1398,62 @@ async def test_an_encodable_non_ascii_server_host_is_sent_by_its_ascii_name(tmp_
     assert sent.headers["host"] == "xn--bj0bj06e.example:8443"
     assert sent.extensions["sni_hostname"] == "xn--bj0bj06e.example"
     assert (sent.url.host, sent.url.port) == (PUBLIC, 8443)
+
+
+@pytest.mark.parametrize(
+    ("url", "host"),
+    [
+        (" https://mcp.corp.example/mcp", "mcp.corp.example"),
+        ("https://mcp.corp.example/mcp\n", "mcp.corp.example"),
+        ("\thttps://mcp.corp\n.example/mcp", "mcp.corp.example"),
+        ("https://MCP.corp.example:443/mcp", "MCP.corp.example:443"),
+    ],
+)
+async def test_a_url_with_stray_whitespace_reaches_the_decided_server(tmp_path, url, host):
+    """``httpx.URL`` 로 다시 풀면 호스트가 비거나 거절된다 — 빈 이름의 해석은 루프백이다 (#1249)."""
+    registry, server = Identities(), Server()
+    resolved = []
+
+    async def resolver(name, port):
+        resolved.append(name)
+        return [PUBLIC]
+
+    target = termination(tmp_path, registry, server, corp={"url": url})
+    target.resolver = resolver
+    async with client_for(target) as client:
+        response = await post(client)
+
+    assert response.status_code == 200
+    assert resolved == ["mcp.corp.example"]
+    [sent] = server.seen
+    assert (sent.url.host, sent.url.path) == (PUBLIC, "/mcp")
+    assert sent.headers["host"] == host
+    assert sent.extensions["sni_hostname"] == "mcp.corp.example"
+
+
+@pytest.mark.parametrize("host", ["xn--a.corp.example", "☃.corp.example"])
+async def test_a_name_httpx_cannot_read_back_still_reaches_the_server(tmp_path, host):
+    """확인한 주소로 보내므로 httpx 가 이름을 되돌려 읽지 않는다 — provider 의 https 와 다르다."""
+    registry, server = Identities(), Server()
+    registry.allowed.add(host)
+    name = host.encode("idna").decode()
+    target = termination(
+        tmp_path, registry, server, corp={"url": f"https://{host}/mcp"}, addresses={name: PUBLIC}
+    )
+    async with client_for(target) as client:
+        response = await post(client)
+
+    assert response.status_code == 200
+    assert [sent.headers["host"] for sent in server.seen] == [name]
+
+
+async def test_a_declared_path_httpx_refuses_is_a_502(tmp_path):
+    registry, server = Identities(), Server()
+    target = termination(
+        tmp_path, registry, server, corp={"url": "https://mcp.corp.example/a\x01b"}
+    )
+    async with client_for(target) as client:
+        response = await post(client)
+
+    assert response.status_code == 502 and response.json()["error"]["code"] == "NET_001"
+    assert server.seen == []

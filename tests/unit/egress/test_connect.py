@@ -6,6 +6,7 @@ import asyncio
 import base64
 import contextlib
 import json
+from urllib.parse import urlsplit
 
 import pytest
 import structlog.testing
@@ -13,7 +14,13 @@ import structlog.testing
 from aaestro.access.client import AskOutcome, DecisionSource, Verdict
 from aaestro.access.model import MAX_CREDENTIAL_CHARS, MAX_TARGET_CHARS, AskStatus
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
-from aaestro.egress.connect import ConnectProxy, EgressMode, is_public
+from aaestro.egress.connect import (
+    ConnectProxy,
+    EgressMode,
+    ascii_host,
+    is_public,
+    with_ascii_host,
+)
 from tests.fixtures.keys import RESEARCHER
 
 PUBLIC = "93.184.216.34"
@@ -514,11 +521,11 @@ async def test_an_unencodable_host_is_refused_without_the_registry_or_a_connecti
     [
         ("a" * 63 + ".example.com:443", "a" * 63 + ".example.com"),
         ("api.example.com.:443", "api.example.com"),
-        ("bücher.example:443", "bücher.example"),
+        ("xn--bcher-kva.example:443", "xn--bcher-kva.example"),
         ("93.184.216.34:8443", "93.184.216.34:8443"),
         ("[2606:2800:220:1::1]:443", "2606:2800:220:1::1"),
     ],
-    ids=["63-label", "end-dot", "non-ascii", "ipv4-port", "ipv6"],
+    ids=["63-label", "end-dot", "punycode", "ipv4-port", "ipv6"],
 )
 async def test_an_encodable_host_is_still_decided_and_tunnelled(authority, target):
     registry = Registry()
@@ -534,6 +541,50 @@ async def test_an_encodable_host_is_still_decided_and_tunnelled(authority, targe
 
     assert answer.startswith(b"HTTP/1.1 200 ")
     assert registry.asked == [("cred-researcher", target)] and len(opened) == 1
+
+
+@pytest.mark.parametrize(
+    ("host", "status", "asked"),
+    [
+        ("한글.example", 400, []),  # 풀린 글자에 제어 문자가 섞여 target 규칙에 걸린다
+        ("bücher.example", 403, ["bã¼cher.example"]),  # 다른 이름으로 판정된다
+    ],
+)
+async def test_a_utf8_host_is_never_taken_for_the_name_it_spells(host, status, asked):
+    """헤더는 latin-1 로 풀린다 — CONNECT 의 비ASCII 이름은 ``xn--`` 로 보내야 한다 (#1249)."""
+    registry = Registry()
+    registry.allowed |= {host, host.encode("idna").decode()}
+    async with echo_upstream() as upstream:
+        proxy, opened = proxy_for(registry, upstream)
+        async with running(proxy) as port:
+            answered, _, _, writer = await connect(port, f"{host}:443", "Bearer cred-researcher")
+            writer.close()
+
+    assert answered == status
+    assert [target for _, target in registry.asked] == asked
+    assert opened == []
+
+
+@pytest.mark.parametrize("host", [None, "", ".", "\u00ad"])
+def test_an_empty_host_name_is_never_resolved(host):
+    """해석기는 None · 빈 이름에 루프백을 돌려준다 (#1249)."""
+    with pytest.raises(UnicodeError):
+        ascii_host(host)
+
+
+@pytest.mark.parametrize(
+    ("url", "netloc"),
+    [
+        ("https://MCP.Example:443/x", "MCP.Example:443"),
+        ("https://한글.example:8443/x", "xn--bj0bj06e.example:8443"),
+        ("https://[fe80::1%é]:8443/x", "[xn--fe80::1%-i1a]:8443"),
+    ],
+)
+def test_only_a_non_ascii_netloc_is_rewritten(url, netloc):
+    parts = with_ascii_host(urlsplit(url))
+
+    assert parts.netloc == netloc and parts.path == "/x"
+    assert parts.port in (443, 8443)
 
 
 # --- 사설 주소 --------------------------------------------------------------------------

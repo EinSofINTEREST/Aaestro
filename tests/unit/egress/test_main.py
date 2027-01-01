@@ -5,13 +5,21 @@ from __future__ import annotations
 import asyncio
 import json
 
+import httpx
 import pytest
 
 from aaestro.access.baselines import url_target
 from aaestro.core.errors import AaestroError, ErrorCode
-from aaestro.egress.__main__ import settings, supervise
+from aaestro.egress.__main__ import (
+    decision_upstreams,
+    provider_upstreams,
+    settings,
+    supervise,
+)
 from aaestro.egress.connect import EgressMode
+from aaestro.egress.providers import create_provider_app
 from tests.fixtures.error_chain import chain_text
+from tests.unit.egress.test_connect import Registry
 
 REGISTRY = {"AAESTRO_ACCESS_URL": "http://control-plane:8700", "AAESTRO_ACCESS_ENFORCER_TOKEN": "e"}
 
@@ -138,41 +146,142 @@ UPSTREAM_SETTING = {
 }
 
 
-@pytest.mark.parametrize("where", UPSTREAM_SETTING)
-@pytest.mark.parametrize("scheme", ["https", "http"])
-@pytest.mark.parametrize(
-    "host",
-    ["a" * 64 + ".example", "a..b.example", "한" * 60 + ".example", "☃.example"],
-    ids=["long-label", "empty-label", "long-non-ascii", "not-idna"],
-)
-def test_an_upstream_host_that_cannot_be_encoded_refuses_to_start(where, scheme, host):
-    """받으면 요청마다 실패한다 (#1249) — 위치만 싣고 값은 싣지 않는다."""
+def refused(environ: dict[str, str]) -> AaestroError:
     with pytest.raises(AaestroError) as exc_info:
-        settings(upstream_settings(where, f"{scheme}://{host}:8000"))
+        settings(environ)
+    assert exc_info.value.code == ErrorCode.CFG_001
+    return exc_info.value
 
-    err = exc_info.value
-    assert err.code == ErrorCode.CFG_001
+
+@pytest.mark.parametrize("where", UPSTREAM_SETTING)
+@pytest.mark.parametrize(
+    "url",
+    [
+        *(
+            f"{scheme}://{host}:8000"
+            for scheme in ("https", "http")
+            for host in ("a" * 64 + ".example", "a..b.example", "한" * 60 + ".example")
+        ),
+        # httpx 가 이름을 IDNA 2008 로 다시 읽는 https 에서만 실패한다 — 평문은 해석한 주소로 간다
+        "https://☃.example",
+        "https://xn--a.example",
+        "https://XN--A.example",
+        "https://xn--i-7iq.example",
+    ],
+)
+def test_an_upstream_host_that_cannot_be_encoded_refuses_to_start(where, url):
+    """받으면 요청마다 실패한다 (#1249) — 위치만 싣고 값은 싣지 않는다."""
+    err = refused(upstream_settings(where, url))
+
     assert err.details == {"settings": [UPSTREAM_SETTING[where]]}
     assert "host name that cannot be encoded" in err.message
     assert ".example" not in chain_text(err)
 
 
-@pytest.mark.parametrize("where", UPSTREAM_SETTING)
-@pytest.mark.parametrize("scheme", ["https", "http"])
+@pytest.mark.parametrize("where", ["anthropic", "openai-compat"])
 @pytest.mark.parametrize(
-    "host",
+    "url",
     [
-        "a" * 63 + ".example",
-        "llm.example.",
-        "fake_provider",
-        "한글.example",
-        "10.0.0.5",
-        "[fd00::5]",
+        "https://leaked.example/p\udcff",
+        "http://leaked.example/p\udcff",
+        "https://leaked.example/a\x01b",
+        "https://leaked.example/" + "a" * 70_000,
+        "https://leaked\n.example",
+        "https://999.1.1.1",
+        "https://[v1.a]",
     ],
-    ids=["63-label", "end-dot", "underscore", "non-ascii", "ipv4", "ipv6"],
+    ids=["surrogate", "surrogate-http", "control", "too-long", "newline", "not-ipv4", "not-ipv6"],
 )
-def test_an_encodable_upstream_host_starts(where, scheme, host):
-    settings(upstream_settings(where, f"{scheme}://{host}:8000"))
+def test_an_upstream_url_no_request_can_use_is_not_blamed_on_its_host_name(where, url):
+    err = refused(upstream_settings(where, url))
+
+    assert err.details == {"settings": [UPSTREAM_SETTING[where]]}
+    assert "not a URL that requests can be sent to" in err.message
+    assert "host name" not in err.message
+    assert "leaked" not in chain_text(err)
+
+
+async def reached(
+    where: str, url: str, http: httpx.AsyncClient | None = None
+) -> tuple[int, list[httpx.Request], list[str]]:
+    """``url`` 로 기동한 프록시에 한 번 요청한다 — (상태 코드, 나간 요청, 해석한 이름)."""
+    config = settings({"ANTHROPIC_API_KEY": "sk-anthropic-key", **upstream_settings(where, url)})
+    sent: list[httpx.Request] = []
+    resolved: list[str] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        request.url.raw_host.decode("ascii").encode("idna")  # TLS 가 서버 이름을 인코딩한다
+        sent.append(request)
+        return httpx.Response(200, stream=httpx.ByteStream(b"{}"))
+
+    async def resolver(host, port):
+        resolved.append(host)
+        return ["172.20.0.9"]
+
+    registry = Registry()
+    registry.allowed |= {"anthropic", "openai-compat", "jev"}
+    app = create_provider_app(
+        registry,
+        provider_upstreams(config),
+        decision_upstreams=decision_upstreams(config),
+        http=http or httpx.AsyncClient(transport=httpx.MockTransport(upstream)),
+        resolver=resolver,
+    )
+    path = {
+        "anthropic": "/anthropic/v1/messages",
+        "openai-compat": "/openai-compat/v1/chat/completions",
+        "decision": "/decision/jev/v1/systemone",
+    }[where]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://egress"
+    ) as client:
+        headers = {"authorization": "Bearer cred-researcher"}
+        response = await client.post(path, json={}, headers=headers)
+    return response.status_code, sent, resolved
+
+
+@pytest.mark.parametrize("where", UPSTREAM_SETTING)
+@pytest.mark.parametrize(
+    ("url", "host"),
+    [
+        *(
+            (f"{scheme}://{host}:8000", f"{ascii_name}:8000")
+            for scheme in ("https", "http")
+            for host, ascii_name in (
+                ("a" * 63 + ".example", "a" * 63 + ".example"),
+                ("llm.example.", "llm.example."),
+                ("fake_provider", "fake_provider"),
+                ("한글.example", "xn--bj0bj06e.example"),
+                ("xn--bcher-kva.example", "xn--bcher-kva.example"),
+                ("10.0.0.5", "10.0.0.5"),
+                ("[fd00::5]", "[fd00::5]"),
+            )
+        ),
+        # 평문은 해석한 주소로 가므로 httpx 가 되돌려 읽지 못하는 이름도 동작한다
+        ("http://xn--a.example:8000", "xn--a.example:8000"),
+        ("http://☃.example:8000", "xn--n3h.example:8000"),
+        # #1249 이전에 동작하던 URL — urlsplit 이 공백 · 개행을 떼어 낸다
+        (" http://llm.internal:8000", "llm.internal:8000"),
+        ("http://llm.internal:8000\n", "llm.internal:8000"),
+        ("\thttp://llm.in\nternal:80/", "llm.internal:80"),
+    ],
+)
+async def test_an_upstream_that_starts_is_also_reached_by_a_request(where, url, host):
+    """기동만 보면 요청마다 500 인 이름을 놓친다 (#1249)."""
+    status, sent, resolved = await reached(where, url)
+
+    assert status == 200
+    assert [request.headers["host"] for request in sent] == [host]
+    assert all(resolved), "빈 이름을 해석했다 — 해석기는 루프백을 준다"
+
+
+@pytest.mark.parametrize("where", UPSTREAM_SETTING)
+async def test_a_leading_space_before_https_still_ends_as_a_bad_gateway(where):
+    """httpx 는 이 URL 에서 호스트를 읽지 못한다 — 전과 같이 연결 없이 502 다 (#1249)."""
+    # 진짜 전송 — 스킴이 비어 연결 · 해석 전에 거절한다
+    status, _, resolved = await reached(where, " https://llm.example", httpx.AsyncClient())
+
+    assert (status, resolved) == (502, [])
 
 
 @pytest.mark.parametrize("url", ["https://a\u2100leaked.example", "https://[leaked"])

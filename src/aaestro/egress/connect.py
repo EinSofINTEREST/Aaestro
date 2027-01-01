@@ -22,6 +22,7 @@ from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Protocol
+from urllib.parse import SplitResult
 
 import structlog
 
@@ -181,13 +182,39 @@ async def resolve(host: str, port: int) -> list[str]:
     return list(dict.fromkeys(str(info[4][0]) for info in infos))
 
 
-def is_encodable(host: str) -> bool:
-    """``getaddrinfo`` 가 해석하기 전에 쓰는 것과 같은 코덱으로 인코딩되는 이름인가 (#1249).
+def ascii_host(host: str | None) -> str:
+    """The name ``getaddrinfo`` would look up — 해석기와 같은 stdlib ``idna`` 코덱이다 (#1249).
 
-    63자를 넘는 레이블 · 빈 레이블은 여기서 ``UnicodeError`` 다. IP 주소 · 끝의 점은 통과한다.
+    빈 이름은 올린다 — 해석기는 None · 빈 이름에 루프백을 돌려줘, 판정하지 않은 곳에 붙게 된다.
+
+    Raises:
+        UnicodeError: 63자를 넘는 레이블, 빈 레이블, 바꿀 수 없는 글자, 빈 이름.
     """
+    name = (host or "").encode("idna").decode("ascii")
+    if not name.strip("."):
+        raise UnicodeError("host name is empty")
+    return name
+
+
+def with_ascii_host(parts: SplitResult) -> SplitResult:
+    """``parts`` with a non-ASCII host name replaced by its ASCII form — 나머지는 그대로다 (#1249).
+
+    해석 · ``Host`` · SNI 가 같은 이름을 쓰게 한다 (``Host`` 는 비ASCII 를 싣지 못한다). URL 전체를
+    다른 파서로 다시 풀지 않는다 — 공백 · 개행의 처리가 달라 판정한 호스트와 어긋난다.
+
+    Raises:
+        UnicodeError: ``ascii_host`` 와 같다.
+    """
+    name = ascii_host(parts.hostname)
+    if parts.netloc.isascii():
+        return parts
+    host = f"[{name}]" if ":" in name else name
+    return parts._replace(netloc=host if parts.port is None else f"{host}:{parts.port}")
+
+
+def _is_encodable(host: str) -> bool:
     try:
-        host.encode("idna")
+        ascii_host(host)
     except UnicodeError:
         return False
     return True
@@ -253,7 +280,7 @@ class ConnectProxy:
         except ValueError:
             await _respond(writer, refusal(400, ErrorCode.VAL_002, "invalid CONNECT authority"))
             return
-        if not (target_is_valid(egress_target(host, port)) and is_encodable(host)):
+        if not (target_is_valid(egress_target(host, port)) and _is_encodable(host)):
             # 레지스트리가 400 으로 거절할 대상이나 해석할 수 없는 이름 (#1249) — 묻지 않고
             # 거절한다. 값은 싣지 않는다 (#790)
             log.warning(
@@ -496,11 +523,12 @@ __all__ = [
     "Decider",
     "EgressMode",
     "Refusal",
+    "ascii_host",
     "hold",
-    "is_encodable",
     "is_public",
     "refusal",
     "refusal_body",
     "relayed",
     "resolve",
+    "with_ascii_host",
 ]

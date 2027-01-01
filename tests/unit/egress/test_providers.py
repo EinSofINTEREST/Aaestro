@@ -259,6 +259,27 @@ async def test_a_plaintext_non_ascii_upstream_is_sent_by_its_ascii_name():
     assert sent.headers["host"] == "xn--bj0bj06e.internal:8000"
 
 
+@pytest.mark.parametrize(
+    ("base_url", "event"),
+    [
+        ("https://xn--a.example", "provider upstream unreachable"),
+        ("http://a..b.example", "provider upstream did not resolve"),
+    ],
+)
+async def test_an_unencodable_upstream_past_startup_is_a_502_not_a_500(base_url, event):
+    """기동이 먼저 거절하는 이름이다 — 그것을 지나쳐도 처리하지 못한 예외가 아니다 (#1249)."""
+    provider = Provider()
+    with capture_logs() as logs:
+        async with plaintext_app(provider, ["172.20.0.9"], base_url) as client:
+            response = await call(client)
+
+    assert response.status_code == 502 and response.json()["error"]["code"] == "NET_001"
+    assert provider.seen == []
+    (failed,) = [e for e in logs if e["log_level"] == "warning"]
+    assert failed["event"] == event and failed["target"] == "anthropic"
+    assert "exc_info" not in failed
+
+
 async def test_a_plaintext_upstream_that_resolves_publicly_never_gets_the_key():
     """사설 목록에 있는 이름이라도 공인 주소로 풀리면 키를 평문으로 보내지 않는다 (#305 리뷰)."""
     provider = Provider()
