@@ -24,6 +24,7 @@ from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Collection,
     Coroutine,
     Iterable,
     Mapping,
@@ -33,7 +34,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Final, Protocol, cast, runtime_checkable
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -42,7 +43,12 @@ import structlog
 from aaestro.access.client import ACCESS_URL_ENV
 from aaestro.access.model import ACCESS_CREDENTIAL_ENV
 from aaestro.artifacts.delivery import DELIVERED_DIR_MODE, delivered_root
-from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, RetryPolicy
+from aaestro.core.errors import (
+    AaestroError,
+    ErrorCategory,
+    ErrorCode,
+    RetryPolicy,
+)
 from aaestro.core.identifiers import new_ulid
 from aaestro.core.manifest import MANIFEST_ENV, agent_name
 from aaestro.core.sqlite import sqlite_transient
@@ -60,7 +66,14 @@ from aaestro.runtime.docker.engine import AGENT_LABEL, ContainerHandle
 from aaestro.runtime.images import declared_modules, image_tag
 from aaestro.runtime.launcher import LaunchedAgent, MemoryEndpoint
 from aaestro.runtime.lifecycle import AgentState
-from aaestro.runtime.names import ContainerNames, InMemoryNames, NameKind, NameRow, name_taken
+from aaestro.runtime.names import (
+    ContainerNames,
+    InMemoryNames,
+    NameKind,
+    NameRow,
+    hashed_name,
+    name_taken,
+)
 from aaestro.runtime.scope import plan_secrets, proxy_terminated, secret_env
 from aaestro.runtime.secret_source import EnvSecretSource, SecretSource
 from aaestro.runtime.sidecars import ROLE_LABEL, SIDECAR_ROLE, McpSidecars, sidecars_of
@@ -219,6 +232,9 @@ class DeploymentRecord:
     """배포를 요청한 주체 (#1109) — 그래프의 주인과 별개다.
 
     사용자 상한 · 배포 소유가 이것을 본다."""
+    unreadable: tuple[str, ...] = ()
+    """저장된 행에서 읽지 못한 열 — 비어 있지 않으면 손상된 행이라 LOST 로 보인다 (#1261).
+    저장하지 않는다."""
 
 
 @dataclass(frozen=True)
@@ -268,6 +284,23 @@ class DeploymentStore(Protocol):
     def name_owner(self, name: str) -> NameRow | None: ...
     def drop_names(self, deployment_id: str) -> None: ...
 
+    def repair_names(self, deployment_id: str, rows: Sequence[NameRow]) -> None:
+        """Drop a deployment's undecodable rows and add ``rows`` whose key is missing, atomically.
+
+        읽히는 행은 그대로 둔다 — 넘겨받은 옛 이름은 다시 만들 수 없다. 실패하면 전과 같고, 다른
+        키가 이미 쥔 이름은 건너뛴다 (#1261).
+        """
+        ...
+
+
+def _decode_text(raw: bytes) -> str | bytes:
+    """깨진 UTF-8 은 bytes 로 넘긴다 — sqlite 가 올리면 한 칸의 손상이 쿼리 전체의 실패가 되고
+    메시지에 행의 값이 실린다 (`orchestrator/accounts.py` 와 같다)."""
+    try:
+        return raw.decode()
+    except UnicodeDecodeError:
+        return raw
+
 
 def _storage_error(message: str, err: sqlite3.Error | None = None, **details: str) -> AaestroError:
     # 잠금류만 일시 장애 — 없는 테이블 · 손상은 다시 걸어도 같다
@@ -278,6 +311,10 @@ def _storage_error(message: str, err: sqlite3.Error | None = None, **details: st
         retryable=err is not None and sqlite_transient(err),
         details=details,
     )
+
+
+def _undecodable_names() -> AaestroError:
+    return _storage_error("container names could not be decoded", kind="row")
 
 
 def _now() -> str:
@@ -319,6 +356,12 @@ class InMemoryDeploymentStore(InMemoryNames):
                 return False
             self.upsert(record)
             return True
+
+    def repair_names(self, deployment_id: str, rows: Sequence[NameRow]) -> None:
+        with self._lock:
+            for row in rows:
+                if self.name_owner(row.name) is None:
+                    self.ensure_name(row)
 
     def list(self) -> Sequence[DeploymentRecord]:
         with self._lock:
@@ -382,6 +425,7 @@ class SqliteDeploymentStore:
                     str(self.path), isolation_level=None, check_same_thread=False
                 )
                 conn.row_factory = sqlite3.Row
+                conn.text_factory = _decode_text
                 conn.execute(_SCHEMA)
                 _migrate(conn)
                 self._conn = conn
@@ -443,15 +487,7 @@ class SqliteDeploymentStore:
             raise _storage_error(
                 "deployment could not be read", err, deployment_id=deployment_id
             ) from err
-        if row is None:
-            return None
-        try:
-            return _row(row)
-        except (ValueError, TypeError, RecursionError) as err:
-            # 손상된 행 (깨진 JSON · 모양이 틀린 에이전트 기록) 도 저장소 읽기 실패다
-            raise _storage_error(
-                "deployment could not be decoded", deployment_id=deployment_id
-            ) from err
+        return None if row is None else self._record(row)
 
     def list(self) -> Sequence[DeploymentRecord]:
         try:
@@ -463,10 +499,18 @@ class SqliteDeploymentStore:
                 )
         except sqlite3.Error as err:
             raise _storage_error("deployments could not be listed", err) from err
-        try:
-            return [_row(r) for r in rows]
-        except (ValueError, TypeError, RecursionError) as err:
-            raise _storage_error("deployments could not be decoded") from err
+        return [self._record(r) for r in rows]
+
+    def _record(self, row: sqlite3.Row) -> DeploymentRecord:
+        """행 하나의 기록 — 에이전트 이름을 못 읽은 손상 행은 이름 표로 채운다 (#1261).
+
+        `in_use` 와 재부착이 그 이름을 쓴다. 해체는 라벨로 다시 찾는다 (`_labeled_names`).
+        """
+        record = _row(row)
+        if not record.unreadable or record.declared:
+            return record
+        names = self._read_names("deployment_id = ?", record.deployment_id, readable_only=True)
+        return replace(record, declared=tuple(dict.fromkeys(r.agent for r in names)))
 
     def ensure_name(self, row: NameRow) -> str:
         """키에 행이 없을 때만 넣고 (``INSERT OR IGNORE``) 그 키의 이름을 읽는다 — 한 잠금 안."""
@@ -489,7 +533,10 @@ class SqliteDeploymentStore:
         if found is None:
             # 키가 없는데 넣지 못했다 — 이름이 다른 키에 적혀 있다
             raise name_taken(row)
-        return str(found["name"])
+        name = found["name"]
+        if not isinstance(name, str):
+            raise _undecodable_names()
+        return name
 
     def names_of(self, deployment_id: str) -> Sequence[NameRow]:
         return self._read_names("deployment_id = ?", deployment_id)
@@ -509,7 +556,35 @@ class SqliteDeploymentStore:
                 "container names could not be dropped", err, deployment_id=deployment_id
             ) from err
 
-    def _read_names(self, where: str, value: str) -> Sequence[NameRow]:
+    def repair_names(self, deployment_id: str, rows: Sequence[NameRow]) -> None:
+        """한 트랜잭션 — ``with conn`` 이 커밋하고, 어떤 예외든 (커밋 실패 포함) 되돌린다."""
+        try:
+            with self._lock, self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                stored = conn.execute(
+                    "SELECT * FROM container_names WHERE deployment_id = ?", (deployment_id,)
+                ).fetchall()
+                conn.execute(
+                    "DELETE FROM container_names WHERE deployment_id = ?", (deployment_id,)
+                )
+                # 읽히는 행이 먼저다 — 같은 키의 새 행은 IGNORE 로 건너뛴다
+                kept = [row for r in stored if (row := _name_row(r)) is not None]
+                conn.executemany(
+                    "INSERT OR IGNORE INTO container_names VALUES (?,?,?,?,?)",
+                    [
+                        (r.name, r.deployment_id, r.agent, r.kind.value, r.member)
+                        for r in (*kept, *rows)
+                    ],
+                )
+        except sqlite3.Error as err:
+            raise _storage_error(
+                "container names could not be repaired", err, deployment_id=deployment_id
+            ) from err
+
+    def _read_names(
+        self, where: str, value: str, *, readable_only: bool = False
+    ) -> Sequence[NameRow]:
+        """``readable_only`` 면 손상된 행을 건너뛰고, 아니면 하나라도 있을 때 ``STOR_003`` 이다."""
         try:
             with self._lock:
                 rows = (
@@ -517,14 +592,26 @@ class SqliteDeploymentStore:
                     .execute(f"SELECT * FROM container_names WHERE {where}", (value,))  # noqa: S608 — 고정 절만
                     .fetchall()
                 )
-            return [
-                NameRow(r["name"], r["deployment_id"], r["agent"], NameKind(r["kind"]), r["member"])
-                for r in rows
-            ]
         except sqlite3.Error as err:
             raise _storage_error("container names could not be read", err) from err
-        except ValueError as err:
-            raise _storage_error("container names could not be decoded") from err
+        found = [row for r in rows if (row := _name_row(r)) is not None]
+        if len(found) < len(rows) and not readable_only:
+            raise _undecodable_names()
+        return found
+
+
+def _name_row(row: sqlite3.Row) -> NameRow | None:
+    """이름 표의 행 하나 — 읽지 못하면 None (예외의 메시지는 행의 값을 싣는다)."""
+    try:
+        return NameRow(
+            name=_text(row["name"]),
+            deployment_id=_text(row["deployment_id"]),
+            agent=_text(row["agent"]),
+            kind=NameKind(row["kind"]),
+            member=_text(row["member"]),
+        )
+    except ValueError:
+        return None
 
 
 def _write(conn: sqlite3.Connection, record: DeploymentRecord) -> None:
@@ -635,34 +722,74 @@ def _decoded_agent(raw: Any) -> DeployedAgent:
     return agent
 
 
+def _text(value: Any) -> str:
+    return cast("str", _expect(value, str))
+
+
+def _json(value: Any) -> Any:
+    parsed = json.loads(_text(value))
+    # 짝 없는 surrogate · NaN 은 해독되지만 응답으로 직렬화하지 못한다 — 여기서 ValueError 로 거른다
+    json.dumps(parsed, ensure_ascii=False, allow_nan=False).encode()
+    return parsed
+
+
+def _names(value: Any) -> tuple[str, ...]:
+    return tuple(_text(name) for name in _expect(_json(value), list))
+
+
+def _agents(value: Any) -> tuple[DeployedAgent, ...]:
+    return tuple(_decoded_agent(a) for a in _expect(_json(value), list))
+
+
+def _overrides(value: Any) -> dict[str, dict[str, Any]]:
+    overrides: dict[str, dict[str, Any]] = _expect(_json(value), dict)
+    for override in overrides.values():
+        _expect(override, dict)
+    return overrides
+
+
+_COLUMN_READERS: Final[Mapping[str, Callable[[Any], Any]]] = {
+    "deployment_id": _text,
+    "graph": _text,
+    "version": _text,
+    # 모르는 상태는 어느 분기에도 들지 않아 떠 있는 컨테이너를 조용히 놓친다 — 손상으로 본다
+    "status": lambda value: DeploymentStatus(value).value,
+    "agents": _agents,
+    "error": lambda value: _expect(value, str, nullable=True),
+    "updated_at": _text,
+    "a2a_secret": _text,
+    "declared": _names,
+    "model_overrides": _overrides,
+    "deployer": _text,
+}
+
+
 def _row(row: sqlite3.Row) -> DeploymentRecord:
     """컬럼 **이름**으로 읽는다 — 순서에 기대면 컬럼이 늘 때마다 깨진다 (#254).
 
     저장소 파일은 손으로 고쳐지거나 깨질 수 있다 — 모든 열의 모양을 여기서 확인해, 틀린 값이
-    `_holders` 같은 먼 곳의 TypeError 로 터지지 않게 한다 (ValueError · TypeError → STOR_003).
+    `_holders` 같은 먼 곳의 TypeError 로 터지지 않게 한다. 읽지 못한 열이 있으면 읽은 열만 살려
+    LOST 로 돌려준다 (#1261) — 한 행의 손상이 목록 · 기동 전체를 막지 않게. 주체를 읽지 못하면
+    기본값 (운영자) 이라 운영자만 본다.
+
+    Raises:
+        AaestroError: STORAGE/``STOR_003`` if the deployment id is unreadable — 해체할 길이 없어
+            격리하지 못한다.
     """
-    declared = _expect(json.loads(_expect(row["declared"], str)), list)
-    for name in declared:
-        _expect(name, str)
-    overrides = _expect(json.loads(_expect(row["model_overrides"], str)), dict)
-    for node, override in overrides.items():
-        _expect(node, str)
-        _expect(override, dict)
-    return DeploymentRecord(
-        deployment_id=_expect(row["deployment_id"], str),
-        graph=_expect(row["graph"], str),
-        version=_expect(row["version"], str),
-        status=_expect(row["status"], str),
-        agents=tuple(
-            _decoded_agent(a) for a in _expect(json.loads(_expect(row["agents"], str)), list)
-        ),
-        error=_expect(row["error"], str, nullable=True),
-        updated_at=_expect(row["updated_at"], str),
-        a2a_secret=_expect(row["a2a_secret"], str),
-        declared=tuple(declared),
-        model_overrides=overrides,
-        deployer=_expect(row["deployer"], str),
-    )
+    found: dict[str, Any] = {"graph": "", "version": ""}
+    unreadable = []
+    for column, read in _COLUMN_READERS.items():
+        try:
+            found[column] = read(row[column])
+        except (ValueError, TypeError, RecursionError):  # 메시지에 행의 값이 실릴 수 있다
+            unreadable.append(column)
+    if "deployment_id" in unreadable:
+        raise _storage_error("deployment could not be decoded")
+    if unreadable:
+        found["status"] = DeploymentStatus.LOST
+        found["error"] = f"deployment row could not be decoded: {', '.join(unreadable)}"
+        found["unreadable"] = tuple(unreadable)
+    return DeploymentRecord(**found)
 
 
 DECLARATION_MOUNT_PATH = "/app/declaration"
@@ -1531,9 +1658,83 @@ class DeploymentManager:
             self._forget(deployment_id)
             await _settle(self.store.drop_names, deployment_id)
             return record
+        if record.status == DeploymentStatus.LOST:
+            # 기록의 이름이 모자랄 수 있다 — 손상됐거나, 앞선 해체가 이름을 다 모르고 새로 썼다.
+            # 합친 이름을 기록에 싣는다 — 일부가 남아 LOST 로 새로 써도 다음 해체가 찾는다 (#1261)
+            found = self.launcher.agents_held(deployment_id)
+            try:
+                found |= await self._labeled_names(deployment_id)
+            except AaestroError:
+                if record.unreadable:
+                    raise  # 무엇을 띄웠는지 모른다 — 아니면 `_stop` 이 끝에 다시 묻는다
+            record = replace(
+                record, declared=tuple(dict.fromkeys([*record.declared, *sorted(found)]))
+            )
         # 기동 도중 끊긴 배포는 agents 가 비어 있다 — 선언된 이름이 컨테이너를 찾는 유일한 단서다
         names = list(dict.fromkeys([*record.declared, *(a.name for a in record.agents)]))
+        await self._repair_names(record, names)
         return await self._stop(record, names)
+
+    async def _labeled_names(self, deployment_id: str) -> set[str]:
+        """이 배포의 라벨을 단 컨테이너의 에이전트 — 기록이 빠뜨린 이름을 찾는다 (#1261).
+
+        Raises:
+            AaestroError: STORAGE/``STOR_003`` — 라벨을 다 읽지 못해 무엇을 띄웠는지 모른다. STOPPED
+                를 적으면 남은 컨테이너를 찾을 길이 사라지므로 신원을 회수하고 올린다 — 손상된
+                기록이면 해체가 멈추고, 아니면 아는 이름을 정리한 뒤 LOST 로 남는다.
+        """
+        client = self.launcher.engine.client
+        try:
+            found = await asyncio.to_thread(client.labeled, {DEPLOYMENT_LABEL: deployment_id})
+            return {(await asyncio.to_thread(client.labels_of, c))[AGENT_LABEL] for c in found}
+        except Exception as err:
+            self._revoke_identities(deployment_id)
+            log.warning(
+                "deployment containers could not be identified",
+                deployment_id=deployment_id,
+                error=type(err).__name__,
+            )
+            raise _storage_error(
+                "containers of a corrupted deployment could not be identified",
+                deployment_id=deployment_id,
+            ) from err
+
+    async def _repair_names(self, record: DeploymentRecord, names: Sequence[str]) -> None:
+        """기록이나 이름 표가 손상됐으면 손상 · 누락된 키를 해시 이름으로 한 번에 채운다 (#1261).
+
+        손상된 행을 두면 네트워크 · 레플리카 조회가 매번 실패해 해체가 끝나지 않고, 그 행을 지우는
+        자리에 닿지 못한다. 행이 없으면 정리가 옛 이름의 네트워크를 겨냥해 실제 것을 남긴다. 읽히는
+        행은 그대로 둔다 — 넘겨받은 옛 이름일 수 있다.
+        채우지 못하면 신원만 회수하고 올린다 — 표는 그대로라 다음 해체가 다시 한다.
+        기록에 없는 레플리카의 행은 채우지 못한다 — 그 정리 중인 기동은 `_stop` 이 launcher 로 본다.
+        """
+        deployment_id = record.deployment_id
+        try:
+            await _settle(self.store.names_of, deployment_id)
+            if not record.unreadable:
+                return
+        except AaestroError as err:
+            if err.details.get("kind") != "row":
+                if not record.unreadable:
+                    return  # 쿼리 실패는 이름을 쓰는 뒤의 단계가 각자의 닫는 쪽으로 처리한다
+                # 누락된 행을 채우지 않고 지나가면 실제 네트워크를 남긴 채 끝난다
+                self._revoke_identities(deployment_id)
+                raise
+        keys = [
+            *((NameKind.NETWORK, name, "") for name in names),
+            *((NameKind.AGENT, a.name, str(a.replica)) for a in record.agents),
+        ]
+        rows = [
+            NameRow(
+                hashed_name(kind, deployment_id, agent, member), deployment_id, agent, kind, member
+            )
+            for kind, agent, member in keys
+        ]
+        try:
+            await _settle(self.store.repair_names, deployment_id, rows)
+        except AaestroError:
+            self._revoke_identities(deployment_id)
+            raise
 
     async def _stop(self, record: DeploymentRecord, names: Sequence[str]) -> DeploymentRecord:
         # 하나가 넘어져도 나머지를 끝까지 정지한다 — 건너뛴 쪽은 감시가 살아 있는데 아래
@@ -1562,8 +1763,8 @@ class DeploymentManager:
             # 정지가 넘어진 이름은 launcher 가 아직 감시하므로 라벨로 지우지 않는다
             for name in names:
                 if name not in broken:
-                    unread = await self._remove_orphans(name, record.deployment_id)
-                    if await self._release_ports_of(record, name) or unread:
+                    left_over = await self._remove_orphans(name, record.deployment_id)
+                    if await self._release_ports_of(record, name) or left_over:
                         survivors.append(name)
             # 해체를 요청한 이상 신원은 죽인다 — 정지 하나가 실패했다고 모든 신원이 살아 남으면
             # 운영자가 끝냈다고 믿는 배포가 강제 지점을 계속 통과한다
@@ -1573,11 +1774,24 @@ class DeploymentManager:
         left = list(
             dict.fromkeys([*await self._left_behind(record.deployment_id, names), *survivors])
         )
+        unlisted = False
+        if record.status == DeploymentStatus.LOST:
+            # 기록이 모르는 에이전트는 위가 찾지 못한다 — launcher 가 쥔 것과 라벨로 본다. READY 는
+            # 재부착의 선예약도 세므로 보지 않는다 (그 기록의 레플리카는 위가 찾는다)
+            held = self.launcher.agents_held(record.deployment_id)
+            try:
+                held |= await self._labeled_names(record.deployment_id)
+            except AaestroError:
+                unlisted = True  # 남았을 수 있다 — 다음 해체가 다시 본다
+            left = list(dict.fromkeys([*left, *sorted(held)]))
         touched: list[DeploymentRecord] = []
-        if left:
-            await self._mark_lost(
-                record, f"agent containers not removed: {', '.join(left)}", touched
+        if left or unlisted:
+            reason = (
+                f"agent containers not removed: {', '.join(left)}"
+                if left
+                else "deployment containers could not be listed"
             )
+            await self._mark_lost(record, reason, touched)
         if failures:
             raise failures[0]
         if touched:
@@ -1615,9 +1829,9 @@ class DeploymentManager:
         (라벨 도입 전에 뜬 것) 는 그 에이전트 이름을 쥔 다른 살아 있는 배포가 없을 때만 이 배포의
         것으로 보고 지운다 (#476 — 이름 점유가 풀려 둘 이상일 수 있다). 라벨을 읽지 못한 컨테이너는
         남의 것일 수 있어 지우지 않고 True 를 돌려준다 — 해체가 LOST 로 남아 다음 해체가 다시 본다.
-        목록 조회 실패도 True 다.
+        목록 조회 실패와 제거 실패도 True 다.
         조회 실패는 신원 회수와 남은 이름의 정리를 막지 않는다 — `McpSidecars.stop` 과 같은 규칙.
-        정지·제거 실패는 `engine.stop` 이 스스로 삼키고 기록한다.
+        정지·제거 실패의 로그는 `engine.stop` 이 남긴다.
         """
         engine = self.launcher.engine
         try:
@@ -1630,11 +1844,11 @@ class DeploymentManager:
                 exc_info=err,
             )
             return True  # 남았을 수 있다 — 라벨을 읽지 못한 것과 같이 LOST 로 남긴다
-        unread = False
+        left = False
         for container_id in found:
             mine = await self._mine(container_id, deployment_id, agent=agent)
             if mine is None:
-                unread = True
+                left = True
             if not mine:
                 continue
             handle = ContainerHandle(
@@ -1645,7 +1859,9 @@ class DeploymentManager:
                 handle, on_removed=functools.partial(self.launcher.orphan_removed, container_id)
             ):
                 self.launcher.orphan_removed(container_id)
-        return unread
+            else:
+                left = True
+        return left
 
     async def reattach(self) -> Sequence[DeploymentRecord]:
         """After a restart, find the containers we left running and pick them back up.
@@ -1658,10 +1874,10 @@ class DeploymentManager:
         # 기동 검사가 재부착한 몫을 그 배포의 주체에게 센다 (#1109)
         live = [r for r in records if r.status in _HOLDS_DECLARATIONS]
         self._deployers.update({r.deployment_id: r.deployer for r in live})
-        if self.user_limits is not None:
-            deployers = {r.deployer for r in live}
-            read = self.user_limits
-            self._limits.update(await asyncio.to_thread(lambda: {d: read(d) for d in deployers}))
+        limits, limits_unread = await asyncio.to_thread(
+            self._read_limits, {r.deployer for r in live}
+        )
+        self._limits.update(limits)
         # 넘겨받기 전에 살아 있는 배포의 선언 몫을 먼저 센다 — 재부착이 한 배포를 기다리는
         # 동안 들어온 기동이 아직 넘겨받지 않은 몫을 빼고 세지 않게 (#1050)
         readable = await asyncio.to_thread(self._prereservable, records)
@@ -1669,8 +1885,15 @@ class DeploymentManager:
         try:
             self._prereserve(readable, held)
             for record in records:
+                if record.unreadable:
+                    self._bind_log(record).error(
+                        "deployment row could not be decoded; kept as lost until torn down",
+                        columns=list(record.unreadable),
+                        error_code=ErrorCode.STOR_003,
+                    )
+                    self._revoke_orphaned_identities(record)
                 try:
-                    await self._reattach_record(record, touched, held)
+                    await self._reattach_record(record, touched, held, limits_unread)
                 finally:
                     prereserved = held.pop(record.deployment_id, None)
                     self._release_prereserved(record.deployment_id, prereserved)
@@ -1684,13 +1907,44 @@ class DeploymentManager:
         self._reattach_reserved.clear()
         return touched
 
+    def _read_limits(
+        self, deployers: Iterable[str]
+    ) -> tuple[dict[str, UserLimits | None], frozenset[str]]:
+        """주체마다의 상한과, 상한 행이 손상된 주체 (#1261) — 저장소를 읽으므로 루프 밖에서 돈다.
+
+        행 하나의 손상만 가른다 (``details.kind: row``). 저장소 전체 장애는 그대로 올려 기동을
+        막는다 — 모든 사용자의 배포를 lost 로 만들지 않게.
+        """
+        limits: dict[str, UserLimits | None] = {}
+        damaged: set[str] = set()
+        read = self.user_limits
+        if read is None:
+            return limits, frozenset()
+        for deployer in deployers:
+            try:
+                limits[deployer] = read(deployer)
+            except AaestroError as err:
+                if err.code != ErrorCode.STOR_003 or err.details.get("kind") != "row":
+                    raise
+                damaged.add(deployer)
+                log.error(
+                    "user limits could not be decoded; their deployments are not reattached",
+                    deployer=deployer,
+                    error_code=err.code,
+                )
+        return limits, frozenset(damaged)
+
     async def _reattach_record(
         self,
         record: DeploymentRecord,
         touched: list[DeploymentRecord],
         held: Mapping[str, _Prereserved],
+        limits_unread: Collection[str],
     ) -> None:
-        """한 배포를 재부착한다 — 붙이거나, lost 로 두거나, 이 재부착이 만든 것을 되돌린다."""
+        """한 배포를 재부착한다 — 붙이거나, lost 로 두거나, 이 재부착이 만든 것을 되돌린다.
+
+        ``limits_unread`` 는 상한을 읽지 못한 주체다 — 그 배포는 붙이지 않는다.
+        """
         if record.status in (DeploymentStatus.READY, DeploymentStatus.LOST):
             named = await self._adopt_names(record)
             # 붙기 전에 쥔다 — lost 로 두는 어떤 경로든 컨테이너는 남아 포트를 쥔다 (#671)
@@ -1703,6 +1957,13 @@ class DeploymentManager:
                 # 뒤의 단계가 해시 이름을 표에 먼저 적으면 옛 이름을 다시는 넘겨받지 못한다 —
                 # 여기서 닫고 다음 재부착 · 해체가 다시 넘겨받는다
                 if await self._reattach_lost(record, "former container names not adopted", touched):
+                    self._revoke_orphaned_identities(record)
+                return
+            if record.deployer in limits_unread and record.status == DeploymentStatus.READY:
+                # 상한 없이 붙이면 그 사용자의 재기동이 검사를 지나지 않는다 (#1261)
+                if await self._reattach_lost(
+                    record, "user limits of the deployer could not be decoded", touched
+                ):
                     self._revoke_orphaned_identities(record)
                 return
         if record.status == DeploymentStatus.STARTING:

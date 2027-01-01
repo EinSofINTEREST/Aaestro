@@ -290,12 +290,12 @@ class SqliteAccountStore:
         return value
 
     def _undecodable(self, row: str = _ACCOUNT_ROW) -> AaestroError:
-        # 행의 값은 싣지 않는다
+        # 행의 값은 싣지 않는다. kind 는 행 하나의 손상을 저장소 전체 장애와 가른다 — 재부착이 본다
         return AaestroError(
             category=ErrorCategory.STORAGE,
             code=ErrorCode.STOR_003,
             message=f"{row} could not be decoded",
-            details={"path": str(self.path)},
+            details={"path": str(self.path), "kind": "row"},
         )
 
     def count(self) -> int:

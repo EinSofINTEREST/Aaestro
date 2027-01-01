@@ -151,12 +151,15 @@ iteration checkpoint 를 남기지 않은 run 은 재개할 수 없다 (`STOR_00
 | `reason` 의 시작 | 원인 |
 |---|---|
 | `agent containers not removed: …` | 해체 · 되감긴 기동이 레플리카를 지우지 못했거나, 컨테이너의 라벨을 읽지 못했거나 (그러면 지우지 않는다), 되감긴 기동의 엔진 정리가 아직 끝나지 않았다 |
+| `deployment containers could not be listed` | `lost` 배포의 해체가 아는 것은 지웠지만 그 배포의 컨테이너 목록 · 라벨을 읽지 못했거나 `aaestro.agent` 라벨이 없는 컨테이너가 있다. Docker 를 확인하고 (2번으로 찾는다), 그 라벨이 없는 컨테이너는 먼저 직접 지운 뒤 (해체는 그 라벨로만 지운다) 다시 해체한다 |
 | (자기 reason 없음 — 위 줄로 나타난다) | 사이드카나 이 배포의 사이드카 네트워크를 지우지 못했거나, 사이드카 목록 · 사이드카의 라벨 · 네트워크 이름을 읽지 못했다: 로그에 `mcp sidecar removal failed`, `mcp sidecars could not be listed`, `mcp sidecar owner could not be checked`, `mcp sidecar network name could not be read` 가 남는다 |
 | `containers missing: …` | control plane 재시작 뒤 레플리카 컨테이너가 없거나 조회하지 못했다 |
 | `mcp sidecars not restored: …` | 재부착이 사이드카를 되살리지 못했다 |
 | `container hardening mismatch` / `network isolation mismatch` / `network isolation unverifiable` | 재부착이 컨테이너의 격리를 확인하지 못했다 — 컨테이너는 건드리지 않고 신원을 회수한다 |
 | `cannot rebuild from declarations: …` | 배포에 필요한 매니페스트 · secret 키 · 그래프 노드가 사라졌다 |
 | `a2a port already held: …` / `former container names not adopted` | 재부착이 포트 충돌을 만났거나 옛 이름의 컨테이너를 넘겨받지 못했다 |
+| `user limits of the deployer could not be decoded` | 재부착이 배포한 사용자의 상한 행을 읽지 못했다 — 그 사용자의 `ready` 배포만 해당하고 신원을 회수한다. ERROR `user limits could not be decoded; their deployments are not reattached` (`deployer`) |
+| `deployment row could not be decoded: <열 이름>` (`error`) | 배포 기록 행에 읽지 못하는 열이 있다 — 저장된 상태와 무관하게 `lost` 로 읽힌다. `deployment lost` WARN 은 없고, 기동 때 ERROR `deployment row could not be decoded; kept as lost until torn down` (`deployment_id`, `columns`) 가 남는다 |
 
 옛 공용 사이드카 네트워크 (`aaestro-<agent>--mcp`) 의 삭제 실패는 배포를 `lost` 로 만들지 **않는다**.
 
@@ -169,6 +172,16 @@ iteration checkpoint 를 남기지 않은 run 은 재개할 수 없다 (`STOR_00
    없음 같은 원인은 제자리에서 고치지 말고 재배포한다.
 4. 다시 해체한다: `DELETE /v1/deployments/{id}` (CLI 명령은 없다). 해체가 다시 보고 남은 것을 지운다 —
    기록이 `stopped` 가 될 때까지 반복한다. 이미 `stopped` · `failed` 인 기록은 그대로 돌아온다.
+   상한 행이 손상됐으면 `PUT /v1/accounts/{name}/limits` 로 먼저 고친다. 고쳐도 `lost` 배포는 다시 붙지 않으므로
+   해체하고 다시 배포한다. 배포 기록 행이 손상됐으면 해체한다 — 제자리에서 고치지 않는다. 손상된 행의 해체는 배포 라벨로
+   컨테이너를 찾고, 손상된 `container_names` 행은 다시 적는다. `containers of a corrupted deployment could not be
+   identified` (`STOR_003`) 로 실패하면 Docker 를 확인하고 다시 해체한다 — `aaestro.agent` 라벨이 없는 컨테이너는 먼저
+   직접 지운다 (2번으로 찾는다).
+   한계: `container_names` 의 네트워크 행이 배포 id 열까지 손상되면 해체는 컨테이너를 모두 지우고 `stopped` 로 끝나지만 그
+   행과 사이드카 네트워크는 남는다. `docker network ls --filter name=aaestro-` 로 확인한다 — 네트워크에는 라벨이 없고, 이름은
+   `aaestro-` 에 `printf '%s\0' network <id> <agent> | sha256sum | cut -c1-20` 의 출력을 붙인 것이다.
+   `docker network rm <이름>` 으로 지운다 (이그레스 프록시가 아직 붙어 있으면 먼저 `docker network disconnect <이름>
+   <프록시 컨테이너>`).
 5. quota: 남은 사이드카는 배포가 `lost` 인 동안 호스트 · 그룹 quota 에 센다. 이 예약은 control plane 메모리에만
    있어, control plane 을 재시작하면 `lost` 배포의 남은 사이드카는 돌고 있어도 **더 이상 세지 않는다**. quota
    에 기대지 말고 위 절차로 지운다.

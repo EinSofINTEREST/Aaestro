@@ -164,12 +164,15 @@ A deployment is `lost` when the runtime cannot prove it is clean or gone. Its `e
 | `reason` starts with | Cause |
 |---|---|
 | `agent containers not removed: …` | a teardown or a rolled-back start could not remove a replica, could not read a container's labels (it is not removed then), or an engine cleanup of a rolled-back start is still pending |
+| `deployment containers could not be listed` | the teardown of a `lost` deployment removed what it knew but could not read the containers or labels of that deployment, or one has no `aaestro.agent` label. Check Docker (step 2 lists them), remove a container without that label by hand first — the teardown only removes containers by it — and tear down again |
 | (no own reason — appears as the one above) | a sidecar or this deployment's sidecar network could not be removed, the sidecar list or a sidecar's label / network name could not be read: the log shows `mcp sidecar removal failed`, `mcp sidecars could not be listed`, `mcp sidecar owner could not be checked` or `mcp sidecar network name could not be read` |
 | `containers missing: …` | after a control plane restart a replica container was gone or could not be looked up |
 | `mcp sidecars not restored: …` | reattach could not bring the sidecars back |
 | `container hardening mismatch` / `network isolation mismatch` / `network isolation unverifiable` | reattach could not confirm the container's isolation; it is left alone and its identity is revoked |
 | `cannot rebuild from declarations: …` | a manifest, a secret key or a graph node the deployment needs is gone |
 | `a2a port already held: …` / `former container names not adopted` | reattach found a port conflict or could not take over old-named containers |
+| `user limits of the deployer could not be decoded` | reattach could not read the deploying user's limits row; only that user's `ready` deployments are affected and their identities are revoked. ERROR `user limits could not be decoded; their deployments are not reattached` (`deployer`) |
+| `deployment row could not be decoded: <columns>` (in `error`) | the deployment record row has unreadable columns; it reads as `lost` whatever was stored. There is no `deployment lost` WARN — the ERROR `deployment row could not be decoded; kept as lost until torn down` (`deployment_id`, `columns`) is logged at startup |
 
 The old shared sidecar network (`aaestro-<agent>--mcp`) failing to delete does **not** make a
 deployment `lost`.
@@ -184,6 +187,16 @@ deployment `lost`.
 4. Tear it down again: `DELETE /v1/deployments/{id}` (there is no CLI command for it). The
    teardown looks again and removes what is left; repeat until the record shows `stopped`. A
    `stopped` or `failed` record is returned unchanged.
+   For a damaged limits row, fix it first with `PUT /v1/accounts/{name}/limits`; the fix does not reattach the `lost`
+   deployments, so tear them down and deploy again. For a damaged deployment row, tear it down — it is not repaired in place.
+   The teardown of a damaged row finds containers by the deployment label, and rewrites damaged `container_names` rows. If it
+   fails with `containers of a corrupted deployment could not be identified` (`STOR_003`), check Docker and tear down again;
+   a container without an `aaestro.agent` label has to be removed by hand first (step 2 lists them).
+   Limitation: if the deployment id column of a `container_names` network row is damaged too, the teardown ends `stopped` with
+   all containers removed but leaves that row and the sidecar network. Check `docker network ls --filter name=aaestro-`: the
+   network has no labels, its name is `aaestro-` plus the output of `printf '%s\0' network <id> <agent> | sha256sum | cut -c1-20`.
+   Remove it with `docker network rm <name>` (if the egress proxy is still attached, `docker network disconnect <name>
+   <proxy container>` first).
 5. Quota: a sidecar that is left behind keeps counting toward the host and group quota while the
    deployment is `lost`. That reservation lives in the control plane's memory only — after a
    control plane restart a `lost` deployment's leftover sidecar is **not** counted any more, though it

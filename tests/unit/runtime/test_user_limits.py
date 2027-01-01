@@ -361,7 +361,7 @@ async def test_launcher_holds_a_deployment_while_any_of_its_shares_is_counted(
     docker,  # noqa: F811
     healthy,  # noqa: F811
 ):
-    """`holds` 의 절마다 — 레플리카 · 기동 예약 · 통과한 기동 · 정리 중 · 남은 컨테이너."""
+    """`holds` 의 절마다 — 레플리카 · 기동 예약 · 통과한 기동 · 정리 중 · 남은 것 · 사이드카."""
     two_graphs(workspace)
     manager = limited(workspace, docker, UserLimits(cpu="8.0", memory="8Gi"))
     launcher = manager.launcher
@@ -391,6 +391,11 @@ async def test_launcher_holds_a_deployment_while_any_of_its_shares_is_counted(
     )
     assert launcher.holds("d4")
     assert not launcher.holds("d5")
+
+    launcher.sidecars_held["d5", ALPHA] = ResourceTotals(cpu_cores=0.5)
+    assert launcher.holds("d5")
+    launcher.sidecars_reserved["d6", ALPHA] = (ResourceTotals(cpu_cores=0.5), None)
+    assert launcher.holds("d6")
 
 
 def test_launcher_sums_only_the_deployers_own_replicas():
