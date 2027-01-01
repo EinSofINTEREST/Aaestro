@@ -48,7 +48,7 @@ from aaestro.egress.connect import (
     resolve,
 )
 from aaestro.egress.mcp import MCP_PREFIX, MCP_ROUTE, UpstreamStream
-from aaestro.egress.redact import error_body, redact
+from aaestro.egress.redact import error_body, redact_header
 from aaestro.http_auth import AdmitBeforeRouting
 from aaestro.http_errors import ErrorBoundary, unroutable_problem
 from aaestro.observability.metrics import Metrics
@@ -408,8 +408,9 @@ async def _forward(
         )
         index = following
     returned = {
-        name: redact(value, upstream.api_keys)
-        for name, value in answer.headers.items()
+        name: redact_header(value, upstream.api_keys)
+        # httpx 는 값을 UTF-8 로 풀기도 한다 — 받은 바이트 그대로 돌려주게 latin-1 로 읽는다 (#1281)
+        for name, value in httpx.Headers(answer.headers.raw, encoding="latin-1").items()
         if _returned(name)
     }
     if answer.is_success:

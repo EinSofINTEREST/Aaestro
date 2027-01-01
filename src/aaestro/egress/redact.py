@@ -73,6 +73,19 @@ def redact(text: str, secret: str | Sequence[str]) -> str:
     return _redact_plain(text, secret)
 
 
+def redact_header(value: str, secret: str | Sequence[str]) -> str:
+    """Mask ``secret`` in a header value read as latin-1, whichever charset echoed it (#1281).
+
+    값은 바이트를 latin-1 로 읽은 글이라, UTF-8 로 되비친 ASCII 밖의 자격은 그 글에 안 보인다.
+    UTF-8 로 읽은 글도 가려 보고, 두 결과의 바이트가 다르면 어느 쪽도 온전히 가렸다고 볼 수 없어
+    값 전체를 가린다. ASCII 자격은 두 해석이 같아 그 자리만 가려진다.
+    """
+    masked = redact(value, secret)
+    as_utf8 = redact(value.encode("latin-1").decode("utf-8", "surrogateescape"), secret)
+    same = as_utf8.encode("utf-8", "surrogateescape") == masked.encode("latin-1")
+    return masked if same else REDACTED
+
+
 def _redact_percent(run: str, secret: str) -> str:
     if "%" not in run:
         return run
@@ -231,4 +244,5 @@ __all__ = [
     "WITHHELD_MESSAGE",
     "error_body",
     "redact",
+    "redact_header",
 ]

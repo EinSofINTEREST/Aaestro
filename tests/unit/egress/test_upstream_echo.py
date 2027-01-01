@@ -50,7 +50,7 @@ COMPAT_HOST = "llm.internal.example"
 class Echo:
     """upstream 대역 — 정해 둔 상태 · 헤더 · 본문으로 답한다."""
 
-    def __init__(self, status: int, body: bytes, headers: dict[str, str] | None = None) -> None:
+    def __init__(self, status: int, body: bytes, headers: dict | None = None) -> None:
         self.status = status
         self.body = body
         self.headers = {"content-type": "application/json", **(headers or {})}
@@ -59,7 +59,7 @@ class Echo:
         return httpx.Response(self.status, headers=self.headers, stream=httpx.ByteStream(self.body))
 
 
-def proxy_app(echo: Echo) -> FastAPI:
+def proxy_app(echo: Echo, key: str = KEY) -> FastAPI:
     registry = Registry()
     registry.allowed |= {"api.anthropic.com", COMPAT_HOST}
     return create_provider_app(
@@ -68,14 +68,14 @@ def proxy_app(echo: Echo) -> FastAPI:
             "anthropic": Upstream(
                 base_url="https://api.anthropic.com",
                 target="api.anthropic.com",
-                api_key=KEY,
+                api_key=key,
                 endpoints=ANTHROPIC_ENDPOINTS,
                 request_headers=ANTHROPIC_REQUEST_HEADERS,
             ),
             "openai-compat": Upstream(
                 base_url=f"https://{COMPAT_HOST}",
                 target=COMPAT_HOST,
-                api_key=KEY,
+                api_key=key,
                 key_header=OPENAI_COMPAT_KEY_HEADER,
                 key_scheme=OPENAI_COMPAT_KEY_SCHEME,
                 endpoints=OPENAI_COMPAT_ENDPOINTS,
@@ -159,6 +159,34 @@ async def test_response_headers_are_an_allowlist_and_their_values_are_masked():
     assert response.headers["request-id"] == f"req-1 {REDACTED}"
     assert response.headers["anthropic-ratelimit-requests-remaining"] == "41"
     assert response.headers["retry-after"] == "3"
+
+
+@pytest.mark.parametrize("status", [200, 429])
+@pytest.mark.parametrize("value", ["한".encode(), b"\xff", b"\xc3\xa9"], ids=["ko", "ff", "utf-8"])
+async def test_a_non_ascii_response_header_reaches_the_agent_byte_for_byte(status, value):
+    """httpx 가 UTF-8 로 푼 글은 latin-1 로 쓸 수 없어 500 이었다 (#1281)."""
+    response = await call(Echo(status, b"{}", {"x-request-id": value, "x-echo": value}))
+
+    assert response.status_code == status
+    assert dict(response.headers.raw)[b"x-request-id"] == value
+    assert "x-echo" not in response.headers
+
+
+@pytest.mark.parametrize("status", [200, 429])
+@pytest.mark.parametrize("encoding", ["utf-8", "latin-1"])
+@pytest.mark.parametrize("other", [b"ok", b"\xff"], ids=["ascii-beside", "ff-beside"])
+async def test_a_non_ascii_key_is_masked_however_it_is_echoed(status, encoding, other):
+    key = "ÉÀÜÖ-provider-key"
+    echo = Echo(status, b"{}", {"request-id": b"r " + key.encode(encoding), "x-request-id": other})
+    transport = httpx.ASGITransport(app=proxy_app(echo, key))
+    async with httpx.AsyncClient(transport=transport, base_url="http://egress") as client:
+        response = await client.post(
+            "/anthropic/v1/messages", json={}, headers={"x-api-key": IDENTITY}
+        )
+
+    assert response.status_code == status
+    raw = dict(response.headers.raw)
+    assert (raw[b"request-id"], raw[b"x-request-id"]) == (REDACTED.encode(), other)
 
 
 async def test_an_error_response_keeps_the_retry_hints_but_not_the_echo():

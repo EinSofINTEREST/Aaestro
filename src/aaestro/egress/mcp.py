@@ -58,7 +58,7 @@ from aaestro.egress.connect import (
     relayed,
     resolve,
 )
-from aaestro.egress.redact import error_body, redact
+from aaestro.egress.redact import error_body, redact_header
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -497,16 +497,14 @@ class McpTermination:
                         resource=ResourceKind.EGRESS.value, target=upstream.target,
                         exc_info=err)  # fmt: skip
             return _http_error(refusal(502, ErrorCode.NET_001, "remote mcp server unreachable"))
-        headers = {k: v for k, v in answer.headers.items() if k.lower() in RETURNED_HEADERS}
+        # httpx 는 값을 UTF-8 로 풀기도 한다 — 받은 바이트 그대로 돌려주게 latin-1 로 읽는다 (#1281)
+        received = httpx.Headers(answer.headers.raw, encoding="latin-1")
+        headers = {k: v for k, v in received.items() if k.lower() in RETURNED_HEADERS}
         if upstream.token is not None:
             # 프록시가 붙인 자격이 되비치지 않게 — 모델 API 종단과 같은 가림 (#390)
-            headers = {k: redact(v, upstream.token) for k, v in headers.items()}
-        # httpx 는 값을 UTF-8 로 풀기도 한다 — 다음 요청이 같은 바이트로 돌려주게 latin-1 로 읽는다
-        issued = httpx.Headers(answer.headers.raw, encoding="latin-1").get(SESSION_HEADER)
-        token = upstream.token
-        # 두 해석 모두 본다 — ASCII 밖의 자격이 UTF-8 로 되비치면 latin-1 글에는 안 보인다
-        seen = (issued, answer.headers.get(SESSION_HEADER))
-        if token is not None and any(v is not None and redact(v, token) != v for v in seen):
+            headers = {k: redact_header(v, upstream.token) for k, v in headers.items()}
+        issued = received.get(SESSION_HEADER)
+        if issued is not None and headers[SESSION_HEADER] != issued:
             # 세션 id 는 서명해 그대로 돌려줘야 쓸 수 있다 — 가리면 세션이 깨지고, 그대로면
             # 자격이 에이전트에 닿는다. 응답 전체를 거절한다 (#390)
             await answer.aclose()
