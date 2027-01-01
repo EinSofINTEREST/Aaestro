@@ -1159,6 +1159,204 @@ async def test_an_unreturnable_id_is_refused_before_the_caller_is_checked(inject
     assert _counted(metrics) == {"malformed": 1.0}
 
 
+PARAMS_POSITIONS: dict[str, tuple[tuple[str | int, ...], Any]] = {
+    # 형태가 틀린 자리 — SDK 의 오류 문자열이 받은 값을 되실어 -32603 이 되던 것 (#1296)
+    "params": ((), "@"),
+    "metadata": (("metadata",), "@"),
+    "parts": (("message", "parts"), "@"),
+    "message-metadata": (("message", "metadata"), "@"),
+    "part-metadata": (("message", "parts", 0, "metadata"), "@"),
+    "extensions": (("message", "extensions"), "@"),
+    "reference-task-ids": (("message", "referenceTaskIds"), "@"),
+    # 형태는 맞는 자리
+    "message-id": (("message", "messageId"), "@"),
+    "context-id": (("message", "contextId"), "@"),
+    "task-id": (("message", "taskId"), "@"),
+    "role": (("message", "role"), "@"),
+    "part-text": (("message", "parts", 0), {"text": "@"}),
+    "part-data": (("message", "parts", 0), {"data": {"a": ["@"]}}),
+    "part-data-key": (("message", "parts", 0), {"data": {"@": 1}}),
+    "metadata-value": (("message", "metadata"), {"k": "@"}),
+    "metadata-key": (("metadata",), {"@": 1}),
+    "unknown-field": (("@",), 1),
+}
+"""``@`` 자리에 시험할 글자를 넣는다 — ``params`` 안의 위치와 그 자리에 둘 값."""
+
+
+def _params_with(position: str, raw: bytes) -> bytes:
+    """정상 위임의 ``params`` 한 자리를 바꾼 요청 본문."""
+    from tests.fixtures.builders import make_task
+
+    path, value = PARAMS_POSITIONS[position]
+    holder: dict = {"params": _sent(make_task().model_copy(update={"run_id": "direct-t"}))}
+    *parents, last = ("params", *path)
+    target: Any = holder
+    for key in parents:
+        target = target[key]
+    target[last] = value
+    return json.dumps(holder["params"]).encode().replace(b"@", raw)
+
+
+@pytest.mark.parametrize("mode", ["injected", "registry_mode"])
+@pytest.mark.parametrize("method", ["SendMessage", "SendStreamingMessage"])
+@pytest.mark.parametrize("position", PARAMS_POSITIONS)
+async def test_a_surrogate_anywhere_in_params_is_refused_before_the_task_runs(
+    mode, method, position, request, caplog
+):
+    """자리와 무관하게 같은 -32602 이고 한 번 센다 — 내부 오류 · ERROR · 받은 값이 없다 (#1296)."""
+    import logging
+
+    request.getfixturevalue(mode)
+    metrics = Metrics()
+    app = build_a2a_app(manifest(PLANNER), invoke, metrics=metrics)
+    headers = _admitted_headers(mode, app)
+    params = _params_with(position, b"leak\\ud800")
+
+    with caplog.at_level(logging.DEBUG):
+        answer = await _raw(app, _rpc(method, "@").replace(b'"@"', params), headers)
+
+    found = answer.json()
+    assert (answer.status_code, found["id"], found["error"]["code"]) == (200, "probe", -32602)
+    assert "leak" not in answer.text and "ud800" not in answer.text
+    assert _counted(metrics) == {"malformed": 1.0}
+    assert [r.name for r in caplog.records if r.levelno >= logging.WARNING] == []
+    assert "leak" not in ascii(caplog.text)
+
+
+async def _refusal(app, body: bytes, headers: dict, caplog) -> tuple[Any, int]:
+    """거절 응답의 (id, 코드) — ERROR 로그와 받은 값이 없는 것까지 본다."""
+    import logging
+
+    with caplog.at_level(logging.DEBUG):
+        answer = await _raw(app, body, headers)
+    assert answer.status_code == 200
+    assert [r.name for r in caplog.records if r.levelno >= logging.WARNING] == []
+    assert "leak" not in answer.text and "leak" not in ascii(caplog.text)
+    return answer.json()["id"], answer.json()["error"]["code"]
+
+
+@pytest.mark.parametrize("credentials", [True, False], ids=["admitted", "anonymous"])
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"[" + _rpc("SendMessage", "leak\ud800") + b"]",
+        b"[" + _rpc("SendMessage", {}) + b"," + _rpc("SendMessage", "leak\ud800") + b"]",
+        b"[" + _rpc("SendMessage", {"leak\ud800": 1}) + b"]",
+        b"[" + _rpc("SendMessage", "leak") + b"]",
+        b"[" + _rpc("SendMessage", {}) + b"]",
+        b"[" + _rpc("SendMessage", []) + b"]",
+        b"[]",
+        b"[1]",
+        b'["leak\\ud800"]',
+        b'"leak\\ud800"',
+        b"1",
+        b"null",
+    ],
+    ids=[
+        "string-params",
+        "second-string-params",
+        "object-params-surrogate",
+        "string-params-plain",
+        "object-params",
+        "list-params",
+        "empty",
+        "number-item",
+        "string-item",
+        "top-string",
+        "top-number",
+        "top-null",
+    ],
+)
+async def test_a_request_that_is_not_an_object_is_an_invalid_request(
+    injected, body, credentials, caplog
+):
+    """배치와 객체가 아닌 요청은 원소와 무관하게 -32600 · null 이다 (#1296)."""
+    metrics = Metrics()
+    app = build_a2a_app(manifest(PLANNER), invoke, metrics=metrics)
+    headers = _admitted_headers("injected", app) if credentials else {}
+
+    assert await _refusal(app, body, headers, caplog) == (None, -32600)
+    assert _counted(metrics) == {"malformed": 1.0}
+
+
+@pytest.mark.parametrize("method", ["SendMessage", "SendStreamingMessage", "GetTask", "NoSuch"])
+async def test_surrogate_params_are_refused_before_the_caller_and_the_method_are_checked(
+    injected, method, caplog
+):
+    """자격이 없어도, 열지 않은 메서드여도 같은 답이고 같은 사유로 센다 (#1296)."""
+    metrics = Metrics()
+    app = build_a2a_app(manifest(PLANNER), invoke, metrics=metrics)
+    body = _rpc(method, "leak\ud800")
+
+    assert await _refusal(app, body, {}, caplog) == ("probe", -32602)
+    assert _counted(metrics) == {"malformed": 1.0}
+
+
+@pytest.mark.parametrize(
+    ("raw_id", "answered"),
+    [
+        (b'"probe"', ("probe", -32602)),
+        (b"7", (7, -32602)),
+        (b"null", (None, -32602)),
+        (b"1.5", (None, -32602)),
+        (b"NaN", (None, -32602)),
+        (b'{"a": "leak"}', (None, -32602)),
+        (b'"leak\\ud800"', (None, -32600)),  # id 거절이 먼저다
+    ],
+    ids=["string", "integer", "null", "float", "nan", "object", "surrogate"],
+)
+async def test_surrogate_params_return_only_a_string_or_integer_id(
+    injected, raw_id, answered, caplog
+):
+    metrics = Metrics()
+    app = build_a2a_app(manifest(PLANNER), invoke, metrics=metrics)
+    body = _rpc("SendMessage", {"metadata": "leak\ud800"}).replace(b'"probe"', raw_id)
+
+    assert await _refusal(app, body, {}, caplog) == answered
+    assert _counted(metrics) == {"malformed": 1.0}
+
+
+@pytest.mark.parametrize("raw", [b"NaN", b"Infinity", b"-Infinity"])
+async def test_non_finite_params_still_run_the_task(injected, raw):
+    """NaN · Infinity 는 이 검사의 몫이 아니다 — SDK 가 받던 대로 넘긴다 (#1296)."""
+    from aaestro.core.agent import TaskResult
+
+    async def done(task):
+        return TaskResult.completed(task, output={"answer": "ok"})
+
+    metrics = Metrics()
+    app = build_a2a_app(manifest(PLANNER), done, metrics=metrics)
+    body = _rpc("SendMessage", "@").replace(
+        b'"@"', _params_with("metadata-value", b"@").replace(b'"@"', raw)
+    )
+
+    answer = await _raw(app, body, _admitted_headers("injected", app))
+
+    assert "result" in answer.json()
+    assert _counted(metrics) == {}
+
+
+@pytest.mark.parametrize(
+    "raw", ["한글 😀".encode(), b"\\ud55c", b"\\ud83d\\ude00"], ids=["utf8", "escape", "pair"]
+)
+@pytest.mark.parametrize("position", ["metadata-value", "metadata-key", "context-id"])
+async def test_non_ascii_params_still_run_the_task(injected, position, raw):
+    """비 ASCII 와 짝이 맞는 surrogate 는 정상 글자다 (#1296)."""
+    from aaestro.core.agent import TaskResult
+
+    async def done(task):
+        return TaskResult.completed(task, output={"answer": "ok"})
+
+    metrics = Metrics()
+    app = build_a2a_app(manifest(PLANNER), done, metrics=metrics)
+    body = _rpc("SendMessage", "@").replace(b'"@"', _params_with(position, raw))
+
+    answer = await _raw(app, body, _admitted_headers("injected", app))
+
+    assert "result" in answer.json()
+    assert _counted(metrics) == {}
+
+
 @pytest.mark.parametrize("raw_id", [b'"probe"', b'"\xed\x95\x9c"', b'"\\ud55c"', b"7", b"NaN"])
 async def test_the_sdk_receives_the_body_exactly_as_sent(injected, raw_id):
     """다시 직렬화하면 큰 수 · 중복 키 · 공백이 달라진다 — 받은 바이트 그대로 넘긴다 (#1277)."""

@@ -24,7 +24,12 @@ from a2a.server.request_handlers import DefaultRequestHandler
 from a2a.server.request_handlers.response_helpers import build_error_response
 from a2a.server.tasks import TaskStore
 from a2a.types import a2a_pb2 as pb
-from a2a.utils.errors import A2AError, InvalidRequestError, UnsupportedOperationError
+from a2a.utils.errors import (
+    A2AError,
+    InvalidParamsError,
+    InvalidRequestError,
+    UnsupportedOperationError,
+)
 from starlette.requests import Request
 
 from aaestro.body_limit import BodyCutOff, BodyTooLarge
@@ -835,8 +840,8 @@ class SdkRefusalCounter:
     JSON-RPC 오류 코드를 읽습니다. 해석할 수 없는 본문은 SDK 에 넘기지 않고 여기서 답합니다 —
     SDK 는 그 경우 요청마다 traceback 을 stderr 에 직접 쓰고 (``traceback.print_exc``), 깨진
     UTF-8 · 너무 깊은 중첩은 내부 오류 (ERROR + traceback) 로 답합니다. 응답에 되실을 수 없는
-    ``id`` 도 여기서 거절합니다 (#1277). 바깥의 ``BodyCap`` 이 올린
-    상한 초과도 여기서 JSON-RPC 거절로 바꿉니다.
+    ``id`` (#1277) 와 짝 없는 surrogate 가 든 ``params`` · 배치 (#1296) 도
+    여기서 거절합니다. 바깥의 ``BodyCap`` 이 올린 상한 초과도 여기서 JSON-RPC 거절로 바꿉니다.
     """
 
     def __init__(self, app: Any, *, guard: InboundGuard, path: str = "/") -> None:
@@ -863,11 +868,27 @@ class SdkRefusalCounter:
             await self._answer(send, build_error_response(None, JSONParseError()))
             self._counted(-32700)
             return
+        if isinstance(request, list):
+            # SDK 도 배치를 이 코드로 거절하지만 원소를 먼저 만든다 — 원소의 params 가 surrogate 든
+            # 문자열이면 그 오류를 되싣다 -32603 · ERROR 가 된다 (#1296)
+            error = InvalidRequestError(message="Batch requests are not supported")
+            await self._answer(send, build_error_response(None, error))
+            self._counted(-32600)
+            return
         if not _id_is_returnable(request):
             # SDK 는 받은 id 를 응답에 되실어 500 이 된다 — 태스크를 돌리기 전에 거절한다 (#1277)
             error = InvalidRequestError(message="request id is not encodable")
             await self._answer(send, build_error_response(None, error))
             self._counted(-32600)
+            return
+        if not _params_are_encodable(request):
+            # SDK 는 params 오류에 받은 값을 되실어, 그 값이 surrogate 면 -32603 · ERROR 가 된다.
+            # params 안의 다른 자리는 SDK 도 -32602 라 모든 자리를 그 코드로 답한다 (#1296)
+            request_id = request.get("id")
+            # SDK 처럼 문자열 · 정수 id 만 되싣는다
+            returned = request_id if isinstance(request_id, str | int) else None
+            await self._answer(send, build_error_response(returned, InvalidParamsError()))
+            self._counted(-32602)
             return
         replayed = False
 
@@ -933,6 +954,16 @@ def _id_is_returnable(request: Any) -> bool:
             request_id.encode("utf-8")
         except UnicodeEncodeError:
             return False
+    return True
+
+
+def _params_are_encodable(request: Any) -> bool:
+    """``params`` 어디에도 짝 없는 surrogate 가 없나 — 키도 같이 본다."""
+    params = request.get("params") if isinstance(request, dict) else None
+    try:
+        json.dumps(params, ensure_ascii=False).encode()
+    except UnicodeEncodeError:
+        return False
     return True
 
 
