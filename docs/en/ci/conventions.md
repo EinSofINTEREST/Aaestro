@@ -54,7 +54,7 @@ all of:
    the PR's actual diff
 
 On any failure the routine comments the gaps and **removes the label** instead of
-merging (re-label after fixing). PRs without the label are never merged automatically,
+merging (re-label after fixing). PRs into `main` without the label are never merged automatically,
 and the Ruleset gates still bind the routine — it cannot bypass required checks.
 
 **Label authority**: anyone with the Triage role or higher can apply labels on GitHub,
@@ -71,11 +71,12 @@ Work split into a meta issue and sub-issues collects its sub PRs on a meta branc
 - Base is the meta branch, the title carries the sub-issue number, and the body says
   `Refs #N` — GitHub registers closing keywords only for PRs into the default branch, so
   `Linked Issue Check` is skipped.
-- The Ruleset does not cover meta branches: neither required checks nor conversation
+- The Ruleset `main-merge-gate` does not cover meta branches: neither required checks nor conversation
   resolution is enforced. The session checks both (and its own review) before merging with a
   merge commit, then closes the sub-issue.
 - The `automerge` label and `pr-merge-gatekeeper` are not used for sub PRs.
-- Stacking a PR on a sub branch is still not allowed.
+- Stacking a PR on a sub branch is still not allowed. CI no longer catches a stacked PR:
+  `Linked Issue Check` is skipped whenever the base is not the default branch.
 
 ### 1.6 Integration PR
 

@@ -50,7 +50,7 @@ merge commit 방식으로 머지합니다:
 3. **목표 달성** — 연결 이슈의 작업 범위/완료 조건이 PR 의 실제 diff 로 충족됨
 
 하나라도 실패하면 merge 하지 않고 부족한 항목을 코멘트로 남긴 뒤 **라벨을 제거**합니다
-(보완 후 다시 라벨 부착). 라벨 없는 PR 은 절대 자동 머지되지 않으며, 루틴도 Ruleset
+(보완 후 다시 라벨 부착). 라벨 없는 `main` 행 PR 은 절대 자동 머지되지 않으며, 루틴도 Ruleset
 게이트를 우회할 수 없습니다.
 
 **라벨 권한**: GitHub 에서 Triage 이상 role 은 라벨을 붙일 수 있으므로, Triage 부여가
@@ -65,11 +65,12 @@ timeline 이벤트의 actor 를 메인테이너 allowlist (현재 `juhy0987`) �
 
 - base 는 메타 브랜치, 제목에는 sub-issue 번호, 본문은 `Refs #N` 입니다 — GitHub 은 기본
   브랜치로 가는 PR 에만 closing keyword 를 등록하므로 `Linked Issue Check` 는 건너뜁니다.
-- Ruleset 은 메타 브랜치에 걸리지 않습니다: 필수 체크도 Conversation resolution 도 강제되지
+- Ruleset `main-merge-gate` 는 메타 브랜치에 걸리지 않습니다: 필수 체크도 Conversation resolution 도 강제되지
   않습니다. 세션이 둘 다 (그리고 자체 검수를) 확인한 뒤 merge commit 으로 병합하고
   sub-issue 를 닫습니다.
 - sub PR 에는 `automerge` 라벨과 `pr-merge-gatekeeper` 를 쓰지 않습니다.
-- sub 브랜치 위에 PR 을 쌓는 것은 여전히 금지입니다.
+- sub 브랜치 위에 PR 을 쌓는 것은 여전히 금지입니다. base 가 기본 브랜치가 아닌 PR 에서는
+  `Linked Issue Check` 가 건너뛰어지므로 CI 는 더 이상 스택 PR 을 잡지 않습니다.
 
 ### 1.6 통합 PR
 

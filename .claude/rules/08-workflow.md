@@ -19,7 +19,7 @@
 | 1 | 이슈 먼저 · sub-issue 분할 (착수 전 이슈 검증 포함) | `01-workflow.md` 1절, `03-conventions.md` Sub-issue 연결 | — |
 | 2 | 자율 진행 · 예외 4영역 | `01-workflow.md` 2절 | `automerge` 예외 · Docker · 실 LLM 비용 |
 | 3 | Commit-per-TODO | `01-workflow.md` 3절 | — (각 커밋은 lint + typecheck + unit test 통과) |
-| 4 | PR 자동 생성 · 생성 후 피드백 | `01-workflow.md` 4절, `03-conventions.md` PR 본문, `06-pr-feedback.md`, `workflow/meta-branch.md` | 클라우드 루틴 · `loop.md` · Linked Issue Check · 메타 브랜치 |
+| 4 | PR 자동 생성 · 생성 후 피드백 | `01-workflow.md` 4절, `03-conventions.md` PR 본문, `06-pr-feedback.md`, `~/.agents/rules/workflow/meta-branch.md` | 클라우드 루틴 · `loop.md` · Linked Issue Check · 메타 브랜치 |
 | 5 | 권한 최소화 | `01-workflow.md` 5절 | 실 LLM 호출 |
 | 6 | Label · Issue Type · 접두사 3분리 | `03-conventions.md` | Issue Type ID · 라벨 · 부여 명령 |
 | — | 결정 기록 (ADR) · 2차 기록 | `07-decisions.md` | 저장 위치 (아래) |
@@ -55,7 +55,7 @@ IssueTracker 의 보조 도구 중 일부는 아직 이식되지 않았다. 이�
 
 > **Automerge 예외**: 하네스는 PR merge 를 예외 영역으로 두지만, `automerge` 라벨이 부여된 PR 에 한해 `pr-merge-gatekeeper` 루틴 (`trig_013f65aaFS8kiSMUdG2FQk8b`) 이
 > 3단계 검증 (리뷰 완결 / required check / 연결 이슈 목표 달성) 후 merge commit 으로 머지하는 것은 허용된다 —
-> **라벨 부착이 곧 사람의 명시적 merge 승인** 이기 때문이다. 라벨 없는 PR 의 무인 merge 금지는 그대로 유지된다
+> **라벨 부착이 곧 사람의 명시적 merge 승인** 이기 때문이다. 라벨 없는 `main` 으로 가는 PR 의 무인 merge 금지는 그대로 유지된다
 > (상세: [`docs/en/ci/conventions.md`](../../docs/en/ci/conventions.md) 1.4).
 
 자율 진행 영역의 본 저장소 추가 항목:
@@ -73,11 +73,11 @@ IssueTracker 의 보조 도구 중 일부는 아직 이식되지 않았다. 이�
   주간 안전망 스케줄 (일 21:00 UTC) 을 겸한다.
 - 작업 세션이 살아 있으면 하네스 `06-pr-feedback.md` 대로 `Monitor` 로 세션 안에서 처리한다. 둘이 겹치면 세션이 처리한 것에 👀 를 남겨 루틴이 건너뛰게 한다.
 - [`.claude/loop.md`](../loop.md) 는 **수동 보조 수단** — 로컬 세션에서 즉각적인 반복 처리가 필요할 때만 `/loop` 로 사용한다. 자동 등록하지 않는다.
-- 머지는 `automerge` 라벨 + `pr-merge-gatekeeper` 루틴이 담당한다. 세션 · 루프는 merge 를 수행하지 않는다.
+- 머지는 `automerge` 라벨 + `pr-merge-gatekeeper` 루틴이 담당한다. 세션 · 루프는 `main` 으로 가는 PR 의 merge 를 수행하지 않는다.
 - `Linked Issue Check` 는 base 가 기본 브랜치인 PR 에만 돈다 (`ci-convention.yml` 의 job `if`). `main` 으로 가는 PR 은 closing reference 가
   필수이고 `Refs` 로 회피하지 않는다. sub 브랜치 위에 쌓는 스택 PR 금지는 그대로다.
 - `Commit Lint` 는 merge 커밋 (부모 2개 이상) 을 검사하지 않는다 — 통합 PR 에 sub PR 의 merge 커밋 (제목이 PR 제목) 이 실려도 통과한다.
-- 메타 브랜치 작업은 하네스 `rules/workflow/meta-branch.md` 를 따른다. 본 저장소에서 `automerge` 라벨 · `pr-merge-gatekeeper` 는 `main` 으로 가는
+- 메타 브랜치 작업은 하네스 `~/.agents/rules/workflow/meta-branch.md` 를 따른다. 본 저장소에서 `automerge` 라벨 · `pr-merge-gatekeeper` 는 `main` 으로 가는
   통합 PR 에만 해당하고, sub PR 병합과 sub-issue close 는 세션이 한다. Ruleset `main-merge-gate` 는 메타 브랜치에 걸리지 않아
   sub PR 의 체크 · 리뷰 thread 는 병합 전에 세션이 직접 확인한다 ([`docs/en/ci/conventions.md`](../../docs/en/ci/conventions.md) 1.5).
 
