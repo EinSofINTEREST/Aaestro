@@ -71,7 +71,7 @@ from aaestro.orchestrator.accounts import (
 )
 from aaestro.orchestrator.bodies import DEFAULT_BODY_LIMIT, guard_body
 from aaestro.orchestrator.bodies import parsed as _parsed
-from aaestro.orchestrator.feedback_api import mount_feedback
+from aaestro.orchestrator.feedback_api import RATING_ROUTE, mount_feedback
 from aaestro.orchestrator.login import (
     LOGIN_PATH,
     LOGOUT_PATH,
@@ -222,14 +222,14 @@ def _audit_early_steer_refusal(request: Request, problem: AaestroError) -> None:
 
 
 def _requesters(request: Request) -> dict[str, str]:
-    """run 라우트 거절 줄의 ``requested_by`` (요청 토큰) · ``submitted_by`` (run 제출 주체, #1080).
+    """run 라우트 감사 줄의 ``requested_by`` (요청 토큰) · ``submitted_by`` (run 제출 주체, #1080).
 
     ``submitted_by`` 는 범위 검사 (`_run_scope`) 가 읽어 둔 기록의 값이고, 기록이 없으면 (운영자가
     모르는 run) 싣지 않는다. 검사 전 (state 없음) 이거나 run 라우트가 아니면 빈 값.
     """
     route = getattr(request.scope.get("route"), "path", None)
     requested = getattr(request.state, "submitted_by", None)
-    if requested is None or route not in (STEER_ROUTE, DECISIONS_ROUTE):
+    if requested is None or route not in (STEER_ROUTE, DECISIONS_ROUTE, RATING_ROUTE):
         return {}
     submitter = getattr(request.state, "run_submitted_by", None)
     owner = {"submitted_by": submitter} if submitter is not None else {}
@@ -388,8 +388,9 @@ def create_app(
             태스크 라우트 넷을 열지 않는다 — 운영자 토큰만 닿는다.
         enforcer_token: 강제 지점이 판정·변경 알림 라우트에 내미는 토큰 — control plane 토큰과
             따로 둔다. 강제 지점이 운영자 권한을 덤으로 갖지 않게.
-        channel_token: 채널 게이트웨이의 범위 토큰 (#366) — 채널 라우터의 셋 (run 제출 ·
-            배포 목록 · direct invoke) 만 닿고, 그 밖은 자격이 없을 때와 같은 401 이다.
+        channel_token: 채널 게이트웨이의 범위 토큰 (#366) — 세션 만들기 · 인증 확인과 채널이
+            만든 세션 · 제출한 run 의 라우트 (조회 · 결정 · steer · 평가) 에만 닿고, 그 밖은 자격이
+            없을 때와 같은 401 이다.
         token: Bearer token every request must present (#241). None 이면 검사하지
             않는다 — 그것이 안전한지(loopback 인지)는 진입점이 판단한다.
             ``/v1/health`` 만 예외다 (02 API Rules 4 와 같은 이유).
@@ -735,7 +736,7 @@ def create_app(
     if runs is not None:
         _mount_runs(api, runs, channel_runs)
         if runs.feedback is not None:
-            mount_feedback(api, runs, runs.feedback)
+            mount_feedback(api, channel_runs, runs, runs.feedback, _requesters)
     if direct is not None:
         _mount_direct(api, direct)
     if sessions is not None:

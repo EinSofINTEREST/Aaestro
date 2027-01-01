@@ -40,6 +40,8 @@ class InboundMessage:
             ``{message_thread_id}:{message_id}``).
         button: Set when this is a button press, not a typed message — the pressed
             ``Button.value`` (untrusted); ``text`` is empty then.
+        replied_to: Platform id of the message the user replied to, in the form ``send`` returns
+            (slack: the thread root); ``None`` when it is not a reply, or a button press.
     """
 
     platform: str
@@ -51,6 +53,7 @@ class InboundMessage:
     text: str = field(repr=False)
     reply_to: str
     button: str | None = field(default=None, repr=False)
+    replied_to: str | None = None
 
 
 @dataclass(frozen=True)
@@ -116,6 +119,11 @@ class Adapter(Protocol):
     """
 
     platform: str
+    replies_nest: bool
+    """Whether a user can reply to a message that was itself sent as a reply.
+
+    답글 · thread 안에 보낸 메시지에도 사용자가 답글을 달 수 있는가 (slack 은 thread 가 한 겹이다).
+    """
 
     async def connect(self) -> None:
         """Open the platform connection. 플랫폼 연결을 연다."""

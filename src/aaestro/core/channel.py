@@ -126,8 +126,9 @@ Followup = Literal["steer", "new_run", "ignore"]
 """진행 중 run 이 있는 세션에 온 메시지를 어떻게 할지 — control plane 세션의 ``followup``."""
 
 
-DeliverKind = Literal["run_result", "run_failed", "approval_request"]
-"""채널이 대화로 보내는 run 결말의 종류 — 선언한 것만 보낸다."""
+DeliverKind = Literal["run_result", "run_failed", "approval_request", "feedback_prompt"]
+"""채널이 대화로 보내는 run 결말의 종류 — 선언한 것만 보낸다. ``feedback_prompt`` 는 완료 메시지에
+평가 버튼을 붙인다 (#1092)."""
 
 
 class Binding(BaseModel):
