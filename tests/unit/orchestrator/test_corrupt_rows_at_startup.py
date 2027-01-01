@@ -936,11 +936,6 @@ async def test_a_lost_teardown_that_cannot_use_the_store_only_revokes_the_identi
     before, containers = world.row(), world.containers("alice")
     assert "alice" in world.live_identities()
 
-    def locked(_arg: object) -> None:
-        raise AaestroError(
-            category=ErrorCategory.STORAGE, code=ErrorCode.STOR_003, message="locked"
-        )
-
     with monkeypatch.context() as patched:
         patched.setattr(manager.store, failing, locked)
         with pytest.raises(AaestroError):
@@ -950,6 +945,69 @@ async def test_a_lost_teardown_that_cannot_use_the_store_only_revokes_the_identi
     assert "alice" not in world.live_identities()
 
     assert (await manager.teardown(alice)).status == "stopped"
+
+
+def locked(*_args: object) -> None:
+    raise AaestroError(category=ErrorCategory.STORAGE, code=ErrorCode.STOR_003, message="locked")
+
+
+async def test_a_failed_revocation_does_not_keep_a_lost_teardown_from_removing_containers(
+    world, monkeypatch
+):
+    world.spoil("status", "lost")
+    manager, alice = world.manager(), world.ids["alice"]
+
+    with monkeypatch.context() as patched:
+        patched.setattr(world.access, "revoke_identities", locked)
+        with pytest.raises(AaestroError):
+            await manager.teardown(alice)
+    assert world.containers("alice") == set()
+    assert manager.store.get(alice).status == "lost"
+
+    assert (await manager.teardown(alice)).status == "stopped"
+    assert "alice" not in world.live_identities()
+
+
+async def test_a_failed_revocation_does_not_hide_why_a_lost_teardown_halted(world, monkeypatch):
+    forget_alpha(world)
+    manager = world.manager()
+
+    def denied(*_args: object) -> None:
+        raise AaestroError(
+            category=ErrorCategory.STORAGE, code=ErrorCode.STOR_003, message="access store"
+        )
+
+    monkeypatch.setattr(manager.store, "names_of", locked)
+    monkeypatch.setattr(world.access, "revoke_identities", denied)
+
+    with capture_logs() as logs, pytest.raises(AaestroError) as caught:
+        await manager.teardown(world.ids["alice"])
+
+    assert caught.value.message == "locked"
+    [logged] = errors(logs, "deployment identities not revoked")
+    assert (logged["deployment_id"], logged["error_code"]) == (
+        world.ids["alice"],
+        ErrorCode.STOR_003,
+    )
+
+
+@pytest.mark.parametrize("status", ["ready", "starting"])
+async def test_a_failed_name_query_does_not_halt_the_teardown_of_a_deployment_that_is_not_lost(
+    world, monkeypatch, status
+):
+    """기록이 이름을 다 안다 — 이름 표를 한 번 못 읽었다고 정리를 시작하지 않을 이유가 없다."""
+    world.spoil("status", status)
+    manager, alice = world.manager(), world.ids["alice"]
+    real, asked = manager.store.names_of, []
+
+    def once(deployment_id: str) -> Any:
+        asked.append(deployment_id)
+        return locked() if len(asked) == 1 else real(deployment_id)
+
+    monkeypatch.setattr(manager.store, "names_of", once)
+
+    assert (await manager.teardown(alice)).status == "stopped"
+    assert world.containers("alice") == set()
 
 
 async def test_teardown_of_an_intact_ready_deployment_does_not_look_up_containers_by_deployment(

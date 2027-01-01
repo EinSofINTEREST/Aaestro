@@ -1670,18 +1670,21 @@ class DeploymentManager:
                     raise  # 무엇을 띄웠는지 모른다 — 아니면 `_stop` 이 끝에 다시 묻는다
         # 기동 도중 끊긴 배포는 agents 가 비어 있다 — 선언된 이름이 컨테이너를 찾는 유일한 단서다
         known = [*record.declared, *(a.name for a in record.agents)]
-        await self._repair_names(record, list(dict.fromkeys([*known, *sorted(found)])))
-        if record.status == DeploymentStatus.LOST:
-            # 여기서 올라가도 강제 지점은 닫는다
-            self._revoke_identities(deployment_id)
-            # 컨테이너가 없으면 이름 표의 행이 에이전트를 아는 마지막 단서다 — 해체가 끝나면
-            # 지워지므로 지금 읽는다. 손상된 행은 위에서 빠졌다 (#1283)
-            found |= {row.agent for row in await _settle(self.store.names_of, deployment_id)}
-            record = _with_names(record, found)
-            if found - set(known):
-                # 지우기 **전에** 적는다 — 컨테이너만 지우고 끊기면 라벨도 없어 다음 해체가 그
-                # 에이전트의 네트워크를 찾지 못한다 (#1283)
-                await _settle(self._put, replace(record, updated_at=_now()))
+        try:
+            await self._repair_names(record, known)
+            if record.status == DeploymentStatus.LOST:
+                # 컨테이너가 없으면 이름 표의 행이 에이전트를 아는 마지막 단서다 — 해체가 끝나면
+                # 지워지므로 지금 읽는다. 손상된 행은 위에서 빠졌다 (#1283)
+                found |= {row.agent for row in await _settle(self.store.names_of, deployment_id)}
+                record = _with_names(record, found)
+                if found - set(known):
+                    # 지우기 **전에** 적는다 — 컨테이너만 지우고 끊기면 라벨도 없어 다음 해체가 그
+                    # 에이전트의 네트워크를 찾지 못한다 (#1283)
+                    await _settle(self._put, replace(record, updated_at=_now()))
+        except AaestroError:
+            # 정리를 시작하지 않고 멈춘다 — `_stop` 이 할 신원 회수만 여기서 한다
+            self._revoke_before_halt(deployment_id)
+            raise
         return await self._stop(record, list(dict.fromkeys([*known, *sorted(found)])))
 
     async def _labeled_names(self, deployment_id: str) -> set[str]:
@@ -1697,7 +1700,7 @@ class DeploymentManager:
             found = await asyncio.to_thread(client.labeled, {DEPLOYMENT_LABEL: deployment_id})
             return {(await asyncio.to_thread(client.labels_of, c))[AGENT_LABEL] for c in found}
         except Exception as err:
-            self._revoke_identities(deployment_id)
+            self._revoke_before_halt(deployment_id)
             log.warning(
                 "deployment containers could not be identified",
                 deployment_id=deployment_id,
@@ -1714,7 +1717,7 @@ class DeploymentManager:
         손상된 행을 두면 네트워크 · 레플리카 조회가 매번 실패해 해체가 끝나지 않고, 그 행을 지우는
         자리에 닿지 못한다. 손상된 기록은 누락된 키도 채운다 — 이름을 못 읽는 기록은 이름 표에서
         에이전트를 읽는다 (`_record`). 읽히는 행은 그대로 둔다 — 넘겨받은 옛 이름일 수 있다.
-        채우지 못하면 신원만 회수하고 올린다 — 표는 그대로라 다음 해체가 다시 한다.
+        채우지 못하면 올린다 — 표는 그대로라 다음 해체가 다시 한다.
         기록에 없는 레플리카의 행은 채우지 못한다 — 그 정리 중인 기동은 `_stop` 이 launcher 로 본다.
         """
         deployment_id = record.deployment_id
@@ -1727,7 +1730,6 @@ class DeploymentManager:
                 if record.status != DeploymentStatus.LOST:
                     return  # 쿼리 실패는 이름을 쓰는 뒤의 단계가 각자의 닫는 쪽으로 처리한다
                 # 기록의 이름이 모자랄 수 있는데 표를 모른 채 지우면 행만 아는 네트워크를 남긴다
-                self._revoke_identities(deployment_id)
                 raise
         keys = [
             *((NameKind.NETWORK, name, "") for name in names),
@@ -1739,11 +1741,7 @@ class DeploymentManager:
             )
             for kind, agent, member in keys
         ]
-        try:
-            await _settle(self.store.repair_names, deployment_id, rows)
-        except AaestroError:
-            self._revoke_identities(deployment_id)
-            raise
+        await _settle(self.store.repair_names, deployment_id, rows)
 
     async def _stop(self, record: DeploymentRecord, names: Sequence[str]) -> DeploymentRecord:
         # 하나가 넘어져도 나머지를 끝까지 정지한다 — 건너뛴 쪽은 감시가 살아 있는데 아래
@@ -3251,6 +3249,17 @@ class DeploymentManager:
     def _revoke_identities(self, deployment_id: str) -> None:
         if self.access is not None:
             self.access.revoke_deployment(deployment_id)
+
+    def _revoke_before_halt(self, deployment_id: str) -> None:
+        """해체를 멈추며 신원을 회수한다 — 회수가 실패해도 멈춘 원인을 가리지 않는다."""
+        try:
+            self._revoke_identities(deployment_id)
+        except AaestroError as err:
+            log.error(
+                "deployment identities not revoked",
+                deployment_id=deployment_id,
+                error_code=err.code,
+            )
 
     def _revoke_orphaned_identities(self, record: DeploymentRecord) -> None:
         if self.access is not None and self.access.revoke_deployment(record.deployment_id):
