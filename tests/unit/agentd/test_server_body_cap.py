@@ -1,21 +1,25 @@
-"""The Control API caps the request body before it is read (#774)."""
+"""The Control API caps the request body, draining an oversized one (#774 · #1263)."""
 
 from __future__ import annotations
 
-import asyncio
 import json
 
 import pytest
 
+from aaestro.agentd import server
 from aaestro.agentd.server import AgentRuntime, create_app
 from aaestro.core.agent import TaskResult
 from aaestro.core.body_caps import AGENTD_BODY_MAX_BYTES
 from aaestro.core.events import DoneEvent
+from tests.fixtures import body_cap
 from tests.fixtures.builders import make_task
 
 TOKEN = "agent-token"
 LIMIT = AGENTD_BODY_MAX_BYTES
+QUARTER = b"a" * (LIMIT // 4)
 ROUTES = ["/v1/invoke", "/v1/stream"]
+BODY_ROUTES = [*ROUTES, "/v1/drain", "/v1/cancel/t1"]
+"""본문을 쓰지 않는 라우트도 실행 전에 같은 상한을 본다."""
 
 
 class _Executor:
@@ -26,55 +30,13 @@ class _Executor:
         yield DoneEvent(task_id=task.task_id, output={})
 
 
-async def call(path, chunks, *, declared=None, token=TOKEN, method="POST", disconnect_after=None):
-    """ASGI 로 직접 부른다 — receive 호출 수와 읽은 바이트를 센다."""
-    headers = [(b"content-type", b"application/json")]
-    if declared is not None:
-        raw = declared if isinstance(declared, bytes) else str(declared).encode()
-        headers.append((b"content-length", raw))
-    if token:
-        headers.append((b"authorization", f"Bearer {token}".encode()))
-    scope = {
-        "type": "http",
-        "asgi": {"version": "3.0"},
-        "http_version": "1.1",
-        "method": method,
-        "path": path,
-        "raw_path": path.encode(),
-        "query_string": b"",
-        "headers": headers,
-        "client": ("test", 1),
-        "server": ("test", 80),
-        "scheme": "http",
-        "root_path": "",
-    }
-    pending = list(chunks)
-    stats = {"receive": 0, "read": 0}
+def served():
+    return create_app(AgentRuntime(agent="a", executor=_Executor()), token=TOKEN)
 
-    async def receive():
-        stats["receive"] += 1
-        if disconnect_after is not None and stats["receive"] > disconnect_after:
-            return {"type": "http.disconnect"}
-        if not pending:
-            await asyncio.Event().wait()  # 본문 뒤에는 클라이언트가 붙어 있다 (SSE 가 끝까지 돈다)
-        body = pending.pop(0)
-        stats["read"] += len(body)
-        return {"type": "http.request", "body": body, "more_body": bool(pending)}
 
-    sent = []
-
-    async def send(message):
-        sent.append(message)
-
-    runtime = AgentRuntime(agent="a", executor=_Executor())
-    await create_app(runtime, token=TOKEN)(scope, receive, send)
-    status = next(m["status"] for m in sent if m["type"] == "http.response.start")
-    body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
-    call.headers = {
-        k.decode(): v.decode()
-        for k, v in next(m for m in sent if m["type"] == "http.response.start")["headers"]
-    }
-    return status, body, stats
+async def call(path, chunks, *, token=TOKEN, **options):
+    headers = {"authorization": f"Bearer {token}"} if token else {}
+    return await body_cap.call(served(), path, chunks, headers=headers, **options)
 
 
 def valid_body(size: int) -> bytes:
@@ -86,78 +48,95 @@ def valid_body(size: int) -> bytes:
     return body
 
 
-@pytest.mark.parametrize("path", ROUTES)
-async def test_declared_over_the_limit_is_refused_without_reading(path):
-    status, body, stats = await call(path, [b"x"], declared=LIMIT + 1)
-
-    assert (status, stats["receive"]) == (413, 0)
-    assert json.loads(body)["code"] == "VAL_002"
+def assert_too_large(answer) -> None:
+    assert answer.status_code == 413
+    assert answer.json()["code"] == "VAL_002"
+    assert answer.headers["connection"] == "close"
 
 
-@pytest.mark.parametrize("path", ROUTES)
-async def test_chunked_over_the_limit_stops_at_the_overflowing_chunk(path):
-    chunk = b"a" * (LIMIT // 4)
-    chunks = [chunk] * 8  # 누적이 다섯 번째 청크에서 넘는다
+@pytest.mark.parametrize("path", BODY_ROUTES)
+@pytest.mark.parametrize(
+    ("declared", "chunks", "expected"),
+    [
+        (LIMIT * 3 // 2, [QUARTER] * 6, 6),  # 읽어 버린 뒤 거절한다
+        (LIMIT * 2 + 1, [QUARTER] * 9, 0),  # 한도를 넘는 선언 — 한 바이트도 읽지 않는다
+        (None, [QUARTER] * 6, 6),
+        (None, [QUARTER] * 12, 9),  # 한도를 넘긴 청크에서 멈춘다
+    ],
+)
+async def test_an_oversized_body_is_drained_within_the_ceiling(path, declared, chunks, expected):
+    answer, read = await call(path, chunks, declared=declared)
 
-    status, body, stats = await call(path, chunks)
+    assert_too_large(answer)
+    assert (read.chunks, read.size) == (expected, expected * len(QUARTER))
+    assert expected or read.calls == 0
 
-    assert status == 413
-    assert json.loads(body)["code"] == "VAL_002"
-    assert stats["receive"] == 5
-    assert stats["read"] == 5 * len(chunk)
+
+@pytest.mark.parametrize("chunked", [False, True])
+@pytest.mark.parametrize("path", BODY_ROUTES)
+async def test_a_real_client_receives_the_413(monkeypatch, path, chunked):
+    monkeypatch.setattr(server, "AGENTD_BODY_MAX_BYTES", body_cap.SOCKET_LIMIT)
+    headers = {"authorization": f"Bearer {TOKEN}"}
+
+    for answer in await body_cap.refused_over_a_socket(
+        served(), path, chunked=chunked, headers=headers
+    ):
+        assert_too_large(answer)
 
 
 async def test_a_body_exactly_at_the_limit_is_not_refused():
-    status, _body, _stats = await call("/v1/invoke", [valid_body(LIMIT)], declared=LIMIT)
+    answer, _ = await call("/v1/invoke", [valid_body(LIMIT)], declared=LIMIT)
 
-    assert status == 200
+    assert answer.status_code == 200
 
 
 @pytest.mark.parametrize("path", ROUTES)
 async def test_without_a_token_a_large_body_is_401_and_unread(path):
-    status, _body, stats = await call(path, [b"x"], declared=LIMIT * 10, token=None)
+    for declared in (LIMIT * 3 // 2, LIMIT * 10, None):
+        answer, read = await call(path, [QUARTER] * 6, declared=declared, token=None)
 
-    assert (status, stats["receive"]) == (401, 0)
+        assert (answer.status_code, read.calls) == (401, 0)
 
 
 @pytest.mark.parametrize("path", ROUTES)
-async def test_refusal_closes_the_connection_and_names_no_agent(path):
-    status, body, _stats = await call(path, [b"x"], declared=LIMIT + 1)
+async def test_the_refusal_names_no_agent(path):
+    answer, _ = await call(path, [b"x"], declared=LIMIT + 1)
 
-    assert status == 413
-    assert call.headers["connection"] == "close"
-    assert json.loads(body)["agent"] is None
+    assert answer.json()["agent"] is None
 
 
 @pytest.mark.parametrize("path", ROUTES)
 async def test_a_client_that_disconnects_mid_body_is_400_not_500(path):
     chunks = [b"a" * 10, b"a" * 10]
 
-    status, body, _stats = await call(path, chunks, disconnect_after=1)
+    answer, _ = await call(path, chunks, disconnect_after=1)
 
-    assert status == 400
-    assert json.loads(body)["code"] == "VAL_002"
+    assert (answer.status_code, answer.json()["code"]) == (400, "VAL_002")
 
 
 @pytest.mark.parametrize("declared", [b"\xb2", b"-1", b"abc"])
 async def test_a_content_length_that_is_not_ascii_digits_is_not_a_server_error(declared):
     task = valid_body(500)
 
-    status, _body, _stats = await call("/v1/invoke", [task], declared=declared)
+    answer, _ = await call("/v1/invoke", [task], declared=declared)
 
-    assert status != 500
+    assert answer.status_code != 500
 
 
 async def test_a_stream_within_the_limit_round_trips():
-    status, body, _stats = await call("/v1/stream", [valid_body(LIMIT // 2)])
+    answer, read = await call("/v1/stream", [valid_body(LIMIT // 2)])
 
-    assert status == 200
-    assert b'"type":"done"' in body.replace(b" ", b"")
+    assert answer.status_code == 200
+    assert b'"type":"done"' in answer.content.replace(b" ", b"")
+    assert read.calls == 2  # 본문 뒤의 끊김 감시가 상한 층을 지난다
 
 
 async def test_routes_without_a_body_still_work():
-    card, _b, _s = await call("/v1/card", [b""], method="GET")
-    cancel, _b, _s = await call("/v1/cancel/t1", [b""])
+    card, _ = await call("/v1/card", [b""], method="GET")
+    cancel, _ = await call("/v1/cancel/t1", [b""])
 
-    assert card == 200
-    assert cancel in (200, 404)  # 진행 중 태스크가 없으면 NF_001 — 상한이 막지 않는다는 것만 본다
+    assert card.status_code == 200
+    assert cancel.status_code in (
+        200,
+        404,
+    )  # 진행 중 태스크가 없으면 NF_001 — 상한이 막지 않는다는 것만 본다

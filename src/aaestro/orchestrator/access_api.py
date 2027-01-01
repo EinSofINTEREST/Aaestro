@@ -35,11 +35,10 @@ from aaestro.access.model import (
 )
 from aaestro.artifacts.delivery import delivered_store
 from aaestro.core.agent import is_delivered_value
-from aaestro.core.body_caps import DELIVER_BODY_MAX_BYTES
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.identifiers import identifier_problem
 from aaestro.http_auth import admit_first, presented_token, require_token
-from aaestro.orchestrator.bodies import parsed, then_guard
+from aaestro.orchestrator.bodies import DELIVER_ROUTE, parsed, then_guard
 from aaestro.orchestrator.state import fit_budget
 from aaestro.orchestrator.state_artifacts import STATE_ARTIFACT_SETTING, delivered_key
 from aaestro.protocols.a2a.tickets import MAX_TICKET_CHARS
@@ -57,7 +56,6 @@ log = structlog.get_logger(__name__)
 MAX_WAIT_S = 30.0
 """변경 알림 긴 폴링의 상한 — 프록시·로드밸런서의 유휴 끊김보다 짧게."""
 
-DELIVER_ROUTE = "/v1/access/a2a/deliver"
 TICKET_HASH_PATTERN = r"^[0-9a-f]{64}$"
 """표 해시 (sha256 hex) — 레지스트리 ``credential_hash`` 의 모양."""
 
@@ -356,12 +354,7 @@ def mount_access(
             "valid_until": view.valid_until,
         }
 
-    # 응답 전달 — 본문이 응답 하나를 싣으므로 상한만 다르다 (자격 확인은 같은 피호출자 신원)
-    deliveries = APIRouter(
-        route_class=admit_first(then_guard(_live_agent(registry), limit=DELIVER_BODY_MAX_BYTES))
-    )
-
-    @deliveries.post(DELIVER_ROUTE)
+    @agents.post(DELIVER_ROUTE)
     async def deliver(request: Request, body: Annotated[Any, Body()]) -> dict[str, Any]:
         """피호출자의 A2A 응답에 그 호출을 허가한 연결의 ``response_budget`` 을 적용한다 (#372).
 
@@ -581,13 +574,12 @@ def mount_access(
         return {"version": await registry.wait_for_change(after, timeout_s=wait_s)}
 
     app.include_router(agents)
-    app.include_router(deliveries)
     app.include_router(stewards_only)
     app.include_router(enforcer)
     app.include_router(feed)
     return AccessAudiences(
         enforcer=_paths(enforcer, feed),
-        agent=_paths(agents, deliveries, stewards_only, feed),
+        agent=_paths(agents, stewards_only, feed),
     )
 
 

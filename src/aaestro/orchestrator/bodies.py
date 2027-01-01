@@ -9,9 +9,9 @@ from typing import Any
 
 from fastapi import Request
 from pydantic import BaseModel, ValidationError
+from starlette.types import Scope
 
-from aaestro.body_limit import read_capped
-from aaestro.core.body_caps import CONTROL_PLANE_BODY_MAX_BYTES
+from aaestro.core.body_caps import CONTROL_PLANE_BODY_MAX_BYTES, DELIVER_BODY_MAX_BYTES
 from aaestro.core.errors import (
     AaestroError,
     ErrorCategory,
@@ -28,13 +28,16 @@ MATERIALS_BODY_LIMIT = MAX_FILES * (6 * MAX_FILE_BYTES + 12 * MAX_PATH_CHARS) + 
 구조 (괄호 · 따옴표) 용 1 MiB 를 더한다."""
 
 MATERIALS_ROUTE = "/v1/agents/{name}/materials"
+DELIVER_ROUTE = "/v1/access/a2a/deliver"
 
 
-def _body_limit(request: Request) -> int:
-    # 라우트 매칭 뒤에 도는 가드라 매칭된 템플릿으로 가른다 — root_path 접두사에 영향받지 않는다
-    route = request.scope.get("route")
-    is_materials = request.method == "PUT" and getattr(route, "path", None) == MATERIALS_ROUTE
-    return MATERIALS_BODY_LIMIT if is_materials else CONTROL_PLANE_BODY_MAX_BYTES
+def body_limit(scope: Scope) -> int:
+    """The body cap of the matched control plane route — ``BodyCap`` asks at the first read."""
+    # 라우트 매칭 뒤에 불리므로 매칭된 템플릿으로 가른다 — root_path 접두사에 영향받지 않는다
+    path = getattr(scope.get("route"), "path", None)
+    if scope["method"] == "PUT" and path == MATERIALS_ROUTE:
+        return MATERIALS_BODY_LIMIT
+    return DELIVER_BODY_MAX_BYTES if path == DELIVER_ROUTE else CONTROL_PLANE_BODY_MAX_BYTES
 
 
 class _DuplicateKey(Exception):  # noqa: N818 — 파싱을 끊는 내부 신호
@@ -54,16 +57,13 @@ def _reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
-async def guard_body(request: Request, *, limit: int | None = None) -> None:
-    """Cap the body size and refuse duplicate JSON keys, before FastAPI parses it.
+async def guard_body(request: Request) -> None:
+    """Read the body and refuse duplicate JSON keys, before FastAPI parses it.
 
-    파싱 · 검증 **전에** 본문을 읽어 상한과 중복 키를 본다.
-    상한을 넘는 청크를 받는 즉시 멈춘다. 읽은 본문은
-    FastAPI 가 같은 ``request.body()`` 로 다시 쓰도록 되돌려 둔다 — 깨진 JSON · UTF-8 은 여기서
-    건드리지 않고 기존 거절 경로에 맡긴다. ``limit`` 을 주면 라우트 표 대신 그 상한을 쓴다 —
-    라우트가 자기 상한을 갖는 자리 (A2A 응답 전달, #372).
+    파싱 · 검증 **전에** 본문을 읽어 중복 키를 본다 — 상한은 ``BodyCap`` 이 읽는 도중에 본다.
+    깨진 JSON · UTF-8 은 여기서 건드리지 않고 기존 거절 경로에 맡긴다.
     """
-    data = await read_capped(request, _body_limit(request) if limit is None else limit)
+    data = await request.body()
     if not data:
         return
     try:
@@ -87,20 +87,17 @@ async def guard_body(request: Request, *, limit: int | None = None) -> None:
         return
 
 
-def then_guard(
-    admit: Callable[[Request], Any], *, limit: int | None = None
-) -> Callable[[Request], Awaitable[None]]:
+def then_guard(admit: Callable[[Request], Any]) -> Callable[[Request], Awaitable[None]]:
     """Run the caller check (sync or async) first, then the body guard.
 
     자격 검사 **뒤에** 본문 가드를 건다 — 자격 없는 큰 본문은 읽지 않고 거절된다.
-    ``limit`` 은 ``guard_body`` 에 그대로 간다 (없으면 라우트 표의 상한).
     """
 
     async def admit_then_guard(request: Request) -> None:
         outcome = admit(request)
         if inspect.isawaitable(outcome):
             await outcome
-        await guard_body(request, limit=limit)
+        await guard_body(request)
 
     return admit_then_guard
 
@@ -125,4 +122,11 @@ def parsed[T: BaseModel](body: Any, model: type[T]) -> T:
         )
 
 
-__all__ = ["MATERIALS_BODY_LIMIT", "guard_body", "parsed", "then_guard"]
+__all__ = [
+    "DELIVER_ROUTE",
+    "MATERIALS_BODY_LIMIT",
+    "body_limit",
+    "guard_body",
+    "parsed",
+    "then_guard",
+]

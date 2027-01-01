@@ -29,7 +29,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from aaestro.access.model import target_is_valid
-from aaestro.body_limit import read_capped
+from aaestro.body_limit import BodyCap
 from aaestro.core.body_caps import MEMORY_BODY_MAX_BYTES
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.identifiers import identifier_problem
@@ -318,6 +318,7 @@ def create_app(
     )
     # 색인 루프 (``__main__._run``) 도 이 worker 를 쓴다 — 출처가 하나라야 drain 이 직렬이다
     app.state.memory_worker = pool
+    app.add_middleware(BodyCap, limit=MEMORY_BODY_MAX_BYTES)
     # 처리하지 못한 예외의 최상위 경계 — 끊김은 조용히, 나머지는 INTERNAL_001 (#874 · #980)
     app.add_middleware(
         ErrorBoundary,
@@ -349,8 +350,8 @@ def create_app(
                 # 자격이 없는 서비스도 같은 거절 — 관리 라우트가 닫혔는지 드러내지 않는다
                 if not admin_token or not compare_digest(presented.encode(), admin_token.encode()):
                     raise unauthorized("operator credential is not recognised")
-                # 자격 확인 뒤, 파싱 전에 상한 — 넘으면 끝까지 읽지 않고 413 (02 API Rules 7)
-                await read_capped(request, MEMORY_BODY_MAX_BYTES)
+                # 자격 확인 뒤, 파싱 전에 읽는다 — 상한을 넘으면 BodyCap 이 413 (02 API Rules 7)
+                await request.body()
                 return await parse_and_run(request)
 
             return operator_then_run
@@ -518,7 +519,7 @@ def create_app(
                     )
                 request.state.presented = presented
                 request.state.declared = declared
-                await read_capped(request, MEMORY_BODY_MAX_BYTES)
+                await request.body()
                 return await parse_and_run(request)
 
             return admit_then_run

@@ -1,4 +1,4 @@
-"""Memory Service 의 본문 상한 (#1209) — 자격 확인 뒤, 끝까지 읽기 전에 413."""
+"""Memory Service 의 본문 상한 (#1209 · #1263) — 자격 확인 뒤, 넘친 본문은 한도까지 버리고 413."""
 
 from __future__ import annotations
 
@@ -6,17 +6,19 @@ import httpx
 import pytest
 
 from aaestro.core.body_caps import MEMORY_BODY_MAX_BYTES
+from aaestro.memory import http as memory_http
 from aaestro.memory.client import HttpMemoryAccess
 from aaestro.memory.http import TokenRegistry, create_app
 from aaestro.memory.index import IndexRegistry
 from aaestro.memory.recall import Recall
 from aaestro.memory.service import MemoryService, build_token
 from aaestro.memory.store import SqliteMemoryStore
+from tests.fixtures import body_cap
 from tests.fixtures.keys import RESEARCHER as RESEARCHER_KEY
 from tests.unit.memory.test_admin import OPERATOR, _stack
 
-CHUNK = b"x" * 65536
-TOTAL_CHUNKS = (MEMORY_BODY_MAX_BYTES // len(CHUNK)) * 4
+LIMIT = MEMORY_BODY_MAX_BYTES
+QUARTER = b"x" * (LIMIT // 4)
 
 # 본문을 받는 라우트 전부 — 에이전트 라우트 (AdmitFirstRoute) 와 운영자 라우트 (OperatorFirstRoute)
 AGENT_ROUTES = [
@@ -48,45 +50,70 @@ def _headers(access, route: str) -> dict[str, str]:
     return {"authorization": f"Bearer {access.token}"}
 
 
-@pytest.mark.parametrize(("method", "route"), AGENT_ROUTES + OPERATOR_ROUTES)
-async def test_declared_oversize_body_is_413_val_002(served, method, route):
-    response = await served.client.request(
-        method, route, content=b"x" * (MEMORY_BODY_MAX_BYTES + 1), headers=_headers(served, route)
-    )
+def _app(access):
+    return access.client._transport.app
 
-    assert response.status_code == 413
-    assert response.json()["code"] == "VAL_002"
+
+def assert_too_large(response) -> None:
+    assert (response.status_code, response.json()["code"]) == (413, "VAL_002")
     assert response.headers["connection"] == "close"
 
 
-@pytest.mark.parametrize(("method", "route"), [AGENT_ROUTES[1], OPERATOR_ROUTES[0]])
-async def test_chunked_oversize_body_stops_reading(served, method, route):
-    sent = 0
-
-    async def body():
-        nonlocal sent
-        for _ in range(TOTAL_CHUNKS):
-            sent += 1
-            yield CHUNK
-
-    response = await served.client.request(
-        method, route, content=body(), headers=_headers(served, route)
-    )
-
-    assert (response.status_code, response.json()["code"]) == (413, "VAL_002")
-    assert sent < TOTAL_CHUNKS
-
-
 @pytest.mark.parametrize(("method", "route"), AGENT_ROUTES + OPERATOR_ROUTES)
-async def test_oversize_body_without_credential_is_401_first(served, method, route):
-    response = await served.client.request(
-        method,
+@pytest.mark.parametrize(
+    ("declared", "count", "expected"),
+    [
+        (LIMIT * 3 // 2, 6, 6),  # 읽어 버린 뒤 거절한다
+        (LIMIT * 2 + 1, 9, 0),  # 한도를 넘는 선언 — 한 바이트도 읽지 않는다
+        (None, 6, 6),
+        (None, 12, 9),  # 한도를 넘긴 청크에서 멈춘다
+    ],
+)
+async def test_an_oversized_body_is_drained_within_the_ceiling(
+    served, method, route, declared, count, expected
+):
+    answer, read = await body_cap.call(
+        _app(served),
         route,
-        content=b"x" * (MEMORY_BODY_MAX_BYTES + 1),
-        headers={"authorization": "Bearer wrong"},
+        [QUARTER] * count,
+        method=method,
+        headers=_headers(served, route),
+        declared=declared,
     )
 
-    assert (response.status_code, response.json()["code"]) == (401, "MEM_001")
+    assert_too_large(answer)
+    assert (read.chunks, read.size) == (expected, expected * len(QUARTER))
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+@pytest.mark.parametrize(("method", "route"), [AGENT_ROUTES[1], OPERATOR_ROUTES[2]])
+async def test_a_real_client_receives_the_413(monkeypatch, method, route, chunked):
+    monkeypatch.setattr(memory_http, "MEMORY_BODY_MAX_BYTES", body_cap.SOCKET_LIMIT)
+    access, store, _ = _stack()
+    try:
+        answers = await body_cap.refused_over_a_socket(
+            _app(access), route, method=method, chunked=chunked, headers=_headers(access, route)
+        )
+    finally:
+        store.close()
+
+    for answer in answers:
+        assert_too_large(answer)
+
+
+@pytest.mark.parametrize("declared", [LIMIT * 3 // 2, None])
+@pytest.mark.parametrize(("method", "route"), AGENT_ROUTES + OPERATOR_ROUTES)
+async def test_oversize_body_without_credential_is_401_and_unread(served, method, route, declared):
+    answer, read = await body_cap.call(
+        _app(served),
+        route,
+        [QUARTER] * 6,
+        method=method,
+        headers={"authorization": "Bearer wrong"},
+        declared=declared,
+    )
+
+    assert (answer.status_code, answer.json()["code"], read.calls) == (401, "MEM_001", 0)
 
 
 async def test_a_body_under_the_cap_still_works(served):

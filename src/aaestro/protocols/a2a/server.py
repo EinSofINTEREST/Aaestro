@@ -25,9 +25,9 @@ from a2a.server.request_handlers.response_helpers import build_error_response
 from a2a.server.tasks import TaskStore
 from a2a.types import a2a_pb2 as pb
 from a2a.utils.errors import A2AError, InvalidRequestError, UnsupportedOperationError
-from starlette.requests import ClientDisconnect
+from starlette.requests import Request
 
-from aaestro.body_limit import BodyTooLarge, collect_capped, declared_over
+from aaestro.body_limit import BodyCutOff, BodyTooLarge
 from aaestro.core.agent import (
     DIRECT_RUN_PREFIX,
     TaskConfig,
@@ -36,7 +36,6 @@ from aaestro.core.agent import (
     TaskStatus,
     TraceContext,
 )
-from aaestro.core.body_caps import A2A_BODY_MAX_BYTES
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.identifiers import MAX_IDENTIFIER_CHARS, identifier_problem
 from aaestro.protocols.a2a.errors import depth_exceeded, not_allowed, undecidable
@@ -44,9 +43,9 @@ from aaestro.protocols.a2a.sdk import CALLER_HEADER, TOKEN_HEADER
 from aaestro.protocols.telemetry import A2aRefusal
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
+    from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 
-    from aaestro.access.client import AccessClient
+    from aaestro.access.client import AccessClient, Verdict
     from aaestro.protocols.a2a.client import A2AServer
     from aaestro.protocols.telemetry import A2aInboundTelemetry
 
@@ -242,6 +241,24 @@ def _malformed(field: str, reason: str, *, code: ErrorCode = ErrorCode.VAL_002) 
     )
 
 
+class _Refused(Exception):  # noqa: N818 — 판정을 끊는 내부 신호
+    """자격 판정의 거절 — 세고 남기는 데 필요한 것까지 들고, 기록할지는 잡는 쪽이 정한다."""
+
+    def __init__(
+        self,
+        reason: A2aRefusal,
+        error: AaestroError,
+        *,
+        event: str | None = None,
+        **fields: str,
+    ) -> None:
+        super().__init__()
+        self.reason = reason
+        self.error = error
+        self.event = event
+        self.fields = fields
+
+
 @dataclass
 class InboundGuard:
     """Verifies inbound peer calls before they reach the executor.
@@ -304,57 +321,88 @@ class InboundGuard:
         if self.verifier is None:
             return self._token_caller(headers), None
         from aaestro.access.client import DecisionSource, ticket_hash
+        from aaestro.protocols.a2a.tickets import TICKET_HEADER
+
+        try:
+            caller, verdict = await self._judge_ticket(self.verifier, headers)
+        except _Refused as refused:
+            self.refused(refused.reason)
+            if refused.reason is A2aRefusal.MISCONFIGURED:
+                self._report_misconfigured(refused.fields["decision_source"])
+            elif refused.event is not None:
+                log.info(
+                    refused.event,
+                    a2a_callee=self.server.agent,
+                    decision="deny",
+                    **refused.fields,
+                )
+            raise refused.error from None
+        if verdict.source is DecisionSource.FRESH:
+            # 레지스트리가 방금 우리 자격으로 확인해 줬다 — 다음 misconfigured 는 다시 ERROR 다.
+            # 캐시 적중은 우리 자격을 다시 쓴 것이 아니라 증거가 아니다
+            self._misconfigured_logged = False
+        return caller, ticket_hash(headers.get(TICKET_HEADER, ""))
+
+    async def recognizes(self, headers: Mapping[str, str]) -> bool:
+        """Whether the credential names a caller this agent accepts — judged, never recorded.
+
+        ``admit_verified`` 와 같은 판정이되 세지도 남기지도 않는다: 넘친 본문을 읽어 버릴지만 가르고
+        그 요청의 거절은 ``malformed`` 하나로 센다 (#1263).
+        """
+        try:
+            if self.verifier is None:
+                self._judge_token(headers)
+            else:
+                await self._judge_ticket(self.verifier, headers)
+        except _Refused:
+            return False
+        return True
+
+    async def _judge_ticket(
+        self, verifier: AccessClient, headers: Mapping[str, str]
+    ) -> tuple[str, Verdict]:
+        """표로 확인한 호출자와 그 판정 — 집계 · 로그는 부르는 쪽이 한다 (``_Refused``)."""
+        from aaestro.access.client import DecisionSource
         from aaestro.protocols.a2a.tickets import MAX_TICKET_CHARS, TICKET_HEADER
 
         # 헤더의 이름 주장은 표와 대조하는 데만 쓴다 — 에러에는 싣지 않는다 (확인되지 않은 값, #773)
         claimed = headers.get(CALLER_HEADER, "")
         ticket = headers.get(TICKET_HEADER, "")
+        callee = self.server.agent
         if not ticket:
-            self.refused(A2aRefusal.NO_CREDENTIAL)
-            raise _unverified_refusal(self.server.agent, "no ticket")
+            raise _Refused(A2aRefusal.NO_CREDENTIAL, _unverified_refusal(callee, "no ticket"))
         if len(ticket) > MAX_TICKET_CHARS:
             # 레지스트리가 400 으로 거절할 표 — 묻지 않는다 (호출자가 고른 값이 장애로 읽히지 않게)
-            self.refused(A2aRefusal.MALFORMED)
-            raise _unverified_refusal(self.server.agent, "malformed ticket")
-        verdict = await self.verifier.verify_ticket(ticket)
+            raise _Refused(A2aRefusal.MALFORMED, _unverified_refusal(callee, "malformed ticket"))
+        verdict = await verifier.verify_ticket(ticket)
+        source = verdict.source.value
         if not verdict.allowed or verdict.agent is None:
+            refusal = _unverified_refusal(callee, verdict.decided_by)
             if verdict.rejected:
-                self.refused(A2aRefusal.MISCONFIGURED)
-                self._report_misconfigured(verdict.source.value)
-                raise _unverified_refusal(self.server.agent, verdict.decided_by)
-            undecided = verdict.source is DecisionSource.UNREACHABLE
-            self.refused(A2aRefusal.UNREACHABLE if undecided else A2aRefusal.DENIED)
-            # 헤더의 이름 주장은 싣지 않는다 — 확인되지 않은 이름이다 (형제 거절 로그와 같은 결)
-            log.info(
-                "a2a inbound denied by registry",
-                a2a_callee=self.server.agent,
-                decision="deny",
-                decided_by=verdict.decided_by,
-                decision_source=verdict.source.value,
-            )
-            if undecided:
+                raise _Refused(A2aRefusal.MISCONFIGURED, refusal, decision_source=source)
+            reason = A2aRefusal.DENIED
+            if verdict.source is DecisionSource.UNREACHABLE:
                 # 판정 불가는 호출자가 다시 시도할 수 있는 장애다 — 거부 (A2A_004) 와 코드를 가른다
-                raise undecidable(UNVERIFIED_CALLER, self.server.agent)
-            raise _unverified_refusal(self.server.agent, verdict.decided_by)
+                reason, refusal = A2aRefusal.UNREACHABLE, undecidable(UNVERIFIED_CALLER, callee)
+            # 헤더의 이름 주장은 싣지 않는다 — 확인되지 않은 이름이다 (형제 거절 로그와 같은 결)
+            raise _Refused(
+                reason,
+                refusal,
+                event="a2a inbound denied by registry",
+                decided_by=verdict.decided_by,
+                decision_source=source,
+            )
         if claimed not in ("", "unknown", verdict.agent):
             # 표는 다른 호출자의 것이다 — 이름 주장이 표와 어긋나면 누구의 호출인지 믿을 수 없다.
             # 진단에는 레지스트리가 확인한 표의 주인만 남긴다 — 헤더의 이름은 확인되지 않았다
-            self.refused(A2aRefusal.DENIED)
-            log.info(
-                "a2a inbound denied, caller claim does not match the ticket",
-                a2a_callee=self.server.agent,
+            raise _Refused(
+                A2aRefusal.DENIED,
+                _unverified_refusal(callee, "caller mismatch", ticket_agent=verdict.agent),
+                event="a2a inbound denied, caller claim does not match the ticket",
                 ticket_agent=verdict.agent,
-                decision="deny",
-                decision_source=verdict.source.value,
+                decision_source=source,
             )
-            raise _unverified_refusal(
-                self.server.agent, "caller mismatch", ticket_agent=verdict.agent
-            )
-        if verdict.source is DecisionSource.FRESH:
-            # 레지스트리가 방금 우리 자격으로 확인해 줬다 — 다음 misconfigured 는 다시 ERROR 다.
-            # 캐시 적중은 우리 자격을 다시 쓴 것이 아니라 증거가 아니다
-            self._misconfigured_logged = False
-        return verdict.agent, ticket_hash(ticket)
+        return verdict.agent, verdict
 
     async def caller_in_run(
         self, headers: Mapping[str, str], task: TaskRequest, caller: str
@@ -479,17 +527,25 @@ class InboundGuard:
 
     def _token_caller(self, headers: Mapping[str, str]) -> str:
         """per-edge token 으로 확인한 호출자 — 입구(``admit``)와 실행기(``check``)의 같은 판정."""
+        try:
+            return self._judge_token(headers)
+        except _Refused as refused:
+            self.refused(refused.reason)
+            raise refused.error from None
+
+    def _judge_token(self, headers: Mapping[str, str]) -> str:
+        """per-edge token 의 판정만 — 집계는 부르는 쪽이 한다 (``_Refused``)."""
         caller = headers.get(CALLER_HEADER, "")
         token = headers.get(TOKEN_HEADER, "")
         if not caller or not token:
             # 헤더가 없으면 방향을 확인할 방법이 없다 — 이름만 주장하는 호출과 같다
-            self.refused(A2aRefusal.NO_CREDENTIAL)
-            raise _unverified_refusal(self.server.agent, "no token")
+            raise _Refused(
+                A2aRefusal.NO_CREDENTIAL, _unverified_refusal(self.server.agent, "no token")
+            )
         try:
             self.server.authorize(caller, token)
-        except AaestroError:
-            self.refused(A2aRefusal.DENIED)
-            raise
+        except AaestroError as err:
+            raise _Refused(A2aRefusal.DENIED, err) from err
         return caller
 
 
@@ -774,7 +830,8 @@ class SdkRefusalCounter:
     SDK 디스패처가 guard 앞에서 거절한 요청을 셉니다 (#724). SDK 를 고치지 않으려 응답의
     JSON-RPC 오류 코드를 읽습니다. 해석할 수 없는 본문은 SDK 에 넘기지 않고 여기서 답합니다 —
     SDK 는 그 경우 요청마다 traceback 을 stderr 에 직접 쓰고 (``traceback.print_exc``), 깨진
-    UTF-8 · 너무 깊은 중첩은 내부 오류 (ERROR + traceback) 로 답합니다.
+    UTF-8 · 너무 깊은 중첩은 내부 오류 (ERROR + traceback) 로 답합니다. 바깥의 ``BodyCap`` 이 올린
+    상한 초과도 여기서 JSON-RPC 거절로 바꿉니다.
     """
 
     def __init__(self, app: Any, *, guard: InboundGuard, path: str = "/") -> None:
@@ -786,17 +843,12 @@ class SdkRefusalCounter:
         if scope["type"] != "http" or scope["method"] != "POST" or scope["path"] != self._path:
             await self._app(scope, receive, send)
             return
-        declared = dict(scope.get("headers") or []).get(b"content-length", b"").decode("latin-1")
-        if declared_over(declared, A2A_BODY_MAX_BYTES):
-            # 다 읽기 전에 거절한다 — 선언된 길이만으로 충분하다
-            await self._too_large(send)
-            return
         try:
-            body = await collect_capped(_chunks(receive), A2A_BODY_MAX_BYTES)
+            body = await Request(scope, receive).body()
         except BodyTooLarge:
             await self._too_large(send)
             return
-        except ClientDisconnect:
+        except BodyCutOff:
             # 클라이언트가 본문을 다 보내기 전에 끊었다 — 거절이 아니고 답할 상대도 없다
             return
         try:
@@ -860,17 +912,6 @@ class SdkRefusalCounter:
             headers.append((b"connection", b"close"))
         await send({"type": "http.response.start", "status": 200, "headers": headers})
         await send({"type": "http.response.body", "body": content})
-
-
-async def _chunks(receive: Any) -> AsyncIterator[bytes]:
-    """ASGI ``receive`` 의 본문 청크 — 다 받기 전에 끊기면 ``ClientDisconnect``."""
-    while True:
-        message = await receive()
-        if message["type"] != "http.request":
-            raise ClientDisconnect
-        yield message.get("body", b"")
-        if not message.get("more_body", False):
-            return
 
 
 def _error_code(body: bytes) -> int | None:

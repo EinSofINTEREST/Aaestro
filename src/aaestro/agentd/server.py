@@ -27,7 +27,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from aaestro.agentd.slots import HELD_SLOT, Slot
 from aaestro.agentd.telemetry import JOINED_EXECUTION, UNIT_STARTED
-from aaestro.body_limit import read_capped
+from aaestro.body_limit import BodyCap
 from aaestro.core.agent import (
     MAX_PENDING_STEERS,
     BaseAgent,
@@ -916,11 +916,13 @@ def create_app(runtime: AgentRuntime, *, token: str | None = None) -> FastAPI:
     check = require_token(token, realm="agent token")
 
     async def admit_and_cap(request: Request) -> None:
-        # 자격 검사 뒤에 본문 상한 — 토큰 없는 큰 본문은 읽지 않고 401 이다
+        # 자격 검사 뒤에 본문을 읽는다 (상한은 BodyCap) — 토큰 없는 큰 본문은 읽지 않고 401 이고,
+        # 본문을 쓰지 않는 라우트 (drain · cancel) 도 실행 전에 413 이다
         check(request)
-        await read_capped(request, AGENTD_BODY_MAX_BYTES)
+        await request.body()
 
     guarded = admit_first(admit_and_cap)
+    app.add_middleware(BodyCap, limit=AGENTD_BODY_MAX_BYTES)
     if token is not None:
         # 라우팅보다도 먼저 — 없는 경로 404 · 틀린 메서드 405 + `Allow` 로 라우트 표가 새지 않게.
         # 라우트별 검사(guarded)와 같은 검사다: 라우터에서 빠진 라우트도 이 층이 막는다

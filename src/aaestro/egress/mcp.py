@@ -43,11 +43,9 @@ from aaestro.access.model import (
     ask_summary_of,
     target_is_valid,
 )
-from aaestro.core.body_caps import EGRESS_MCP_BODY_MAX_BYTES
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.manifest import McpTransport, sidecar_host, sidecar_url
 from aaestro.core.tools import MCP_TASK_HEADER, decode_task_claim
-from aaestro.egress.body import read_or_drain
 from aaestro.egress.connect import (
     UNKNOWN_IDENTITY,
     EgressMode,
@@ -70,6 +68,7 @@ if TYPE_CHECKING:
 log = structlog.get_logger(__name__)
 
 MCP_PREFIX = "/mcp"
+MCP_ROUTE = f"{MCP_PREFIX}/{{server}}"
 SESSION_HEADER = "mcp-session-id"
 SESSION_MAC_CHARS = 32
 TOOLS_CALL = "tools/call"
@@ -293,7 +292,7 @@ class McpTermination:
     def router(self) -> APIRouter:
         router = APIRouter()
 
-        @router.api_route(f"{MCP_PREFIX}/{{server}}", methods=["GET", "POST", "DELETE"])
+        @router.api_route(MCP_ROUTE, methods=["GET", "POST", "DELETE"])
         async def terminate(server: str, request: Request) -> Response:
             return await self.handle(server, request)
 
@@ -318,7 +317,7 @@ class McpTermination:
             return _http_error(
                 refusal(404, ErrorCode.NF_001, "no such remote mcp server declared for this agent")
             )
-        body = await read_or_drain(request, EGRESS_MCP_BODY_MAX_BYTES)
+        body = await request.body()
         # 본문 형식은 레지스트리에 묻기 전에 전부 본다 — 틀린 요청은 판정을 만들지 않는다 (#790)
         calls = self._tool_calls(agent, server, body)
         if isinstance(calls, Response):
@@ -664,6 +663,7 @@ def _rpc_error(request_id: Any, refused: Refusal) -> JSONResponse:
 
 __all__ = [
     "MCP_PREFIX",
+    "MCP_ROUTE",
     "RETURNED_HEADERS",
     "McpTermination",
     "McpUpstream",
