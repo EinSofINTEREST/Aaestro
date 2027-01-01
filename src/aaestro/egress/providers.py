@@ -47,7 +47,7 @@ from aaestro.egress.connect import (
     refusal_body,
     resolve,
 )
-from aaestro.egress.mcp import MCP_PREFIX, MCP_ROUTE, UpstreamStream
+from aaestro.egress.mcp import MCP_PREFIX, MCP_ROUTE, UpstreamStream, failure_fields
 from aaestro.egress.redact import error_body, redact_header
 from aaestro.http_auth import AdmitBeforeRouting
 from aaestro.http_errors import ErrorBoundary, unroutable_problem
@@ -382,14 +382,15 @@ async def _forward(
         )
         try:
             answer = await client.send(outbound, stream=True)
-        except (httpx.HTTPError, httpx.InvalidURL) as err:
-            # 종류만 남긴다 — 예외 문자열에 upstream 이 준 값 (``location``) 이 실린다 (#1285)
+        except (httpx.HTTPError, httpx.InvalidURL, UnicodeError) as err:
+            # 뒤의 둘은 httpx 가 해석하지 못한 ``location`` 이다 (깨진 punycode 는 UnicodeError)
             log.warning(
                 "provider upstream unreachable",
                 agent=verdict.agent or "",
                 resource=upstream.resource.value,
                 target=upstream.target,
-                cause=type(err).__name__,
+                error_code="NET_001",
+                **failure_fields(err),
             )
             return _error(refusal(502, ErrorCode.NET_001, "provider unreachable"))
         if answer.status_code != RATE_LIMITED:

@@ -82,6 +82,8 @@ DENIED_RPC_CODE = -32001
 
 UPSTREAM_TIMEOUT = httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0)
 """읽기는 끝을 두지 않는다 — MCP 의 서버 알림 스트림(GET)은 세션 내내 열려 있다."""
+MAX_CAUSE_DEPTH = 10
+"""로그가 따라가는 예외 사슬의 상한 — 순환한 사슬에서도 끝나게."""
 
 _FORWARDED = frozenset(
     {
@@ -212,6 +214,25 @@ class McpUpstreams:
                     details={"mcp_server": server, "token_env": name},
                 )
         return McpUpstream(url=declared.url, target=target, token=token)
+
+
+def failure_fields(err: Exception) -> dict[str, Any]:
+    """Log fields for a failed upstream call — kinds and errno only, never the exception text.
+
+    예외 문자열에는 upstream 이 준 값 (``location``, 깨진 헤더 줄) 이나 프록시의 자격
+    (``Illegal header value``) 이 실린다 (#1285). 연결 거부 · 인증서 오류의 구분은 원인 사슬 끝의
+    종류와 errno 로 남긴다.
+    """
+    root: BaseException = err
+    for _ in range(MAX_CAUSE_DEPTH):
+        deeper = root.__cause__ or root.__context__
+        if deeper is None:
+            break
+        root = deeper
+    fields: dict[str, Any] = {"cause": type(err).__name__, "root_cause": type(root).__name__}
+    if isinstance(root, OSError) and isinstance(root.errno, int):
+        fields["errno"] = root.errno
+    return fields
 
 
 class UpstreamStream(StreamingResponse):
@@ -492,11 +513,11 @@ class McpTermination:
         outbound = self._outbound(request, parts, address, upstream, body, session)
         try:
             answer = await self.http.send(outbound, stream=True)
-        except (httpx.HTTPError, httpx.InvalidURL) as err:
-            # 종류만 남긴다 — 예외 문자열에 upstream 이 준 값 (``location``) 이 실린다 (#1285)
+        except (httpx.HTTPError, httpx.InvalidURL, UnicodeError) as err:
+            # 뒤의 둘은 httpx 가 해석하지 못한 ``location`` 이다 (깨진 punycode 는 UnicodeError)
             log.warning("mcp upstream unreachable", agent=agent,
                         resource=ResourceKind.EGRESS.value, target=upstream.target,
-                        cause=type(err).__name__)  # fmt: skip
+                        error_code="NET_001", **failure_fields(err))  # fmt: skip
             return _http_error(refusal(502, ErrorCode.NET_001, "remote mcp server unreachable"))
         # httpx 는 값을 UTF-8 로 풀기도 한다 — 받은 바이트 그대로 돌려주게 latin-1 로 읽는다 (#1281)
         received = httpx.Headers(answer.headers.raw, encoding="latin-1")
@@ -696,4 +717,5 @@ __all__ = [
     "McpUpstream",
     "McpUpstreams",
     "SessionSeal",
+    "failure_fields",
 ]

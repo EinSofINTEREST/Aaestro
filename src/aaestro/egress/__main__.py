@@ -11,6 +11,7 @@ import asyncio
 import hashlib
 import json
 import os
+import unicodedata
 from collections.abc import Awaitable, Collection, Iterable, Mapping
 from typing import Any
 from urllib.parse import urlsplit
@@ -323,13 +324,17 @@ def _keys(environ: Mapping[str, str], single: str, plural: str) -> tuple[str, ..
 def _refuse_unusable(secret: str, settings: list[str], where: str = "") -> None:
     """헤더에 실을 수 없거나 가림이 원문을 지킬 수 없는 자격은 기동하지 않는다.
 
-    자격은 latin-1 바이트로 나간다 — 그 밖의 글자가 들면 요청마다 500 이 된다 (#1285).
+    자격은 latin-1 바이트로 나간다 — 그 밖의 글자가 들면 요청마다 500 이 되고, 제어 문자가
+    들면 전송 전에 거절돼 요청마다 일시 장애 같은 502 가 된다 (#1285).
     가림의 최소 길이 (``MIN_SECRET_BYTES``, #903) 는 UTF-8 과 실제로 보내는 latin-1 중 짧은 쪽으로
     잰다 — 가림이 두 형태 모두에 성립하게 (#1281).
     값 · 길이는 싣지 않는다 — 위치 (설정 이름 · 몇 번째 항목) 만.
     """
     from aaestro.egress.redact import MIN_SECRET_BYTES, encoded_forms
 
+    if any(unicodedata.category(char) == "Cc" for char in secret):
+        raise _config(f"{where}the credential has a control character, which a request header "
+                      "cannot carry", settings)  # fmt: skip
     if any(ord(char) > 0xFF for char in secret):  # 인코딩해 보면 그 예외가 값을 싣는다
         raise _config(f"{where}the credential has a character that latin-1 cannot carry in a "
                       "request header", settings)  # fmt: skip

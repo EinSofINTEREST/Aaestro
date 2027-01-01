@@ -2824,8 +2824,8 @@ standard or URL-safe base64, whether the encoded bytes are the UTF-8 or the lati
 (the proxy sends latin-1). The proxy refuses to start (`CFG_001`, naming only the setting and
 position) with a provider key or remote MCP token shorter than 8 bytes, the shortest the base64
 masking can keep from being decoded back; a key with non-ASCII characters is measured by the shorter of its UTF-8 and
-latin-1 forms. A provider key or token with a character outside latin-1 (Hangul, for example) is refused at
-startup the same way, because a request header cannot carry it. An allowed header value that is not ASCII comes back with
+latin-1 forms. A provider key or token with a character outside latin-1 (Hangul, for example) or a control
+character (tab and newline included) is refused at startup the same way, because a request header cannot carry it. An allowed header value that is not ASCII comes back with
 the bytes the upstream sent; it is checked for the key both as latin-1 and as UTF-8, and if the two
 readings mask differently the whole value is masked. An allowlisted MCP token set to an empty string does not stop startup;
 a request that needs it fails with `CFG_002` instead. A successful (2xx) answer streams through unchanged; any other answer is

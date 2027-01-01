@@ -452,7 +452,7 @@ def test_a_credential_that_latin_1_cannot_carry_refuses_to_start(extra, where):
 
     settings({**REGISTRY_ENV, **fill("éàüöéàüö")})
     # 짝 없는 surrogate 는 환경변수의 깨진 UTF-8 바이트다 (surrogateescape)
-    for key in ("sk-가나다라-0001", "sk-euro-€-0001", "sk-broken-\udcff-0001"):
+    for key in ("sk-가나다라-0001", "sk-euro-€-0001", "sk-broken-\udcff-0001", "sk-edge-Ā-0001"):
         with pytest.raises(AaestroError) as caught:
             settings({**REGISTRY_ENV, **fill(key)})
 
@@ -463,6 +463,26 @@ def test_a_credential_that_latin_1_cannot_carry_refuses_to_start(extra, where):
         shown = str(caught.value) + str(caught.value.details)
         assert not any(piece in shown for piece in (key, *key.split("-")[1:]))
         assert caught.value.__cause__ is None and caught.value.__context__ is None
+
+
+@pytest.mark.parametrize(
+    "control", ["\n", "\r\nx-injected: ", "\x00", "\t", "\x7f", "\x85", "\x9f"]
+)
+@CREDENTIAL_SETTINGS
+def test_a_credential_with_a_control_character_refuses_to_start(extra, where, control):
+    """요청마다의 502 가 일시 장애로 보이지 않게 기동이 거절한다 — 공백은 그대로다 (#1285)."""
+    fill = lambda key: {k: v.replace("{key}", key) for k, v in extra.items()}  # noqa: E731
+
+    settings({**REGISTRY_ENV, **fill("front-piece back-piece")})
+    with pytest.raises(AaestroError) as caught:
+        settings({**REGISTRY_ENV, **fill(f"front-piece{control}back-piece")})
+
+    assert caught.value.code == "CFG_001"
+    assert "control character" in caught.value.message
+    assert caught.value.details["settings"] == where
+    assert ("entry 2 of" in caught.value.message) == (where == ["ANTHROPIC_API_KEYS"])
+    shown = str(caught.value) + str(caught.value.details)
+    assert "front-piece" not in shown and "back-piece" not in shown
 
 
 @pytest.mark.parametrize(
