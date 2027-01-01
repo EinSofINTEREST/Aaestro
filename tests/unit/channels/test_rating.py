@@ -425,22 +425,22 @@ async def test_any_other_message_still_goes_to_the_session(store, rated, control
 
 
 async def test_reply_from_outside_the_allow_list_is_denied_silently(store, rated, control, metrics):
-    adapter = await replied(store, control, metrics, answer(user="stranger"))
+    with capture_logs() as logs:
+        adapter = await replied(store, control, metrics, answer(user="stranger"))
 
     assert rated.requests == [] and adapter.sent == []
+    assert [e["error_code"] for e in logs if "error_code" in e] == [ErrorCode.CHAN_001]
     assert count(metrics, "inbound", "denied") == 1
 
 
-async def test_reply_by_another_allowed_user_is_refused_without_a_call(
+async def test_reply_by_another_allowed_user_is_recorded_under_that_user(
     store, rated, control, metrics
 ):
     adapter = await replied(store, control, metrics, answer(user="u2"))
 
-    assert rated.requests == []
-    assert [m.text for m in adapter.sent] == [
-        "Only the person who gave this rating can comment on it."
-    ]
-    assert count(metrics, "inbound", "failed") == 1
+    assert rated.rated() == [{"rating": "down", "by": "channel:ops:u2", "comment": FOLDED}]
+    assert len(rated.requests) == 1
+    assert [m.text for m in adapter.sent] == ["Comment recorded."]
 
 
 async def test_blank_comment_is_refused_without_a_call(store, rated, control, metrics):

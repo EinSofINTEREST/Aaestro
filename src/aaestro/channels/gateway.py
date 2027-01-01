@@ -128,7 +128,6 @@ RATING_ACCEPTED = "Rating recorded: {rating}. Reply to this message to add a com
 RATING_REFUSED_NOTICE = "This run does not take ratings."
 RATING_FAILED_NOTICE = "Your rating may not have been recorded."
 COMMENT_ACCEPTED = "Comment recorded."
-COMMENT_NOT_YOURS_NOTICE = "Only the person who gave this rating can comment on it."
 COMMENT_REFUSED_NOTICE = (
     "Your comment was not recorded: it must be at most 1000 characters without control characters."
 )
@@ -1395,15 +1394,13 @@ class Gateway:
         log = log.bind(run_id=prompt.run_id, text_chars=len(message.text))
         comment = " ".join(message.text.split())  # control plane 은 개행을 받지 않는다
         reply: str | None
-        if message.user != prompt.user:
-            # 남의 등급을 이 사람 이름으로 남기지 않는다
-            log.info("channel rating comment from another user")
-            reply = COMMENT_NOT_YOURS_NOTICE
-        elif not comment:
+        if not comment:
             log.warning("channel rating comment refused", error_code=ErrorCode.VAL_002)
             reply = COMMENT_REFUSED_NOTICE
         else:
-            reply = await self._record_rating(prompt, log, comment)
+            # 허용 사용자 누구나 단다 — `by` 는 평가자가 아니라 답글을 단 사람이다
+            commenter = dataclasses.replace(prompt, user=message.user)
+            reply = await self._record_rating(commenter, log, comment)
         outbound = OutboundMessage(message.chat, message.reply_to, reply or COMMENT_ACCEPTED)
         notices.append(functools.partial(self._confirm_press, outbound, log))
         return COMPLETED if reply is None else FAILED

@@ -311,11 +311,11 @@ connection permission. A binding may target a graph or agent of any group.
       `Rating recorded: up. Reply to this message to add a comment.` (or `down`), `This run does not take
       ratings.` (`NF_001`) or `Your rating may not have been recorded.` (anything else, logged with the code).
     - **Comments.** A reply to that `Rating recorded` message is stored as a comment and does not start a run. In
-      Telegram reply to the message, in Slack write in its thread. The rating is posted once more with the
-      `comment` (line breaks and repeated spaces become one space). Several replies are all kept. Answers:
+      Telegram reply to the message, in Slack write in its thread. Anyone in `users.allow` may comment, not only
+      the person who rated. The same rating is posted once more with the `comment` (line breaks and repeated spaces
+      become one space), and `by` is the person who replied. Several replies are all kept. Answers:
       `Comment recorded.`; `Your comment was not recorded: it must be at most 1000 characters without control
-      characters.` (also for a blank one); `Only the person who gave this rating can comment on it.` for another
-      allowed user (nothing is stored); `This run does not take ratings.`; `Your comment may not have been recorded.`.
+      characters.` (also for a blank one); `This run does not take ratings.`; `Your comment may not have been recorded.`.
       The comment text is never logged, only its length (`text_chars`). A reply to any other message, the result
       included, is an ordinary message.
     - If the gateway's store cannot be read when a press or a reply arrives, the message stays `pending` (ERROR
@@ -642,6 +642,8 @@ is disabled for the app, startup fails with `CFG_002`.
     binding declares `run_failed`, otherwise nothing.
   - A comment is stored as one more rating with the same value, so a count of ratings includes the ones that carry a
     comment (`comment_chars` above 0). Pressing several times stores every press.
+  - A comment on someone else's rating is stored with that rating's value under the name of the person who replied, even
+    if they never rated, so the counts of `up` and `down` can grow without another press.
   - A reply to a `Rating recorded` message starts a new request when the gateway has not recorded that message: it
     died right after sending it, could not write the record (WARN `channel rating prompt not recorded`), does not know
     whether the send worked (a timeout, say, WARN `channel button reply failed` — the message may still be visible), or the
