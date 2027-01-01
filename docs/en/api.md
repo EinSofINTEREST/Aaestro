@@ -3385,10 +3385,12 @@ applies the budget of the `caller → callee` connection in the caller's graph a
   so a new deployment cannot be given a port a surviving container still holds; a `lost` deployment
   keeps them until its containers are actually removed (a recorded port already held by another
   replica makes the deployment `lost`). The containers of a deployment that is not picked up — one
-  interrupted while `starting`, or one that is `lost`, whether it already was or this reattach marked it — keep
-  running. They are found by agent label and kept only when their
-  `aaestro.deployment` label names that deployment. They count toward the host and group quota and the
-  deployer's limits until they are removed, their A2A port
+  interrupted while `starting`, or one that is `lost`, whether it already was or this reattach marked it — are left
+  in place. They are found by agent label and kept only when their
+  `aaestro.deployment` label names that deployment. The ones running at the reattach count toward the host and group quota and the
+  deployer's limits until they are removed; an exited one holds no share, so after a host restart the `lost` deployments'
+  exited agents do not block a redeploy. The state is read once, and one that cannot be read counts as running (WARN
+  `left agent container state unreadable; counted as running`). Running or not, their A2A port
   (label `aaestro.a2a_port`) is reserved, and the next stop of the agent (a teardown) or the next
   start of that replica removes them. Counting is all: they get no traffic, no health monitoring and no
   identity back. Each counts as the larger of its declared and actual limits. If the limits cannot be read it counts by its

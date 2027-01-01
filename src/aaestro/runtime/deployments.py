@@ -1895,7 +1895,9 @@ class DeploymentManager:
                 try:
                     await self._reattach_record(record, touched, held, limits_unread)
                     # 선예약을 놓기 전에 — 놓은 뒤면 그 사이의 기동이 떠 있는 레플리카를 빼고 센다
-                    left = await self._unattached(record)
+                    last = touched[-1] if touched else record
+                    known = last if last.deployment_id == record.deployment_id else record
+                    left = await self._unattached(known)
                     if left is not None:
                         await self._keep_leftovers(*left)
                 finally:
@@ -2069,28 +2071,58 @@ class DeploymentManager:
         """재부착이 붙이지 않은 배포 (STARTING · LOST) 의 지금 기록과 에이전트 선언 — 아니면 None.
 
         처음부터 그 상태였든 이번 재부착이 LOST 로 닫았든 같다 — 컨테이너가 떠 있을 수 있어
-        해체까지 quota 에 센다 (#1282).
+        해체까지 quota 에 센다 (#1282). ``record`` 는 이 재부착이 아는 마지막 기록이다 — 다시 읽지
+        못하면 그것으로 진행한다.
         """
+        stored: DeploymentRecord | None
         try:
             stored = await _settle(self.store.get, record.deployment_id)
         except Exception as err:  # noqa: BLE001 — 다른 배포의 재부착은 계속한다; 로그로 드러낸다
             self._bind_log(record).warning(
-                "deployment not checked for leftover containers",
+                "deployment record not re-read; leftover containers counted by the known one",
                 error_code=_code(err),
                 error=type(err).__name__,
             )
-            return None
+            stored = record
         if stored is None or stored.status not in (
             DeploymentStatus.STARTING,
             DeploymentStatus.LOST,
         ):
             return None
         if stored.unreadable:
-            # 이름이 손상됐을 수 있다 — 해체와 같이 라벨로 채운다. 실패는 그쪽이 WARN 을 남긴다
-            with contextlib.suppress(AaestroError):
-                labeled = await self._labeled_names(stored.deployment_id)
-                stored = replace(stored, declared=(*stored.declared, *sorted(labeled)))
+            # 이름이 손상됐을 수 있다 — 해체와 같이 라벨로 채운다
+            labeled = await self._readable_names(stored.deployment_id)
+            stored = replace(stored, declared=(*stored.declared, *sorted(labeled)))
         return stored, await asyncio.to_thread(self._restore_declarations, stored)
+
+    async def _readable_names(self, deployment_id: str) -> set[str]:
+        """이 배포의 라벨을 단 컨테이너 중 읽히는 것의 에이전트 — 못 읽은 것은 WARN 하고 건너뛴다.
+
+        `_labeled_names` 는 하나라도 못 읽으면 올린다 — 해체는 모르는 채 끝내면 안 되지만, 세는
+        것은 읽히는 만큼이 낫다.
+        """
+        client = self.launcher.engine.client
+        names: set[str] = set()
+        try:
+            found = await asyncio.to_thread(client.labeled, {DEPLOYMENT_LABEL: deployment_id})
+        except Exception as err:  # noqa: BLE001 — 재부착은 계속한다; 로그로 드러낸다
+            log.warning(
+                "leftover containers could not be listed",
+                deployment_id=deployment_id,
+                error=type(err).__name__,
+            )
+            return names
+        for container_id in found:
+            try:
+                names.add((await asyncio.to_thread(client.labels_of, container_id))[AGENT_LABEL])
+            except Exception as err:  # noqa: BLE001 — 이 컨테이너만 모른다; 로그로 드러낸다
+                log.warning(
+                    "leftover container agent unknown; label not read",
+                    deployment_id=deployment_id,
+                    container_id=container_id[:12],
+                    error=type(err).__name__,
+                )
+        return names
 
     async def _restore_left_sidecars(
         self, record: DeploymentRecord, declarations: Mapping[str, AgentManifest | None]

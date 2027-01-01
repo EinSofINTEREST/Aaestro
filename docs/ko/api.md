@@ -3030,9 +3030,11 @@ control plane 만 안다). control plane 이 호출자 신원의 그래프에서
   재부착은 기록된 A2A 포트도 할당기에 잡아 둔다 — 살아남은 컨테이너가 쥔 포트를 새 배포가 받지 못하고,
   `lost` 배포는 컨테이너가 실제로 제거될 때까지 쥔다 (기록된 포트를 다른 레플리카가 이미 쥐고
   있으면 그 배포는 `lost` 다). 다시 붙지 않은 배포 — `starting` 에서 끊겼거나, 처음부터든 이번
-  재부착이 닫았든 `lost` 인 것 — 의 컨테이너는 계속 떠 있다. 에이전트 라벨로
-  찾아 `aaestro.deployment` 라벨이 그 배포를 가리키는 것만 넘겨받는다. 넘겨받은 컨테이너는 지워질 때까지 호스트 · 그룹
-  quota 와 그 deployer 의 상한에 세고, A2A 포트 (라벨 `aaestro.a2a_port`) 를 할당기에 잡고, 그 에이전트의 다음 정지
+  재부착이 닫았든 `lost` 인 것 — 의 컨테이너는 그대로 남는다. 에이전트 라벨로
+  찾아 `aaestro.deployment` 라벨이 그 배포를 가리키는 것만 넘겨받는다. 재부착 때 실행 중인 것은 지워질 때까지 호스트 · 그룹
+  quota 와 그 deployer 의 상한에 센다. 종료된 것은 몫이 없어, 호스트가 재시작한 뒤 `lost` 배포의 종료된 에이전트가
+  재배포를 막지 않는다. 상태는 한 번만 읽고, 읽지 못하면 실행 중으로 센다 (WARN
+  `left agent container state unreadable; counted as running`). 실행 중이든 아니든 A2A 포트 (라벨 `aaestro.a2a_port`) 를 할당기에 잡고, 그 에이전트의 다음 정지
   (해체) 나 그 레플리카의 다음 기동이 지운다. 세기만 한다 — 요청을 보내지도 health 를 감시하지도 않고 신원도 되살리지
   않는다. 몫은 선언과 실제 한도 중 큰 쪽이다. 한도를 읽지 못하면 선언으로 세고 (WARN
   `left agent container limits unreadable`, `counted_by`), 매니페스트를 읽지 못하면 실제 한도로 호스트 합계와 deployer

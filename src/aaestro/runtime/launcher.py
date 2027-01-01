@@ -133,6 +133,8 @@ class _Orphan:
     """이 자리가 쥔 포트 — 컨테이너가 지워질 때, 그 자리를 쥔 다른 것이 없으면 놓는다 (#676)."""
     held: tuple[float, int] | None = None
     """재부착 때 읽은 실제 (CPU 코어, 메모리 바이트) 한도 — 선언보다 큰 만큼 더 센다 (#649)."""
+    exited: bool = False
+    """재부착 때 실행 중이 아니었다 — 자원을 쥐지 않으니 세지 않고 해체까지 추적만 한다 (#1282)."""
 
 
 @dataclass(frozen=True)
@@ -681,16 +683,31 @@ class AgentLauncher:
         지운다. ``a2a_port`` 는 호출자가 이미 예약한 것이고 지워질 때 놓는다.
 
         실제 한도를 읽어 선언보다 크면 그만큼 더 센다 (#649). 읽지 못하면 선언으로 세고, 선언도
-        없으면 몫 없이 추적만 한다 (WARN) — `restore_sidecars` 와 같은 결이다 (#1282).
+        없으면 몫 없이 추적만 한다 (WARN) — `restore_sidecars` 와 같은 결이다 (#1282). 종료된
+        컨테이너는 세지 않고 추적만 하며, 상태를 읽지 못하면 센다.
+
+        같은 레플리카의 선예약 (`prereserve`) 은 여기서 놓는다 — 몫을 세기 시작하는 그 순간이라
+        두 번 세지도, 빠뜨리지도 않는다.
         """
         manifests = () if manifest is None else (manifest,)
         orphan = _Orphan(handle, deployment, replica, manifests, a2a_port)
         # 한도를 기다리기 전에 올린다 — 그 사이 해체가 지우면 기록이 빠지고, 되살리지 않는다
         self._orphans[handle.container_id] = orphan
-        held = await self._held_by(
-            handle.container_id, handle.agent, handle.image, deployment, report=False
+        if manifests:
+            self.release_launch(handle.agent, deployment=deployment, replica=replica)
+        exited = await self._exited(handle.container_id)
+        held = (
+            None
+            if exited
+            else await self._held_by(
+                handle.container_id, handle.agent, handle.image, deployment, report=False
+            )
         )
-        if held is None:
+        if handle.container_id in self._orphans:
+            self._orphans[handle.container_id] = replace(orphan, held=held, exited=exited)
+        if not manifests:  # 선언을 모르는 고아는 한도를 읽은 지금부터 세어진다
+            self.release_launch(handle.agent, deployment=deployment, replica=replica)
+        if held is None and not exited:
             log.warning(
                 "left agent container limits unreadable",
                 deployment_id=deployment,
@@ -699,8 +716,6 @@ class AgentLauncher:
                 image=handle.image,
                 counted_by="nothing" if manifest is None else "declaration",
             )
-        elif handle.container_id in self._orphans:
-            self._orphans[handle.container_id] = replace(orphan, held=held)
         log.warning(
             "agent container left by an interrupted or lost deployment; kept for removal",
             deployment_id=deployment,
@@ -708,6 +723,19 @@ class AgentLauncher:
             container_id=handle.short_id,
             image=handle.image,
         )
+
+    async def _exited(self, container_id: str) -> bool:
+        """종료된 컨테이너인가 — 상태를 읽지 못하면 False (과소 계산보다 세는 쪽이 안전하다)."""
+        try:
+            state = await asyncio.to_thread(self.engine.client.inspect, container_id)
+        except Exception as err:  # noqa: BLE001 — 세는 쪽으로 닫는다; 로그로 드러낸다
+            log.warning(
+                "left agent container state unreadable; counted as running",
+                container_id=container_id[:12],
+                error=type(err).__name__,
+            )
+            return False
+        return state.get("Running") is False
 
     def orphan_removed(self, container_id: str, *, release_port: bool = True) -> None:
         """넘겨받은 컨테이너가 지워졌다 — 자리를 풀고 재부착이 예약한 포트를 놓는다.
@@ -848,8 +876,8 @@ class AgentLauncher:
         for dep, helds in self._settling.values():
             slots.setdefault((dep, helds[0].name), []).append(helds)
         for orphan in self._orphans.values():
-            if not orphan.manifests:
-                continue  # 선언이 없어 자리로 셀 수 없다 — 아래에서 실제 한도로 센다
+            if orphan.exited or not orphan.manifests:
+                continue  # 선언이 없으면 자리로 셀 수 없다 — 아래에서 실제 한도로 센다
             owner = (orphan.deployment, orphan.handle.agent)
             slots.setdefault(owner, []).append(list(orphan.manifests))
             if orphan.held is not None:

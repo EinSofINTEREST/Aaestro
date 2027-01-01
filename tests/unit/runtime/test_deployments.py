@@ -3348,6 +3348,42 @@ async def test_reattach_keeps_the_leftovers_of_a_deployment_without_replicas(
     launcher.admit(beta, deployment="dep-cut")
 
 
+@pytest.mark.parametrize(
+    ("declared", "labeled", "warned"),
+    [
+        pytest.param(False, True, False, id="manifest-unreadable"),
+        pytest.param(False, False, True, id="manifest-and-label-unknown"),
+        pytest.param(True, False, False, id="a2a-off"),
+    ],
+)
+async def test_a_leftover_port_is_reserved_by_its_label_when_the_manifest_is_unreadable(
+    workspace, docker, healthy, declared, labeled, warned
+):
+    """선언을 몰라도 라벨의 포트는 잡는다 — 라벨도 없을 때만 모른다고 알린다 (#1282)."""
+    wired_workspace(workspace)
+    store = InMemoryDeploymentStore()
+    interrupted(store, DeploymentStatus.LOST)
+    mine = plant(docker, workspace, ALPHA, deployment="dep-cut", a2a_port=9105 if labeled else None)
+    manifest = workspace / "agents" / ALPHA / "manifest.yaml"
+    if declared:
+        write(manifest, agent_doc(ALPHA))  # A2A 를 켜지 않은 선언
+    else:
+        manifest.unlink()
+    manager = wired_manager(workspace, docker, store)
+    ports = manager.launcher.ports
+    assert ports is not None
+
+    with structlog.testing.capture_logs() as logs:
+        await manager.reattach()
+
+    assert ports.assigned == ({f"dep-cut/{ALPHA}/0": 9105} if labeled else {})
+    unknown = [e for e in logs if e["event"].startswith("a2a port of a leftover container")]
+    assert bool(unknown) is warned
+    assert (await manager.teardown("dep-cut")).status == DeploymentStatus.STOPPED
+    assert mine in docker.removed
+    assert ports.assigned == {}
+
+
 async def test_the_next_start_of_the_replica_removes_a_kept_leftover(workspace, docker, healthy):
     """같은 자리의 다음 기동이 남은 컨테이너를 지운다 — 그 자리의 포트 예약은 놓지 않는다 (#676)."""
     wired_workspace(workspace)
