@@ -353,12 +353,16 @@ async def test_a_driver_that_raises_leaves_a_failed_record(parts):
     runs = service_for(parts, deployed(mission.metadata.name))
 
     async def broken(topology, initial_state, *, run_id=None, announced=False, lease_until=0.0):
+        await submitter.gate.wait()
         raise RuntimeError("driver exploded")
 
     submitter.submit = broken  # type: ignore[method-assign]
     await runs.submit("dep-1", {}, run_id="boom")
-    with pytest.raises(RuntimeError):
-        await asyncio.gather(*runs.drivers.values())
+    # 끝난 구동기는 스스로 drivers 에서 빠진다 — 게이트로 붙잡아 둔 동안 집는다 (#1284)
+    driver = runs.drivers["boom"]
+    submitter.gate.set()
+    with pytest.raises(RuntimeError, match="driver exploded"):
+        await driver
 
     assert store.get("boom").status == "failed"
     assert runs.result_of("boom") is None

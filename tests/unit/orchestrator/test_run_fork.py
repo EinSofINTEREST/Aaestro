@@ -541,11 +541,20 @@ async def test_the_fork_route_starts_a_new_run(served_runs):
     runs, runtime, api = served_runs
     checkpoint = await checkpoint_before(runs, "researcher")
     runtime.invoked.clear()
+    # 구동을 붙잡아야 응답의 running 이 스케줄 순서에 기대지 않는다 (#1284)
+    release, invoke = asyncio.Event(), runtime.invoke
+
+    async def held(node, task):
+        await release.wait()
+        return await invoke(node, task)
+
+    runtime.invoke = held  # type: ignore[method-assign]
 
     response = await api.post(
         "/v1/runs/src/fork",
         json={"checkpoint": checkpoint, "state_patch": {"plan": "p2"}, "run_id": "fork-1"},
     )
+    release.set()
     await settle(runs)
 
     assert response.status_code == 202

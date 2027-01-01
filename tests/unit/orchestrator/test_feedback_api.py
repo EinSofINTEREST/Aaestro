@@ -647,7 +647,8 @@ async def test_late_capture_of_a_failed_attempt_does_not_overwrite_the_resumed_o
     await reached(held, old)
 
     await runs.resume(run_id)
-    await runs.drivers[run_id]
+    # 재개 구동기는 이미 끝나 빠졌을 수 있다. 붙잡힌 옛 태스크는 재개에 밀려 drivers 에 없다
+    await settle(runs)
     assert runs.store.get(run_id).status == "completed"
     release.set()
     await old

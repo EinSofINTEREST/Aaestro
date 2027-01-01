@@ -377,11 +377,19 @@ async def test_two_approvals_racing_for_one_slot_leave_the_loser_waiting(tmp_pat
     await settle(runs)
     first_gate = runs.store.get(first).gate.gate_id
     second_gate = runs.store.get(second).gate.gate_id
+    release, resume = asyncio.Event(), runs.submitter.resume
+
+    async def held(*args: Any, **kwargs: Any) -> Any:
+        await release.wait()
+        return await resume(*args, **kwargs)
+
+    runs.submitter.resume = held  # type: ignore[method-assign]
 
     await runs.decide(first, first_gate, "approve", by="alice")
     # 첫 재개 드라이버가 슬롯을 잡기 전 — 결정이 잡은 예약이 슬롯을 지킨다
     with pytest.raises(AaestroError) as caught:
         await runs.decide(second, second_gate, "approve", by="alice")
+    release.set()
     await settle(runs)
 
     assert caught.value.code == ErrorCode.GRAPH_001
@@ -446,13 +454,19 @@ async def test_a_resume_that_fails_before_its_run_starts_releases_its_slot(tmp_p
     runs, _, run_id = await parked(tmp_path, max_runs=1)
     gate_id = runs.store.get(run_id).gate.gate_id
 
+    release = asyncio.Event()
+
     async def broken(*_: Any, **__: Any) -> Any:
+        await release.wait()
         raise AaestroError(category=ErrorCategory.STORAGE, code=ErrorCode.STOR_002, message="x")
 
     monkeypatch.setattr(runs.submitter, "resume", broken)
     await runs.decide(run_id, gate_id, "approve", by="alice")
+    # 끝난 구동기는 스스로 drivers 에서 빠진다 — 게이트로 붙잡아 둔 동안 집는다 (#1284)
+    driver = runs.drivers[run_id]
+    release.set()
     with pytest.raises(AaestroError):
-        await settle(runs)
+        await driver
 
     assert runs.submitter.manager.active(runs.catalog.topology.spec.mode) == 0
 
