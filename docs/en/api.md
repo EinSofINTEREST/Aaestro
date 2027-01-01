@@ -1050,9 +1050,11 @@ whether the deployment was already `lost` or this reattach marked it `lost`; a r
 names takes them from its graph. A leftover sidecar whose limit cannot be read counts by its declared
 share (with a warning). An agent whose manifest cannot be read counts by its sidecars' limits, toward
 the host total only (with a warning); if neither can be read, that sidecar is not counted. A sidecar
-with no deployment label (before #476) or whose label cannot be read is not counted (a warning is
-logged). A replica left behind counts without its declared sidecars — only sidecars actually found count, so one already
-removed holds nothing. If the sidecar list or a label cannot be read, a running replica keeps its declared sidecar share.
+with no deployment label (before #476) is skipped without a log line. As long as one sidecar of the agent is
+left, the whole declared sidecar share counts (or the actual limits, if larger), including sidecars already removed; the
+share is zero only when all of them are gone. If the sidecar list or a sidecar's label cannot be read, the reservation is
+not restored (with a warning, `share not restored`): while the agent's own container runs, its declared sidecar share
+counts instead; if that container has exited or the manifest cannot be read either, the unread sidecars are not counted.
 A sidecar from before
 deployment ids (`aaestro-<agent>--mcp-<server>`, before #476 names) is removed, with its network, only if its label
 names this deployment, or it has no label and this deployment is the only live one that declares the

@@ -18,7 +18,15 @@ from aaestro.orchestrator.accounts import SqliteAccountStore
 from aaestro.runtime.launcher import NANO_CPUS_PER_CORE
 from tests.unit.orchestrator.test_corrupt_rows_at_startup import BAD_TEXT, MARKER, World
 from tests.unit.orchestrator.test_corrupt_rows_at_startup import world as world  # noqa: F401
-from tests.unit.runtime.test_deployments import ALPHA, BETA, PAIR, SECOND, graph_doc, write
+from tests.unit.runtime.test_deployments import (
+    ALPHA,
+    BETA,
+    PAIR,
+    SECOND,
+    graph_doc,
+    with_sidecar,
+    write,
+)
 from tests.unit.runtime.test_deployments import docker as docker  # noqa: F401
 from tests.unit.runtime.test_deployments import healthy as healthy  # noqa: F401
 from tests.unit.runtime.test_deployments import workspace as workspace  # noqa: F401
@@ -454,6 +462,56 @@ async def test_sidecars_that_cannot_be_identified_are_counted_by_the_declaration
 
     assert [e for e in logs if e["event"].startswith("left mcp sidecar")]
     assert least_host(manager) == 6.0
+
+
+def unlisted(
+    world: World, monkeypatch: pytest.MonkeyPatch, manager: DeploymentManager, key: tuple[str, str]
+) -> list[tuple[str, str]]:
+    """``key`` (배포, 에이전트) 의 사이드카 목록 조회만 실패한다 — 복원한 순서를 돌려준다."""
+    restore, labeled = manager.launcher.restore_sidecars, world.docker.labeled
+    order: list[tuple[str, str]] = []
+
+    def listing(labels: dict[str, str]) -> Any:
+        if "aaestro.role" in labels and order and order[-1] == key:
+            raise RuntimeError("daemon hiccup")
+        return labeled(labels)
+
+    async def restoring(deployment: str, agent: str, manifest: Any) -> None:
+        order.append((deployment, agent))
+        await restore(deployment, agent, manifest)
+
+    monkeypatch.setattr(world.docker, "labeled", listing)
+    monkeypatch.setattr(manager.launcher, "restore_sidecars", restoring)
+    return order
+
+
+async def test_sidecars_found_for_one_deployment_say_nothing_about_another(world, monkeypatch):
+    """같은 에이전트의 앞선 배포는 사이드카를 찾지 못했다 — 뒤 배포가 찾아도 선언 몫을 지킨다."""
+    world.spoil("status", "lost")
+    world.spoil("status", "lost", "operator")
+    manager = world.manager()
+    first, second = (world.ids["alice"], ALPHA), (world.ids["operator"], ALPHA)
+    order = unlisted(world, monkeypatch, manager, first)
+    await manager.reattach()
+
+    assert order == [first, second]
+    assert least_host(manager) == 6.0
+
+
+async def test_sidecars_found_for_one_agent_say_nothing_about_another(world, monkeypatch):
+    """한 배포의 다른 에이전트 — 사이드카를 찾지 못한 쪽의 선언 몫은 그대로다."""
+    write(world.workspace / "graphs" / f"{PAIR}.yaml", graph_doc(PAIR, [ALPHA, BETA]))
+    with_sidecar(world.workspace, BETA)
+    first = world.manager()
+    pair = world.ids["pair"] = (await first.deploy(PAIR)).deployment_id
+    world.spoil("status", "lost", "pair")
+    manager = world.manager()
+    order = unlisted(world, monkeypatch, manager, (pair, BETA))
+    await manager.reattach()
+
+    assert set(order) == {(pair, ALPHA), (pair, BETA)}
+    assert least_host(manager) == 12.0
+    await first.launcher.stop_all()
 
 
 async def test_a_running_sidecar_is_counted_while_it_is_looked_up(world, monkeypatch):

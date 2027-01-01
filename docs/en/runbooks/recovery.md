@@ -205,8 +205,9 @@ refused with `RT_006`, tear the `lost` ones down first.
 5. Quota: a sidecar that is left behind keeps counting toward the host and group quota while the
    deployment is `lost`, until a teardown removes it. After a control plane restart the reattach counts it
    again. Not counted: a sidecar without the deployment label (from before #476, skipped without a log line),
-   one whose labels (or the sidecar list) cannot be read, and one whose limits and manifest are both unreadable (these two leave a warning in the log). Free the quota by
-   removing the sidecar with the steps above.
+   one whose labels (or the sidecar list) cannot be read while the agent's own container has exited (if it runs, its
+   declared sidecar share counts instead), and one whose limits and manifest are both unreadable (these two leave a
+   warning in the log). Free the quota by removing the sidecar with the steps above.
 
 ## Backup and Restore
 

@@ -1892,8 +1892,9 @@ class AgentLauncher:
         사이드카는 선언 몫으로만 들고, 선언도 없으면 세지 못한다. 이미 예약 · 넘겨받은 몫이 있으면
         건드리지 않는다. 남은 사이드카가 없으면 잡지 않는다. 재부착이 요청을 받기 전에 끝나므로 같은
         프로세스의 해체와 겹치지 않는다는 전제다.
-        shortcut: 배포 라벨이 없는 옛 사이드카 (#476 이전) 와 라벨 · 목록을 읽지 못한 사이드카는
-        세지 않는다 (WARN), 그런 배포가 남는 동안만의 과소 계산이다.
+        shortcut: 배포 라벨이 없는 옛 사이드카 (#476 이전) 는 세지 않는다 (로그 없음). 라벨 · 목록을
+        읽지 못한 것 (WARN) 은 되살리지 않는다 — 에이전트가 실행 중이면 그 선언 몫이 대신 세고,
+        종료됐거나 선언도 읽지 못했을 때만 과소 계산이다. 그런 배포가 남는 동안만이다.
         """
         key = (deployment, agent)
         if key in self.sidecars_reserved or key in self.sidecars_held:
@@ -1905,7 +1906,7 @@ class AgentLauncher:
             )
         except Exception as err:  # noqa: BLE001 — 재부착은 계속한다; 세지 못한 것은 로그로 드러낸다
             log.warning(
-                "left mcp sidecars could not be listed; not counted",
+                "left mcp sidecars could not be listed; share not restored",
                 deployment_id=deployment,
                 agent=agent,
                 error=type(err).__name__,
@@ -1929,7 +1930,7 @@ class AgentLauncher:
             total = total.plus(ResourceTotals(cpu_cores=held[0], memory_bytes=held[1]))
         if unlabeled:
             log.warning(
-                "left mcp sidecar labels unreadable; not counted",
+                "left mcp sidecar labels unreadable; share not restored",
                 deployment_id=deployment,
                 agent=agent,
             )
@@ -1952,7 +1953,8 @@ class AgentLauncher:
     def _count_orphans_alone(self, deployment: str, agent: str) -> None:
         """남은 사이드카를 다 찾았다 — 남은 레플리카의 선언에서 사이드카를 뺀다 (#1282).
 
-        이제 사이드카 몫은 찾은 것의 예약만 센다. 그 전에는 선언 몫을 그대로 둔다 — 찾는 동안이나
+        이제 사이드카 몫은 예약만 센다 — 하나라도 남았으면 선언 전체와 실제 합 중 큰 쪽이고
+        (`reserve_sidecars`), 모두 지워졌으면 없다. 그 전에는 선언 몫을 그대로 둔다 — 찾는 동안이나
         찾지 못했을 때 떠 있는 사이드카를 빠뜨리지 않게.
         """
         for container_id, orphan in self._orphans.items():
