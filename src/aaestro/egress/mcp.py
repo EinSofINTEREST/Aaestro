@@ -495,12 +495,15 @@ class McpTermination:
                         resource=ResourceKind.MCP_TOOL.value, target=server)  # fmt: skip
             return _http_error(refusal(404, ErrorCode.NF_001, "unknown mcp session"))
         try:
+            # 해석 · Host · SNI 가 같은 ASCII 이름을 쓴다 — Host 는 비ASCII 를 싣지 못한다 (#1249)
+            parts = parts._replace(netloc=httpx.URL(upstream.url).netloc.decode("ascii"))
             address = await self._address(parts, upstream.target)
-        except (OSError, TimeoutError) as err:
-            # 해석 실패는 주소 거절이 아니라 일시 장애일 수 있다 — CONNECT 와 같이 재시도하게
+        except (OSError, TimeoutError, httpx.InvalidURL, UnicodeError) as err:
+            # 해석 실패는 주소 거절이 아니라 일시 장애일 수 있다 — CONNECT 와 같이 재시도하게.
+            # 뒤의 둘은 인코딩할 수 없는 호스트 이름이다 (#1249) — 선언은 요청마다 읽는다
             log.warning("mcp upstream did not resolve", agent=agent,
                         resource=ResourceKind.EGRESS.value, target=upstream.target,
-                        error_code="NET_001", exc_info=err)  # fmt: skip
+                        error_code="NET_001", **failure_fields(err))  # fmt: skip
             return _http_error(refusal(502, ErrorCode.NET_001, "remote mcp server did not resolve"))
         if address is None and parts.scheme == "http":
             log.error("mcp plaintext to a public address refused", agent=agent,
@@ -572,7 +575,7 @@ class McpTermination:
     async def _address(self, parts: Any, target: str) -> str | None:
         """연결할 주소 — 확인한 주소로 붙어 판정과 연결 사이에 이름이 바뀌지 못하게 한다.
 
-        맞는 주소가 없으면 None, 해석 실패 (OSError · TimeoutError) 는 올린다.
+        맞는 주소가 없으면 None, 해석 실패 (OSError · TimeoutError · UnicodeError) 는 올린다.
         """
         port = parts.port or (443 if parts.scheme == "https" else 80)
         addresses = await asyncio.wait_for(self.resolver(parts.hostname, port), 10.0)

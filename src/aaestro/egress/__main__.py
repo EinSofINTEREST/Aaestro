@@ -16,12 +16,14 @@ from collections.abc import Awaitable, Collection, Iterable, Mapping
 from typing import Any
 from urllib.parse import urlsplit
 
+import httpx
 import structlog
 import uvicorn
 
 from aaestro.access.baselines import url_target
 from aaestro.config import REPO_ROOT_ENV
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, raise_detached
+from aaestro.core.manifest import split_url
 from aaestro.core.startup import startup_guard
 from aaestro.observability.logging import LOG_FORMAT_ENV, LOG_LEVEL_ENV
 from aaestro.observability.metrics import (
@@ -72,6 +74,8 @@ REGISTRY_ROOT_ENV_PREFIX = "AAESTRO_REGISTRY_ROOT_"
 읽지 않으므로 (비밀을 쥔 컴포넌트라 입력을 줄인다) 배포가 이 env 로 같은 루트를 실어 준다."""
 """원격 MCP 서버에 붙여도 되는 자격 이름 — 쉼표로. 선언의 ``auth.token_env`` 가 이 목록에 있을 때만
 그 값을 보낸다 (모델 키 같은 다른 비밀을 선언으로 끌어내지 못하게)."""
+
+UNENCODABLE_HOST = "has a host name that cannot be encoded for resolution — check its labels"
 
 DEFAULT_CONNECT_PORT = 8080
 DEFAULT_PROVIDER_PORT = 8081
@@ -243,6 +247,9 @@ def _decision_providers(
         keys = decision_keys(environ, name)
         if not keys:
             raise _config("decision provider has no key", [DECISION_PROVIDERS_ENV, key_env])
+        if not _host_is_encodable(provider.base_url):
+            raise _config(f"decision provider {name} base_url {UNENCODABLE_HOST}",
+                          [DECISION_PROVIDERS_ENV])  # fmt: skip
         plaintext = urlsplit(provider.base_url).scheme == "http"
         if plaintext and not plaintext_allowed(
             provider.allow_plaintext, url_target(provider.base_url), private
@@ -357,7 +364,9 @@ def _key(environ: Mapping[str, str], setting: str) -> str:
 
 def _upstream(raw: str, setting: str, environ: Mapping[str, str], private: frozenset[str]) -> str:
     """provider upstream — 프록시가 여기에 API 키를 실어 보내므로 평문 전송을 기본으로 막는다."""
-    parts = urlsplit(raw)
+    parts = split_url(raw)
+    if parts is None:  # NFKC 로 풀면 구분자가 되는 글자 · 깨진 대괄호 — 예외가 값을 싣는다
+        raise _config("provider upstream is not a valid URL", [setting])
     try:
         port = parts.port
     except ValueError as err:
@@ -377,6 +386,8 @@ def _upstream(raw: str, setting: str, environ: Mapping[str, str], private: froze
             "fragment",
             [setting],
         )
+    if not _host_is_encodable(raw):
+        raise _config(f"provider upstream {UNENCODABLE_HOST}", [setting])
     allowed = plaintext_allowed(
         environ.get(PLAINTEXT_UPSTREAM_ENV, "").lower() == "true", url_target(raw), private
     )
@@ -387,6 +398,16 @@ def _upstream(raw: str, setting: str, environ: Mapping[str, str], private: froze
             [setting, PLAINTEXT_UPSTREAM_ENV, PRIVATE_DESTINATIONS_ENV],
         )
     return raw
+
+
+def _host_is_encodable(url: str) -> bool:
+    """요청 때와 같은 판정 — httpx 가 ASCII 로 바꾼 이름을 해석기가 다시 인코딩한다 (#1249)."""
+    from aaestro.egress.connect import is_encodable
+
+    try:
+        return is_encodable(httpx.URL(url).raw_host.decode("ascii"))
+    except httpx.InvalidURL:
+        return False
 
 
 def plaintext_allowed(switch: bool, target: str | None, private: Collection[str]) -> bool:

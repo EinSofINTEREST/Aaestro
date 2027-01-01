@@ -451,7 +451,10 @@ async def _pinned_base(base_url: str, resolver: Resolver, headers: dict[str, str
     if parts.scheme != "http" or not parts.hostname:
         return base_url.rstrip("/")
     port = parts.port or 80
-    addresses = await asyncio.wait_for(resolver(parts.hostname, port), RESOLVE_TIMEOUT_S)
+    # 해석 · Host 가 같은 ASCII 이름을 쓴다 — Host 는 비ASCII 를 싣지 못한다. 인코딩할 수 없는
+    # 이름은 기동이 거절한다 (#1249)
+    parts = parts._replace(netloc=httpx.URL(base_url).netloc.decode("ascii"))
+    addresses = await asyncio.wait_for(resolver(str(parts.hostname), port), RESOLVE_TIMEOUT_S)
     private = [address for address in addresses if not is_public(address)]
     if not private:
         return None

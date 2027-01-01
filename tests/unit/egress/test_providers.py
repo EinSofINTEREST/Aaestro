@@ -210,7 +210,9 @@ async def test_counting_tokens_and_listing_models_are_model_api_calls():
     assert (counted.status_code, listed.status_code) == (200, 200)
 
 
-def plaintext_app(provider: Provider, addresses: list[str]):
+def plaintext_app(
+    provider: Provider, addresses: list[str], base_url: str = "http://fake-provider:8000"
+):
     registry = Registry()
     registry.allowed.add("anthropic")
 
@@ -221,7 +223,7 @@ def plaintext_app(provider: Provider, addresses: list[str]):
         registry,
         {
             "anthropic": Upstream(
-                base_url="http://fake-provider:8000",
+                base_url=base_url,
                 target="anthropic",
                 api_key=KEY,
                 endpoints=ANTHROPIC_ENDPOINTS,
@@ -244,6 +246,17 @@ async def test_a_plaintext_upstream_is_pinned_to_its_private_address():
     [sent] = provider.seen
     assert (sent.url.host, sent.url.port) == ("172.20.0.9", 8000)
     assert sent.headers["host"] == "fake-provider:8000"
+
+
+async def test_a_plaintext_non_ascii_upstream_is_sent_by_its_ascii_name():
+    """Host 는 비ASCII 를 싣지 못한다 — 기동이 받은 이름이 요청마다 500 이 되지 않게 (#1249)."""
+    provider = Provider()
+    async with plaintext_app(provider, ["172.20.0.9"], "http://한글.internal:8000") as client:
+        response = await call(client)
+
+    assert response.status_code == 200
+    [sent] = provider.seen
+    assert sent.headers["host"] == "xn--bj0bj06e.internal:8000"
 
 
 async def test_a_plaintext_upstream_that_resolves_publicly_never_gets_the_key():

@@ -26,7 +26,7 @@ from pydantic import Field
 from aaestro.access.client import DEPLOYMENT_UNREPORTED, AskOutcome, DecisionSource
 from aaestro.access.model import MAX_CREDENTIAL_CHARS, MAX_TARGET_CHARS, AskStatus
 from aaestro.catalog import Catalog
-from aaestro.egress.connect import EgressMode
+from aaestro.egress.connect import EgressMode, resolve
 from aaestro.egress.mcp import McpTermination, McpUpstreams, failure_fields
 from aaestro.egress.providers import create_provider_app
 from aaestro.egress.redact import REDACTED
@@ -1358,3 +1358,47 @@ async def test_a_remote_mcp_server_that_breaks_mid_stream_is_logged_by_its_name(
     assert interrupted["mcp_server"] == "corp"
     assert interrupted["agent"] == RESEARCHER
     assert TOKEN not in str(logs)
+
+
+@pytest.mark.parametrize(
+    ("host", "cause"),
+    [
+        ("a" * 64 + ".corp.example", "UnicodeError"),
+        ("a..b.corp.example", "UnicodeError"),
+        ("한" * 60 + ".corp.example", "InvalidURL"),
+    ],
+    ids=["long-label", "empty-label", "non-ascii"],
+)
+async def test_an_unencodable_server_host_is_a_502_without_a_traceback(tmp_path, host, cause):
+    """선언은 요청마다 읽으므로 기동이 막지 못한다 — 해석 실패와 같이 답한다 (#1249)."""
+    registry, server = Identities(), Server()
+    registry.allowed.add(host)
+    target = termination(tmp_path, registry, server, corp={"url": f"https://{host}/mcp"})
+    target.resolver = resolve  # 진짜 해석기 — DNS 에 묻기 전에 인코딩에서 멈춘다
+    with structlog.testing.capture_logs() as logs:
+        async with client_for(target) as client:
+            response = await post(client)
+
+    assert response.status_code == 502 and response.json()["error"]["code"] == "NET_001"
+    assert server.seen == []
+    (unresolved,) = [e for e in logs if e["event"] == "mcp upstream did not resolve"]
+    assert (unresolved["error_code"], unresolved["cause"]) == ("NET_001", cause)
+    assert not [e for e in logs if "exc_info" in e or e["log_level"] == "error"]
+
+
+async def test_an_encodable_non_ascii_server_host_is_sent_by_its_ascii_name(tmp_path):
+    """Host 는 비ASCII 를 싣지 못한다 — 그대로 실으면 정상 이름도 500 이었다 (#1249)."""
+    registry, server = Identities(), Server()
+    registry.allowed.add("한글.example:8443")
+    options = {"corp": {"url": "https://한글.example:8443/mcp"}}
+    target = termination(
+        tmp_path, registry, server, addresses={"xn--bj0bj06e.example": PUBLIC}, **options
+    )
+    async with client_for(target) as client:
+        response = await post(client)
+
+    assert response.status_code == 200
+    [sent] = server.seen
+    assert sent.headers["host"] == "xn--bj0bj06e.example:8443"
+    assert sent.extensions["sni_hostname"] == "xn--bj0bj06e.example"
+    assert (sent.url.host, sent.url.port) == (PUBLIC, 8443)

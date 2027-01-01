@@ -3033,7 +3033,11 @@ The proxy process takes:
 
 Responses: a denied destination is `403` (`ACC_001`); no decision while the registry is unreachable
 and nothing is cached is `503` (`ACC_002`); a malformed CONNECT authority or destination (`400`, `VAL_002`, without asking the registry) is refused before the identity is checked; a missing or unknown identity is `407` on CONNECT and
-`401` on the provider listener. A malformed setting refuses to start (`CFG_001`), and so does the proxy
+`401` on the provider listener. A host name that cannot be encoded for resolution — a label over 63
+characters, an empty label (`a..b`), characters IDNA cannot convert — counts as a malformed CONNECT
+destination. In the upstream of a model or decision provider it refuses to start (`CFG_001`, naming only
+the setting); in the declared URL of a remote MCP server, which is read per request, it is `502`
+(`NET_001`). Other non-ASCII names work and go out in their ASCII (`xn--…`) form. A malformed setting refuses to start (`CFG_001`), and so does the proxy
 when its registry feed or either listener ends — run it under a restart policy.
 
 The provider listener checks the caller before routing: a request with no identity gets the same `401`

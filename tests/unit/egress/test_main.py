@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
 import pytest
 
+from aaestro.access.baselines import url_target
 from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.egress.__main__ import settings, supervise
 from aaestro.egress.connect import EgressMode
+from tests.fixtures.error_chain import chain_text
 
 REGISTRY = {"AAESTRO_ACCESS_URL": "http://control-plane:8700", "AAESTRO_ACCESS_ENFORCER_TOKEN": "e"}
 
@@ -103,6 +106,83 @@ def test_a_malformed_provider_upstream_is_a_config_error(upstream):
         settings({**REGISTRY, "AAESTRO_EGRESS_ANTHROPIC_UPSTREAM": upstream})
 
     assert exc_info.value.code == ErrorCode.CFG_001
+
+
+def upstream_settings(where: str, url: str) -> dict[str, str]:
+    """``url`` 을 upstream 으로 선언한 env — 평문도 받게 사설로 명시한다."""
+    environ = {
+        **REGISTRY,
+        "AAESTRO_EGRESS_ALLOW_PLAINTEXT_UPSTREAM": "true",
+        "AAESTRO_EGRESS_PRIVATE_DESTINATIONS": str(url_target(url)),
+    }
+    if where == "decision":
+        jev = {"kind": "jev", "base_url": url, "locales": ["en"], "allow_plaintext": True}
+        return {
+            **environ,
+            "AAESTRO_EGRESS_DECISION_PROVIDERS": json.dumps({"jev": jev}),
+            "AAESTRO_EGRESS_DECISION_KEY_JEV": "sk-decision-key",
+        }
+    if where == "openai-compat":
+        return {
+            **environ,
+            "AAESTRO_EGRESS_OPENAI_COMPAT_UPSTREAM": url,
+            "OPENAI_COMPAT_API_KEY": "sk-compat-key",
+        }
+    return {**environ, "AAESTRO_EGRESS_ANTHROPIC_UPSTREAM": url}
+
+
+UPSTREAM_SETTING = {
+    "anthropic": "AAESTRO_EGRESS_ANTHROPIC_UPSTREAM",
+    "openai-compat": "AAESTRO_EGRESS_OPENAI_COMPAT_UPSTREAM",
+    "decision": "AAESTRO_EGRESS_DECISION_PROVIDERS",
+}
+
+
+@pytest.mark.parametrize("where", UPSTREAM_SETTING)
+@pytest.mark.parametrize("scheme", ["https", "http"])
+@pytest.mark.parametrize(
+    "host",
+    ["a" * 64 + ".example", "a..b.example", "한" * 60 + ".example", "☃.example"],
+    ids=["long-label", "empty-label", "long-non-ascii", "not-idna"],
+)
+def test_an_upstream_host_that_cannot_be_encoded_refuses_to_start(where, scheme, host):
+    """받으면 요청마다 실패한다 (#1249) — 위치만 싣고 값은 싣지 않는다."""
+    with pytest.raises(AaestroError) as exc_info:
+        settings(upstream_settings(where, f"{scheme}://{host}:8000"))
+
+    err = exc_info.value
+    assert err.code == ErrorCode.CFG_001
+    assert err.details == {"settings": [UPSTREAM_SETTING[where]]}
+    assert "host name that cannot be encoded" in err.message
+    assert ".example" not in chain_text(err)
+
+
+@pytest.mark.parametrize("where", UPSTREAM_SETTING)
+@pytest.mark.parametrize("scheme", ["https", "http"])
+@pytest.mark.parametrize(
+    "host",
+    [
+        "a" * 63 + ".example",
+        "llm.example.",
+        "fake_provider",
+        "한글.example",
+        "10.0.0.5",
+        "[fd00::5]",
+    ],
+    ids=["63-label", "end-dot", "underscore", "non-ascii", "ipv4", "ipv6"],
+)
+def test_an_encodable_upstream_host_starts(where, scheme, host):
+    settings(upstream_settings(where, f"{scheme}://{host}:8000"))
+
+
+@pytest.mark.parametrize("url", ["https://a\u2100leaked.example", "https://[leaked"])
+def test_an_unsplittable_upstream_is_a_config_error_without_its_value(url):
+    """``urlsplit`` 이 던지는 값은 ``CFG_001`` 을 지나쳐 traceback 으로 나갔다 (#1249)."""
+    with pytest.raises(AaestroError) as exc_info:
+        settings({**REGISTRY, "AAESTRO_EGRESS_ANTHROPIC_UPSTREAM": url})
+
+    assert exc_info.value.code == ErrorCode.CFG_001
+    assert "leaked" not in chain_text(exc_info.value)
 
 
 async def test_when_one_part_ends_the_others_are_cancelled():

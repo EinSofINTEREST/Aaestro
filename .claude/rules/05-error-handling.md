@@ -152,7 +152,7 @@ async def call_tool(self, name: str, args: dict[str, Any]) -> ToolResult:
 시스템 전반에서 일관된 코드를 사용한다:
 
 ```
-NET_001: Connection refused / DNS 실패 — 이그레스 프록시의 CONNECT 목적지 · 원격 MCP · 평문 provider 의 해석 실패와 CONNECT 목적지 · provider · 원격 MCP 의 연결 실패 (HTTP 502, retryable) 포함
+NET_001: Connection refused / DNS 실패 — 이그레스 프록시의 CONNECT 목적지 · 원격 MCP · 평문 provider 의 해석 실패 (원격 MCP 는 인코딩할 수 없는 호스트 이름 포함, #1249) 와 CONNECT 목적지 · provider · 원격 MCP 의 연결 실패 (HTTP 502, retryable) 포함
 NET_002: Connection timeout
 TO_001:  Task timeout (TaskConfig.timeout_s 초과)
 TO_002:  Tool timeout
@@ -272,7 +272,7 @@ VAL_002: 필드 형식 오류 / 노드 `approval` 선언 위반 (`after` 노드�
          요청 · 원격 MCP `tools/call`, 그리고 Agent Control API · Memory Service · A2A 위임 · 응답 전달 요청
          (`details.kind: too_large`, `size_bytes` · `limit`, 값 없음 — 재시도 · fallback · circuit 을 움직이지 않는다, #1243 · #1263)
          사용자의 새 선언 (키 만들기 · 되살리기) 이 선언 수 상한을 넘는 것도 이 코드다 (`details`: `kind` · `count` · `limit`, #1109)
-         이그레스 프록시가 거절한 형식이 틀린 요청 (HTTP 400) · 틀린 메서드 · CONNECT 가 아닌 요청 (405) · 너무 큰 헤더 (431) · 상한을 넘는 요청 본문 (413) 도 이 코드다
+         이그레스 프록시가 거절한 형식이 틀린 요청 (HTTP 400 — 인코딩할 수 없는 CONNECT 호스트 포함, #1249) · 틀린 메서드 · CONNECT 가 아닌 요청 (405) · 너무 큰 헤더 (431) · 상한을 넘는 요청 본문 (413) 도 이 코드다
 
 NF_001: 대상 리소스 미존재 (run, 에이전트 등). 어떤 라우트에도 맞지 않는 경로의 404 는 NF_001 이
         아니다 — 코드 없는 기본 응답 그대로다 ("그 표면이 없다", UI · CLI · runtime 이 이것으로 가른다).
@@ -293,7 +293,7 @@ STOR_003: Registry 저장소 오류 — sqlite 저장소 (권한 · 재료 · �
          저장소 전체 장애 (열 수 없음 · 잠김 · 쿼리 실패 — 기동을 막고 아무것도 `lost` 로 만들지 않는다) 를 이것으로 가른다.
          배포 기록 행의 손상은 에러가 아니라 그 배포의 `lost` 다 (배포 id 를 읽지 못하는 행만 `STOR_003`, 02 Lifecycle Rules 5, #1261)
 
-CFG_001: 설정 파싱/검증 실패 — 이그레스 프록시의 평문 http 거절 · 원격 MCP 서버의 프록시 자격 되비침 (HTTP 502) 포함
+CFG_001: 설정 파싱/검증 실패 — 이그레스 프록시의 인코딩할 수 없는 provider upstream 호스트 (기동 거절, #1249) · 평문 http 거절 · 원격 MCP 서버의 프록시 자격 되비침 (HTTP 502) 포함
 CFG_002: 그룹 정의 오류 / 스코프 해석 실패 (secrets 미해석 포함)
 
 ACC_001: 권한 판정 거부 — 이그레스 목적지·원격 MCP 도구·모델 provider·결정 provider (category: forbidden, HTTP 403).

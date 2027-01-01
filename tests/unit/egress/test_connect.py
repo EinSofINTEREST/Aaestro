@@ -435,8 +435,8 @@ async def test_an_overlong_credential_is_refused_without_asking_the_registry(sch
 @pytest.mark.parametrize(
     "host",
     [
-        "a" * (MAX_TARGET_CHARS + 1),
-        "a" * 600 + ".example.com",
+        "a." * (MAX_TARGET_CHARS // 2) + "a",  # 레이블은 짧다 — 전체 길이만 어긴다
+        "a." * 300 + "example.com",
         "a\x7fb.com",
         "a\u202eb.com",
         "a\ue000b.com",
@@ -461,7 +461,7 @@ async def test_a_malformed_target_is_refused_without_asking_the_registry(host):
 
 @pytest.mark.parametrize(
     ("authority", "why"),
-    [("a" * 508 + ":8443", "host 는 짧아도 포트를 붙인 대상이 넘친다"), (".:443", "빈 대상")],
+    [("a." * 253 + "aa:8443", "host 는 짧아도 포트를 붙인 대상이 넘친다"), (".:443", "빈 대상")],
     ids=["port-overflow", "empty"],
 )
 async def test_the_target_not_the_host_is_checked_before_the_credential(authority, why):
@@ -475,6 +475,65 @@ async def test_the_target_not_the_host_is_checked_before_the_credential(authorit
 
     assert status == 400 and "VAL_002" in body, why
     assert registry.asked == []
+
+
+@pytest.mark.parametrize(
+    "host",
+    ["a" * 64 + ".example.com", "a..b.example.com", "api.example.com..", "é" * 60 + ".example.com"],
+    ids=["long-label", "empty-label", "two-end-dots", "non-ascii"],
+)
+async def test_an_unencodable_host_is_refused_without_the_registry_or_a_connection(host):
+    """해석 전에 ``UnicodeError`` 가 나는 이름 (#1249) — 응답 없이 끊기지 않고 400 이다."""
+    registry = Registry()
+    registry.allowed.add(host.rstrip("."))
+    opened: list[str] = []
+
+    async def opener(address, port):
+        opened.append(address)
+        raise OSError
+
+    # 해석기는 진짜다 — 판정이 어긋나면 getaddrinfo 가 인코딩에서 던져 응답이 오지 않는다
+    async with running(ConnectProxy(access=registry, opener=opener)) as port:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        request = (
+            f"CONNECT {host}:443 HTTP/1.1\r\nProxy-Authorization: Bearer cred-researcher\r\n\r\n"
+        )
+        with structlog.testing.capture_logs() as logs:
+            writer.write(request.encode("latin-1"))
+            answer = (await reader.read()).decode()
+        writer.close()
+
+    assert answer.startswith("HTTP/1.1 400 ") and "VAL_002" in answer
+    assert registry.asked == [] and opened == []
+    assert [e["event"] for e in logs] == ["egress target malformed"]
+    assert host not in answer + str(logs)
+
+
+@pytest.mark.parametrize(
+    ("authority", "target"),
+    [
+        ("a" * 63 + ".example.com:443", "a" * 63 + ".example.com"),
+        ("api.example.com.:443", "api.example.com"),
+        ("bücher.example:443", "bücher.example"),
+        ("93.184.216.34:8443", "93.184.216.34:8443"),
+        ("[2606:2800:220:1::1]:443", "2606:2800:220:1::1"),
+    ],
+    ids=["63-label", "end-dot", "non-ascii", "ipv4-port", "ipv6"],
+)
+async def test_an_encodable_host_is_still_decided_and_tunnelled(authority, target):
+    registry = Registry()
+    registry.allowed.add(target)
+    async with echo_upstream() as upstream:
+        proxy, opened = proxy_for(registry, upstream)
+        async with running(proxy) as port:
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            auth = "Proxy-Authorization: Bearer cred-researcher"
+            writer.write(f"CONNECT {authority} HTTP/1.1\r\n{auth}\r\n\r\n".encode("latin-1"))
+            answer = await reader.readuntil(b"\r\n\r\n")
+            writer.close()
+
+    assert answer.startswith(b"HTTP/1.1 200 ")
+    assert registry.asked == [("cred-researcher", target)] and len(opened) == 1
 
 
 # --- 사설 주소 --------------------------------------------------------------------------
