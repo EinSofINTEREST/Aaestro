@@ -883,7 +883,7 @@ class SdkRefusalCounter:
             return
         if not _params_are_encodable(request):
             # SDK 는 params 오류에 받은 값을 되실어, 그 값이 surrogate 면 -32603 · ERROR 가 된다.
-            # 그 밖의 자리는 SDK 도 -32602 라 모든 자리를 그 코드로 답한다 (#1296)
+            # params 안의 다른 자리는 SDK 도 -32602 라 모든 자리를 그 코드로 답한다 (#1296)
             request_id = request.get("id")
             # SDK 처럼 문자열 · 정수 id 만 되싣는다
             returned = request_id if isinstance(request_id, str | int) else None
