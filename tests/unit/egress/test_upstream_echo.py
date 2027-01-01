@@ -43,6 +43,15 @@ from tests.unit.egress.test_connect import Registry
 
 KEY = "sk-proj-Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4z"  # 테스트 값
 HEAD, TAIL, MIDDLE = KEY[:8], KEY[-4:], KEY[14:26]
+NON_ASCII_KEY = "ÉÀÜÖÉÀÜÖÉÀÜÖ"
+"""ASCII 글자가 없는 키 — 조각 규칙이 대신 걸려 해석 · 인코딩의 구멍을 가리지 않게."""
+ECHOED_BYTES = {
+    "percent": lambda wire: "".join(f"%{byte:02X}" for byte in wire),
+    "percent-lower": lambda wire: "".join(f"%{byte:02x}" for byte in wire),
+    "base64-lead-0": lambda wire: base64.b64encode(wire).decode(),
+    "base64-lead-1": lambda wire: base64.b64encode(b"Bearer " + wire).decode(),
+    "base64-url-lead-2": lambda wire: base64.urlsafe_b64encode(b"us" + wire).decode(),
+}
 IDENTITY = "cred-researcher"
 COMPAT_HOST = "llm.internal.example"
 
@@ -176,9 +185,10 @@ async def test_a_non_ascii_response_header_reaches_the_agent_byte_for_byte(statu
 @pytest.mark.parametrize("encoding", ["utf-8", "latin-1"])
 @pytest.mark.parametrize("other", [b"ok", b"\xff"], ids=["ascii-beside", "ff-beside"])
 async def test_a_non_ascii_key_is_masked_however_it_is_echoed(status, encoding, other):
-    key = "ÉÀÜÖ-provider-key"
-    echo = Echo(status, b"{}", {"request-id": b"r " + key.encode(encoding), "x-request-id": other})
-    transport = httpx.ASGITransport(app=proxy_app(echo, key))
+    echo = Echo(
+        status, b"{}", {"request-id": b"r " + NON_ASCII_KEY.encode(encoding), "x-request-id": other}
+    )
+    transport = httpx.ASGITransport(app=proxy_app(echo, NON_ASCII_KEY))
     async with httpx.AsyncClient(transport=transport, base_url="http://egress") as client:
         response = await client.post(
             "/anthropic/v1/messages", json={}, headers={"x-api-key": IDENTITY}
@@ -187,6 +197,30 @@ async def test_a_non_ascii_key_is_masked_however_it_is_echoed(status, encoding, 
     assert response.status_code == status
     raw = dict(response.headers.raw)
     assert (raw[b"request-id"], raw[b"x-request-id"]) == (REDACTED.encode(), other)
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "latin-1"])
+@pytest.mark.parametrize("encoded", list(ECHOED_BYTES.values()), ids=list(ECHOED_BYTES))
+async def test_an_encoded_non_ascii_key_is_masked_in_headers_and_error_bodies(encoded, encoding):
+    """프록시는 키를 latin-1 바이트로 보낸다 — 그 바이트의 ``%XX`` · base64 도 가린다 (#1281)."""
+    echoed = encoded(NON_ASCII_KEY.encode(encoding))
+    body = {"error": {"type": "invalid_request_error", "message": f"bad request {echoed}"}}
+    echo = Echo(400, json.dumps(body).encode(), {"request-id": f"r {echoed}"})
+    transport = httpx.ASGITransport(app=proxy_app(echo, NON_ASCII_KEY))
+    async with httpx.AsyncClient(transport=transport, base_url="http://egress") as client:
+        response = await client.post(
+            "/anthropic/v1/messages", json={}, headers={"x-api-key": IDENTITY}
+        )
+
+    assert response.status_code == 400
+    message = response.json()["error"]["message"]
+    assert REDACTED in message and echoed not in message
+    value = response.headers["request-id"]
+    assert REDACTED in value and echoed not in value
+
+
+def test_masking_a_percent_run_keeps_the_bytes_around_the_key():
+    assert redact(f"%FF.{_percent(KEY)}.%ED%95%9C", KEY) == f"%FF.{REDACTED}.%ED%95%9C"
 
 
 async def test_an_error_response_keeps_the_retry_hints_but_not_the_echo():

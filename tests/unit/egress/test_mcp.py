@@ -32,6 +32,7 @@ from aaestro.egress.redact import REDACTED
 from tests.fixtures.keys import RESEARCHER, WRITER
 from tests.unit.egress.test_connect import Registry
 from tests.unit.egress.test_providers import BREAKS, TrackedStream, call_through_break
+from tests.unit.egress.test_upstream_echo import ECHOED_BYTES, NON_ASCII_KEY
 
 TOKEN = "corp-mcp-token"  # noqa: S105 — 테스트 값
 PUBLIC = "93.184.216.34"
@@ -1117,10 +1118,11 @@ async def test_a_non_ascii_credential_is_masked_however_it_is_echoed(
     tmp_path, status, encoding, other
 ):
     """httpx 는 헤더 **전체** 에 한 해석을 고른다 — 옆 헤더의 ``\\xff`` 가 가림을 끄지 못하게."""
-    token = "ÉÀÜÖ-corp-token"
-    echoed = token.lower().encode(encoding)
+    echoed = NON_ASCII_KEY.lower().encode(encoding)
     server = RawHeaderServer(status, (b"retry-after", b"5 " + echoed), (b"allow", other))
-    async with client_for(termination(tmp_path, Identities(), server, token=token)) as client:
+    async with client_for(
+        termination(tmp_path, Identities(), server, token=NON_ASCII_KEY)
+    ) as client:
         response = await post(client)
 
     assert response.status_code == status
@@ -1129,13 +1131,36 @@ async def test_a_non_ascii_credential_is_masked_however_it_is_echoed(
 
 
 @pytest.mark.parametrize("encoding", ["utf-8", "latin-1"])
+@pytest.mark.parametrize("encoded", list(ECHOED_BYTES.values()), ids=list(ECHOED_BYTES))
+async def test_an_encoded_non_ascii_credential_does_not_come_back(tmp_path, encoded, encoding):
+    """자격은 latin-1 바이트로 나간다 — upstream 이 그 바이트를 인코딩해 되비춘다 (#1281)."""
+    echoed = encoded(NON_ASCII_KEY.encode(encoding)).encode()
+    for status in (200, 429):
+        server = RawHeaderServer(status, (b"retry-after", b"5 " + echoed))
+        target = termination(tmp_path, Identities(), server, token=NON_ASCII_KEY)
+        async with client_for(target) as client:
+            response = await post(client)
+        assert response.status_code == status
+        [value] = returned(response, b"retry-after")
+        assert REDACTED.encode() in value and echoed not in value
+
+    server = RawHeaderServer(200, (b"mcp-session-id", echoed))
+    target = termination(tmp_path, Identities(), server, token=NON_ASCII_KEY)
+    async with client_for(target) as client:
+        response = await post(client)
+    assert response.status_code == 502
+    assert returned(response, b"mcp-session-id") == []
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "latin-1"])
 async def test_a_session_id_with_a_non_ascii_credential_is_refused_beside_any_header(
     tmp_path, encoding
 ):
-    token = "ÉÀÜÖ-corp-token"
-    session = b"s-" + token.encode(encoding)
+    session = b"s-" + NON_ASCII_KEY.encode(encoding)
     server = RawHeaderServer(200, (b"mcp-session-id", session), (b"allow", b"\xff"))
-    async with client_for(termination(tmp_path, Identities(), server, token=token)) as client:
+    async with client_for(
+        termination(tmp_path, Identities(), server, token=NON_ASCII_KEY)
+    ) as client:
         response = await post(client)
 
     assert response.status_code == 502

@@ -323,11 +323,12 @@ def _keys(environ: Mapping[str, str], single: str, plural: str) -> tuple[str, ..
 def _refuse_short(secret: str, settings: list[str], where: str = "") -> None:
     """가림이 원문을 지킬 수 없는 짧은 자격은 기동하지 않는다 (#903, ``MIN_SECRET_BYTES``).
 
+    UTF-8 과 실제로 보내는 latin-1 중 짧은 쪽으로 잰다 — 가림이 두 형태 모두에 성립하게 (#1281).
     값 · 길이는 싣지 않는다 — 위치 (설정 이름 · 몇 번째 항목) 만.
     """
-    from aaestro.egress.redact import MIN_SECRET_BYTES
+    from aaestro.egress.redact import MIN_SECRET_BYTES, encoded_forms
 
-    if len(secret.encode()) < MIN_SECRET_BYTES:
+    if min(map(len, encoded_forms(secret))) < MIN_SECRET_BYTES:
         raise _config(f"{where}the credential is shorter than the {MIN_SECRET_BYTES} bytes the "
                       "proxy can mask in responses", settings)  # fmt: skip
 
