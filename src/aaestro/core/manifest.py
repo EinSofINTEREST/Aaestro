@@ -63,7 +63,8 @@ def ascii_host(host: str | None) -> str:
     Raises:
         UnicodeError: 63자를 넘는 레이블, 빈 레이블, 바꿀 수 없는 글자, 빈 이름.
     """
-    name = (host or "").encode("idna").decode("ascii")
+    # 코덱의 대소문자 표는 옛 유니코드다 — 먼저 낮춰 URL 의 hostname 과 같은 이름이 되게 한다
+    name = (host or "").lower().encode("idna").decode("ascii")
     if not name.strip("."):
         raise UnicodeError("host name is empty")
     name.encode("idna")  # 글자 하나가 점 여럿이 되기도 한다 (``…``) — 해석기가 받을 이름인지 본다

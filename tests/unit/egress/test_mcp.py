@@ -1368,8 +1368,9 @@ async def test_a_remote_mcp_server_that_breaks_mid_stream_is_logged_by_its_name(
         "한" * 60 + ".corp.example",
         "a［］x",
         "a［evil.example",
+        "a¨b.example",
     ],
-    ids=["long-label", "empty-label", "non-ascii", "brackets", "bracket"],
+    ids=["long-label", "empty-label", "non-ascii", "brackets", "bracket", "space"],
 )
 async def test_an_unencodable_server_host_is_a_502_without_a_traceback(tmp_path, host):
     """선언은 요청마다 읽으므로 기동이 막지 못한다 — 해석 실패와 같이 답한다 (#1249)."""

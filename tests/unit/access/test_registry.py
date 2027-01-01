@@ -323,6 +323,8 @@ def declare_mcp(workspace: Path, url: str) -> EgressBaseline:
         ("１２７.0.0.1", "127.0.0.1"),
         ("straße.example", "strasse.example"),
         ("한글.example", "xn--bj0bj06e.example"),
+        ("évil.한글", "xn--vil-9la.xn--bj0bj06e"),  # 포트 바로 앞 레이블도 비ASCII
+        ("Ⱥcme.example", "xn--cme-iy0b.example"),  # idna 코덱이 소문자를 모르는 대문자
     ],
 )
 @pytest.mark.parametrize("port", ["", ":8443"])
@@ -345,10 +347,27 @@ def test_a_rule_on_the_connected_name_covers_every_spelling_of_it(
         registry.lift(rule.rule_id)
 
 
-def test_a_non_ascii_egress_rule_that_cannot_be_encoded_is_kept_as_given(registry):
-    rule = registry.revoke(WORKER, ResourceKind.EGRESS, "한" * 60 + ".example", reason="r")
+def test_a_rule_and_a_url_name_the_same_host_for_every_bmp_character():
+    """한쪽만 소문자로 바꾸면 그 글자가 든 호스트의 회수가 비껴간다 (#1249)."""
+    differing = []
+    for code in range(0x80, 0x10000):
+        host = f"a{chr(code)}b.example"
+        target = url_target(f"https://{host}/")
+        if target is not None and declared_egress_target(host) != target:
+            differing.append(hex(code))
 
-    assert rule.target == "한" * 60 + ".example"
+    assert differing == []
+
+
+@pytest.mark.parametrize(
+    ("written", "target"),
+    [
+        ("한" * 60 + ".example", "한" * 60 + ".example"),
+        ("[fe80::1%é]:8443", "fe80::1%é:8443"),  # 대괄호 안은 이름이 아니라 주소다
+    ],
+)
+def test_a_non_ascii_egress_rule_that_is_not_a_name_is_not_encoded(registry, written, target):
+    assert registry.revoke(WORKER, ResourceKind.EGRESS, written, reason="r").target == target
 
 
 def test_an_egress_target_with_a_non_numeric_port_is_kept_as_given(registry):

@@ -277,6 +277,8 @@ def test_declarations_decide_remote_mcp_tools(tmp_path, who, target, allowed, wh
         ("https://１２７.0.0.1/s", "127.0.0.1"),
         ("https://straße.example/s", "strasse.example"),
         ("https://한글.example/s", "xn--bj0bj06e.example"),
+        ("https://a¨b.example/s", None),  # NFKC 로 공백이 든다 — 레지스트리가 받지 않는 대상
+        ("https://a b.example/s", None),
         ("https://a［evil.example/s", None),
         ("https://a［］x/s", None),
         ("https://a..b/s", None),

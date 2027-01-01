@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 from urllib.parse import urlsplit
 
-from aaestro.access.model import Mode, ResourceKind
+from aaestro.access.model import Mode, ResourceKind, target_is_valid
 from aaestro.core.agent import DIRECT_RUN_PREFIX
 from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.core.manifest import (
@@ -378,7 +378,7 @@ def declared_egress_target(value: str) -> str:
     Raises:
         ValueError: 포트가 수가 아니거나 바꿀 수 없는 비ASCII 이름.
     """
-    if not value.isascii():
+    if not value.isascii() and not value.startswith("["):
         host, sep, port = value.rpartition(":") if ":" in value else (value, "", "")
         value = f"{ascii_host(host)}{sep}{port}"
     # CONNECT 의 _split_authority 와 같게 대괄호를 벗긴다 — 닫는 대괄호가 없는 깨진 값은 아래로 둔다
@@ -485,8 +485,8 @@ def url_target(url: str) -> str | None:
 
     선언 판정과 프록시의 원격 MCP 종단이 같은 이름을 쓰게 한 곳에서 정한다. 실제로 해석 · 연결하는
     ASCII 이름이다 (#1249) — 적힌 표기로 판정하면 ``ｅvil.example`` 이 ``evil.example`` 의 회수를
-    비껴간다. 풀 수 없는 URL · 해석할 수 없는 호스트는 None — 한 에이전트의 잘못된 선언으로 판정이
-    터지면 안 된다. 호출자는 None 을 거절로 다룬다.
+    비껴간다. 풀 수 없는 URL · 해석할 수 없는 호스트 · 판정 대상의 형식을 어기는 이름은 None —
+    한 에이전트의 잘못된 선언으로 판정이 터지면 안 된다. 호출자는 None 을 거절로 다룬다.
     """
     try:
         parts = with_ascii_host(urlsplit(url))
@@ -494,7 +494,8 @@ def url_target(url: str) -> str | None:
     except ValueError:  # UnicodeError 포함
         return None
     default = HTTPS_PORT if parts.scheme == "https" else HTTP_PORT
-    return egress_target(str(parts.hostname), port or default)
+    target = egress_target(str(parts.hostname), port or default)
+    return target if target_is_valid(target) else None
 
 
 @dataclass(frozen=True)
