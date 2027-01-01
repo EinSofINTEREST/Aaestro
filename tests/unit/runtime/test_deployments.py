@@ -6451,11 +6451,21 @@ def test_a_lock_during_migration_is_retryable_and_leaves_no_connection(tmp_path,
     assert opened.list() == []
 
 
+def assert_read_as_lost(found: DeploymentRecord | None, column: str) -> None:
+    """손상 행은 못 읽은 열만 비우고 LOST 로 읽힌다 — 열 이름만 싣고 값은 싣지 않는다 (#1261)."""
+    assert found is not None
+    assert (found.deployment_id, found.status) == ("d1", DeploymentStatus.LOST)
+    assert found.unreadable == (column,)
+    assert found.error == f"deployment row could not be decoded: {column}"
+
+
 @pytest.mark.parametrize(
     "bad", ["{not json", "5", '["not an agent"]'], ids=["json", "scalar", "shape"]
 )
-@pytest.mark.parametrize("read", [lambda s: s.get("d1"), lambda s: s.list()], ids=["get", "list"])
-def test_a_corrupted_deployment_row_reads_as_permanent_stor_003(tmp_path, read, bad):
+@pytest.mark.parametrize(
+    "read", [lambda s: s.get("d1"), lambda s: s.list()[0]], ids=["get", "list"]
+)
+def test_a_corrupted_deployment_row_reads_as_lost(tmp_path, read, bad):
     import sqlite3
 
     opened, path = _opened_deployment_store(tmp_path)
@@ -6463,14 +6473,10 @@ def test_a_corrupted_deployment_row_reads_as_permanent_stor_003(tmp_path, read, 
     with sqlite3.connect(path) as conn:
         conn.execute("UPDATE deployments SET agents = ?", (bad,))
 
-    with pytest.raises(AaestroError) as caught:
-        read(opened)
-
-    assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
-    assert isinstance(caught.value.__cause__, ValueError | TypeError)
+    assert_read_as_lost(read(opened), "agents")
 
 
-# --- 손상 행의 모양은 열마다 거른다 — 부류 전체가 STOR_003 · 영구 (#850) -----------------------
+# --- 손상 행의 모양은 열마다 거른다 — 부류 전체가 LOST 로 읽힌다 (#850 · #1261) ------------
 
 _AGENT = {
     "name": "w",
@@ -6529,17 +6535,13 @@ _MALFORMED_DEPLOYMENT_COLUMNS = [
 @pytest.mark.parametrize(("column", "bad"), _MALFORMED_DEPLOYMENT_COLUMNS)
 @pytest.mark.parametrize(
     "call",
-    [lambda s: s.get("d1"), lambda s: s.list()],
+    [lambda s: s.get("d1"), lambda s: s.list()[0]],
     ids=["get", "list"],
 )
-def test_a_malformed_deployment_column_raises_permanent_stor_003(tmp_path, call, column, bad):
+def test_a_malformed_deployment_column_reads_as_lost(tmp_path, call, column, bad):
     opened = _stored_deployment(tmp_path, column, bad)
 
-    with pytest.raises(AaestroError) as caught:
-        call(opened)
-
-    assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
-    assert isinstance(caught.value.__cause__, ValueError | TypeError)
+    assert_read_as_lost(call(opened), column)
     assert not opened._conn.in_transaction
 
 
@@ -6566,18 +6568,14 @@ def test_boundary_deployment_rows_still_read(tmp_path, column, good):
 @pytest.mark.parametrize("column", ["agents", "declared", "model_overrides"])
 @pytest.mark.parametrize(
     "call",
-    [lambda s: s.get("d1"), lambda s: s.list()],
+    [lambda s: s.get("d1"), lambda s: s.list()[0]],
     ids=["get", "list"],
 )
-def test_deeply_nested_json_in_a_deployment_row_is_permanent_stor_003(tmp_path, call, column):
+def test_deeply_nested_json_in_a_deployment_row_reads_as_lost(tmp_path, call, column):
     """깊은 중첩은 RecursionError 로 오는데 RuntimeError 라 ValueError 만 받으면 새어 나간다."""
     opened = _stored_deployment(tmp_path, column, "[" * 100_000)
 
-    with pytest.raises(AaestroError) as caught:
-        call(opened)
-
-    assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
-    assert isinstance(caught.value.__cause__, RecursionError)
+    assert_read_as_lost(call(opened), column)
     assert not opened._conn.in_transaction
 
 
@@ -6594,15 +6592,10 @@ def test_an_agent_with_the_wrong_keys_is_rejected_without_naming_the_keys(tmp_pa
 
     opened = _stored_deployment(tmp_path, "agents", json.dumps([agent]))
 
-    with pytest.raises(AaestroError) as caught:
-        opened.get("d1")
+    found = opened.get("d1")
 
-    assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
-    cause = caught.value.__cause__
-    assert isinstance(cause, ValueError)
-    for text in (str(caught.value), str(cause)):
-        assert "zzsecret_key" not in text
-        assert "token" not in text
+    assert_read_as_lost(found, "agents")  # 고정 문구와 열 이름뿐이다
+    assert found.agents == ()
 
 
 def test_an_agent_entry_without_the_optional_keys_still_reads(tmp_path):
