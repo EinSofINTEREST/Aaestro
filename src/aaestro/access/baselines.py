@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 from urllib.parse import urlsplit
 
-from aaestro.access.model import Mode, ResourceKind
+from aaestro.access.model import Mode, ResourceKind, target_is_valid
 from aaestro.core.agent import DIRECT_RUN_PREFIX
 from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.core.manifest import (
@@ -27,6 +27,8 @@ from aaestro.core.manifest import (
     RESERVED_GLOBAL_GROUP,
     MemoryMode,
     agent_name,
+    ascii_host,
+    with_ascii_host,
 )
 
 if TYPE_CHECKING:
@@ -368,16 +370,29 @@ def egress_target(host: str, port: int = HTTPS_PORT) -> str:
 
 
 def declared_egress_target(value: str) -> str:
-    """``host[:port]`` 선언 · 운영자 규칙을 판정 대상 이름으로 — ``:443`` 을 뗀다."""
+    """``host[:port]`` 선언 · 운영자 규칙을 판정 대상 이름으로 — ``:443`` 을 뗀다.
+
+    비ASCII 이름은 ``url_target`` 과 같은 ASCII 이름이 된다 (#1249) — URL 에 적힌 대로 회수한 규칙이
+    조용히 비껴가지 않게.
+
+    Raises:
+        ValueError: 포트가 수가 아니거나 바꿀 수 없는 비ASCII 이름.
+    """
     # CONNECT 의 _split_authority 와 같게 대괄호를 벗긴다 — 닫는 대괄호가 없는 깨진 값은 아래로 둔다
     if value.startswith("[") and "]" in value:
         host, _, port = value[1:].partition("]")
         port = port.removeprefix(":")
-        return egress_target(host, int(port)) if port else egress_target(host)
-    if value.count(":") > 1 and not value.startswith("["):
-        return egress_target(value)  # 대괄호 없는 IPv6 — 끝 조각은 포트가 아니다
-    host, _, port = value.rpartition(":") if ":" in value else (value, "", "")
-    return egress_target(host, int(port)) if port else egress_target(value)
+        bare = host
+    elif value.count(":") > 1 and not value.startswith("["):
+        host, port, bare = value, "", value  # 대괄호 없는 IPv6 — 끝 조각은 포트가 아니다
+    else:
+        host, _, port = value.rpartition(":") if ":" in value else (value, "", "")
+        bare = value
+    if not host.isascii():
+        # 포트를 뗀 이름만 바꾼다 — url_target 과 같은 순서다 (대괄호 안의 zone 이름 포함)
+        host = ascii_host(host)
+        bare = host if port else f"{host}{bare[len(bare.rstrip(':')) :]}"
+    return egress_target(host, int(port)) if port else egress_target(bare)
 
 
 @dataclass(frozen=True)
@@ -471,18 +486,19 @@ class DecisionBaseline(ModelBaseline):
 def url_target(url: str) -> str | None:
     """An http(s) URL's egress target — the name a remote MCP server is decided under.
 
-    선언 판정과 프록시의 원격 MCP 종단이 같은 이름을 쓰게 한 곳에서 정한다. 풀 수 없는 URL 은
-    None — 선언 검증이 막지만, 한 에이전트의 잘못된 선언으로 판정이 터지면 안 된다.
+    선언 판정과 프록시의 원격 MCP 종단이 같은 이름을 쓰게 한 곳에서 정한다. 실제로 해석 · 연결하는
+    ASCII 이름이다 (#1249) — 적힌 표기로 판정하면 ``ｅvil.example`` 이 ``evil.example`` 의 회수를
+    비껴간다. 풀 수 없는 URL · 해석할 수 없는 호스트 · 판정 대상의 형식을 어기는 이름은 None —
+    한 에이전트의 잘못된 선언으로 판정이 터지면 안 된다. 호출자는 None 을 거절로 다룬다.
     """
-    parts = urlsplit(url)
     try:
+        parts = with_ascii_host(urlsplit(url))
         port = parts.port
-    except ValueError:
-        return None
-    if not parts.hostname:
+    except ValueError:  # UnicodeError 포함
         return None
     default = HTTPS_PORT if parts.scheme == "https" else HTTP_PORT
-    return egress_target(parts.hostname, port or default)
+    target = egress_target(str(parts.hostname), port or default)
+    return target if target_is_valid(target) else None
 
 
 @dataclass(frozen=True)

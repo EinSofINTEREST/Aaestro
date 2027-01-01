@@ -35,6 +35,7 @@ from aaestro.access.model import (
     target_is_valid,
 )
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.manifest import ascii_host
 
 if TYPE_CHECKING:
     from aaestro.access.client import AskOutcome, Verdict
@@ -181,6 +182,14 @@ async def resolve(host: str, port: int) -> list[str]:
     return list(dict.fromkeys(str(info[4][0]) for info in infos))
 
 
+def _is_encodable(host: str) -> bool:
+    try:
+        ascii_host(host)
+    except UnicodeError:
+        return False
+    return True
+
+
 def _is_reserved(host: str) -> bool:
     """``.invalid`` 로 끝나는 이름인가 — 대소문자와 끝의 점은 같은 이름이다."""
     name = host.lower().rstrip(".")
@@ -241,8 +250,9 @@ class ConnectProxy:
         except ValueError:
             await _respond(writer, refusal(400, ErrorCode.VAL_002, "invalid CONNECT authority"))
             return
-        if not target_is_valid(egress_target(host, port)):
-            # 레지스트리가 400 으로 거절할 대상 — 묻지 않고 거절한다. 값은 싣지 않는다 (#790)
+        if not (target_is_valid(egress_target(host, port)) and _is_encodable(host)):
+            # 레지스트리가 400 으로 거절할 대상이나 해석할 수 없는 이름 (#1249) — 묻지 않고
+            # 거절한다. 값은 싣지 않는다 (#790)
             log.warning(
                 "egress target malformed", resource=ResourceKind.EGRESS.value, error_code="VAL_002"
             )

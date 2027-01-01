@@ -1910,7 +1910,8 @@ SHA-256 해시만 저장하며, 값은 어떤 API 응답에도 실리지 않는�
 2단계는 강제 지점이 갖춰진 자원 종류에만 적용된다 — 지금은 여섯 모두: `memory`, `a2a`, `egress`,
 `mcp_tool`, `model`, `decision`. `a2a` 의 선언은 호출자가 **지금 배포된** 그래프의 `connections` 다. 저장소에 있어도 배포되지
 않은 그래프는 아무것도 허용하지 않는다. `egress` 의 선언은 매니페스트의 `runtime.egress` 와
-external MCP 서버 호스트다. `model`(provider 이름 — `anthropic`, `openai-compat`) 의 선언은
+external MCP 서버 호스트다 — 실제로 해석 · 연결하는 ASCII 이름이라 `https://한글.example` 은 `xn--bj0bj06e.example`,
+전각 `https://ｅvil.example` 은 `evil.example` 로 판정한다 (#1249). `model`(provider 이름 — `anthropic`, `openai-compat`) 의 선언은
 매니페스트 `spec.model` 의 provider (fallback 포함) 뿐이고, `runtime.egress` 는 그것을 선언하지 않는다 (#399).
 `decision`(설정 `decision.providers` 의 결정 provider 이름 — `jev`) 의 선언은 매니페스트
 `spec.decision.provider` 뿐이고, `runtime.egress` 는 그것을 선언하지 않는다 (#740). `mcp_tool`(`server/tool`) 의 선언은 매니페스트가 선언한 원격 서버의
@@ -2210,6 +2211,10 @@ run · 별칭이고, Memory Service 가 이것을 `run:<원본 run>:<별칭>` �
 
 `201` 로 `effect: "deny"`, `decided_by: "operator"` 인 기록을 돌려준다. `expires_in_s` 는
 선택이며, 없으면 종료할 때까지 유지된다.
+
+`egress` 대상은 판정이 쓰는 이름으로 저장된다: `:443` 을 떼고 비ASCII 호스트는 ASCII (`xn--…`) 형태가 된다.
+물어보기와 부여도 같다. #1249 전에 비ASCII 호스트로 기록한 규칙은 고쳐 쓰지 않으므로 선언된 MCP 서버에 더는
+맞지 않는다 — 다시 기록한다. 확장 상한의 `egress` 항목은 적힌 그대로 비교하므로 ASCII 형태로 적는다.
 
 ### `POST /v1/access/asks` — 운영자
 
@@ -2712,10 +2717,18 @@ spec:
 | `AAESTRO_EGRESS_ALLOW_PLAINTEXT_UPSTREAM` | `true` 이고 목적지가 `AAESTRO_EGRESS_PRIVATE_DESTINATIONS` 에도 **있을 때만** 평문 `http` 를 받는다 — 사설망의 테스트 대역용. 요청마다 이름을 풀어 사설 주소로만 붙고, 목록의 이름이 공인 주소로 풀리면 거부한다(`502`). 공인 주소로는 설정을 어떻게 해도 평문이 나가지 않는다 |
 | `AAESTRO_EGRESS_PORT`, `AAESTRO_EGRESS_PROVIDER_PORT` | CONNECT 창구와 provider 창구 (기본 `8080`, `8081`) |
 | `AAESTRO_EGRESS_MODE` | `enforce`(기본) 또는 `record` |
-| `AAESTRO_EGRESS_PRIVATE_DESTINATIONS` | 사설 주소로 풀려도 되는 목적지, 쉼표로. 사설 목적지 규칙은 평문 `http` upstream 에만 적용된다 — 운영자가 설정한 `https` upstream 은 주소 검사를 하지 않는다 |
+| `AAESTRO_EGRESS_PRIVATE_DESTINATIONS` | 사설 주소로 풀려도 되는 목적지, 쉼표로. 사설 목적지 규칙은 평문 `http` upstream 에만 적용된다 — 운영자가 설정한 `https` upstream 은 주소 검사를 하지 않는다. 적힌 그대로 비교한다 — 비ASCII 호스트는 ASCII (`xn--…`) 형태로 적는다 |
 
 응답: 거부된 목적지는 `403`(`ACC_001`), 레지스트리에 닿지 않고 캐시도 없어 판정하지 못하면
-`503`(`ACC_002`), 형식이 틀린 CONNECT 권한부 · 목적지는 신원 확인보다 먼저 레지스트리에 묻지 않고 `400` (`VAL_002`) 이며, 신원이 없거나 모르는 신원이면 CONNECT 는 `407`, provider 창구는 `401` 이다. 설정 형식이
+`503`(`ACC_002`), 형식이 틀린 CONNECT 권한부 · 목적지는 신원 확인보다 먼저 레지스트리에 묻지 않고 `400` (`VAL_002`) 이며, 신원이 없거나 모르는 신원이면 CONNECT 는 `407`, provider 창구는 `401` 이다.
+해석용으로 인코딩할 수 없는 호스트 이름 — 63자를 넘는 레이블, 빈 레이블 (`a..b`), IDNA 로 바꿀 수 없는 글자 — 은
+형식이 틀린 CONNECT 목적지로 본다. 모델 · 결정 provider 의 upstream 이 그러면 기동을 거부하고 (`CFG_001`, 설정
+이름만 싣는다), `https` upstream 은 올바른 이름으로 디코드되지 않는 `xn--` 이름도 같다. 다른 이유로 요청을 만들 수
+없는 upstream URL (경로의 제어 문자, `https://999.1.1.1`) 도 기동을 거부하되 문구가 다르다 — 예외로 `https://` 앞에 공백이 든 URL 은 기동하고
+요청마다 `502` 다. 요청마다 읽는 원격 MCP
+서버의 선언 URL 에 인코딩할 수 없는 이름이 있으면 `502` (`NET_001`) 다. provider upstream 과 MCP URL 의 그 밖의
+비ASCII 이름은 쓸 수 있고 ASCII (`xn--…`) 형태로 나간다. CONNECT 는 다르다: 요청 줄을 latin-1 로 읽으므로 UTF-8 로
+보낸 비ASCII 이름은 거절되거나 다른 이름으로 판정된다 — `xn--…` 형태로 보낸다. 설정 형식이
 틀리면 기동을 거부하고(`CFG_001`), 판정 피드나 두 창구 중 하나가 끝나도 프로세스가 멈춘다 — 재시작
 정책 아래에서 돌린다.
 

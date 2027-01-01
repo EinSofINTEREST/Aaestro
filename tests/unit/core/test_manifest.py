@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from urllib.parse import urlsplit
+
 import pytest
 import yaml
 from pydantic import ValidationError
@@ -27,9 +29,11 @@ from aaestro.core.manifest import (
     ResourceSpec,
     VolumeSpec,
     agent_volume_name,
+    ascii_host,
     group_artifact_volume_name,
     sidecar_host,
     sidecar_url,
+    with_ascii_host,
 )
 from tests.fixtures.builders import make_manifest, manifest_dict
 
@@ -1342,3 +1346,36 @@ def test_env_allowlist_refuses_the_access_ask_timeout_wiring_key():
     """#1073 — 회귀: 이 키는 runtime 이 넣는다. ``AAESTRO_`` 접두사로 이미 거절된다 (원래 통과)."""
     with pytest.raises(ValidationError, match="env_allowlist"):
         make_manifest(spec=_spec_with(runtime={"env_allowlist": ["AAESTRO_ACCESS_ASK_TIMEOUT_S"]}))
+
+
+# --- 해석 · 연결하는 호스트 이름 (#1249) ------------------------------------------------
+
+
+@pytest.mark.parametrize("host", [None, "", ".", "\u00ad", "a..b", "a" * 64, "a…b.example"])
+def test_a_host_the_resolver_cannot_look_up_is_refused(host):
+    """해석기는 None · 빈 이름에 루프백을 돌려준다 — ``…`` 은 바꾼 뒤에야 빈 레이블이 된다."""
+    with pytest.raises(UnicodeError):
+        ascii_host(host)
+
+
+@pytest.mark.parametrize(
+    ("url", "netloc"),
+    [
+        ("https://MCP.Example:443/x", "MCP.Example:443"),
+        ("https://한글.example:8443/x", "xn--bj0bj06e.example:8443"),
+        ("https://ｅvil.example:443/x", "evil.example:443"),
+        ("https://[fe80::1%é]:8443/x", "[xn--fe80::1%-i1a]:8443"),
+    ],
+)
+def test_only_a_non_ascii_netloc_is_rewritten(url, netloc):
+    parts = with_ascii_host(urlsplit(url))
+
+    assert parts.netloc == netloc and parts.path == "/x"
+    assert parts.port in (443, 8443)
+
+
+@pytest.mark.parametrize("host", ["a［］x", "a［evil.example", "［evil］.example"])
+def test_a_host_that_reads_as_another_once_encoded_is_refused(host):
+    """전각 대괄호는 ``[`` 가 되어 URL 의 호스트가 그 뒤만 (또는 None 이) 된다."""
+    with pytest.raises(UnicodeError):
+        with_ascii_host(urlsplit(f"https://{host}/x"))

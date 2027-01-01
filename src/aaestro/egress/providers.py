@@ -34,6 +34,7 @@ from aaestro.access.model import MAX_CREDENTIAL_CHARS, ResourceKind
 from aaestro.body_limit import BodyCap
 from aaestro.core.body_caps import EGRESS_MCP_BODY_MAX_BYTES, EGRESS_PROVIDER_BODY_MAX_BYTES
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.manifest import with_ascii_host
 from aaestro.decision import DECISION_PROXY_PREFIX
 from aaestro.decision.providers import jev
 from aaestro.egress.connect import (
@@ -347,15 +348,16 @@ async def _forward(
     }
     try:
         base = await _pinned_base(upstream.base_url, resolver, headers)
-    except (OSError, TimeoutError) as err:
-        # 해석 실패는 주소 거절이 아니라 일시 장애일 수 있다 — CONNECT 와 같이 재시도하게
+    except (OSError, TimeoutError, UnicodeError) as err:
+        # 해석 실패는 주소 거절이 아니라 일시 장애일 수 있다 — CONNECT 와 같이 재시도하게.
+        # UnicodeError (인코딩할 수 없는 이름, #1249) 는 기동이 먼저 거절한다
         log.warning(
             "provider upstream did not resolve",
             agent=verdict.agent or "",
             resource=upstream.resource.value,
             target=upstream.target,
             error_code="NET_001",
-            exc_info=err,
+            **failure_fields(err),
         )
         return _error(refusal(502, ErrorCode.NET_001, "provider did not resolve"))
     if base is None:
@@ -372,18 +374,19 @@ async def _forward(
     index, resendable = pool.first()
     for attempt in range(2):
         headers[upstream.key_header] = _key_value(upstream, pool.keys[index])
-        outbound = client.build_request(
-            request.method,
-            f"{base}/{endpoint}",
-            params=request.query_params,
-            # ASGI 가 latin-1 로 푼 값을 받은 바이트 그대로 보낸다 (#1277)
-            headers=httpx.Headers(headers, encoding="latin-1"),
-            content=body,
-        )
         try:
+            outbound = client.build_request(
+                request.method,
+                f"{base}/{endpoint}",
+                params=request.query_params,
+                # ASGI 가 latin-1 로 푼 값을 받은 바이트 그대로 보낸다 (#1277)
+                headers=httpx.Headers(headers, encoding="latin-1"),
+                content=body,
+            )
             answer = await client.send(outbound, stream=True)
         except (httpx.HTTPError, httpx.InvalidURL, UnicodeError) as err:
-            # 뒤의 둘은 httpx 가 해석하지 못한 ``location`` 이다 (깨진 punycode 는 UnicodeError)
+            # 뒤의 둘은 httpx 가 해석하지 못한 URL 이다 — upstream 주소 (기동이 먼저 거절한다,
+            # #1249) 나 응답의 ``location`` (깨진 punycode 는 UnicodeError)
             log.warning(
                 "provider upstream unreachable",
                 agent=verdict.agent or "",
@@ -448,6 +451,8 @@ async def _pinned_base(base_url: str, resolver: Resolver, headers: dict[str, str
     주소 검사를 하지 않는 의도된 예외다 (키는 TLS 로만 나간다).
     """
     parts = urlsplit(base_url)
+    if parts.scheme == "http":
+        parts = with_ascii_host(parts)
     if parts.scheme != "http" or not parts.hostname:
         return base_url.rstrip("/")
     port = parts.port or 80

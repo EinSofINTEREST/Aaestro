@@ -17,7 +17,13 @@ from pathlib import Path
 
 import pytest
 
-from aaestro.access.baselines import MemoryBaseline, declared_egress_target, egress_target
+from aaestro.access.baselines import (
+    EgressBaseline,
+    MemoryBaseline,
+    declared_egress_target,
+    egress_target,
+    url_target,
+)
 from aaestro.access.model import DECLARATION, OPERATOR, Mode, Outcome, ResourceKind
 from aaestro.access.registry import AccessRegistry, credential_hash
 from aaestro.access.store import InMemoryAccessStore, SqliteAccessStore
@@ -298,6 +304,71 @@ def test_a_grant_written_with_port_443_opens_the_default_https_target(registry, 
 
     assert rule.target == "api.search.example.com"
     assert registry.decide(WORKER, ResourceKind.EGRESS, "api.search.example.com").allowed
+
+
+def declare_mcp(workspace: Path, url: str) -> EgressBaseline:
+    """``WORKER`` 가 ``url`` 의 원격 MCP 서버를 선언한다 — 실제 선언 판정을 쓴다."""
+    document = agent(WORKER)
+    server = {"name": "corp", "transport": "streamable-http", "url": url}
+    document["spec"]["mcp"] = {"servers": [server]}
+    write(workspace / "agents" / WORKER / "manifest.yaml", document)
+    return EgressBaseline(Catalog.under(workspace))
+
+
+@pytest.mark.parametrize(
+    ("host", "name"),
+    [
+        ("ｅvil.example", "evil.example"),
+        ("evil。example", "evil.example"),
+        ("１２７.0.0.1", "127.0.0.1"),
+        ("straße.example", "strasse.example"),
+        ("한글.example", "xn--bj0bj06e.example"),
+        ("évil.한글", "xn--vil-9la.xn--bj0bj06e"),  # 포트 바로 앞 레이블도 비ASCII
+        ("Ⱥcme.example", "xn--cme-iy0b.example"),  # idna 코덱이 소문자를 모르는 대문자
+    ],
+)
+@pytest.mark.parametrize("port", ["", ":8443"])
+@pytest.mark.parametrize("record", ["ask", "revoke"])
+def test_a_rule_on_the_connected_name_covers_every_spelling_of_it(
+    registry, workspace, host, name, port, record
+):
+    """적힌 표기로 판정하면 ``evil.example`` 을 회수해도 전각 선언이 그대로 열린다 (#1249)."""
+    url = f"https://{host}{port}/mcp"
+    registry.baselines = {ResourceKind.EGRESS: declare_mcp(workspace, url)}
+    target = url_target(url)
+    # CONNECT 로 xn-- 이름을 대도 같은 선언에 맞는다
+    assert target == egress_target(name, int(port[1:] or 443))
+    assert registry.decide(WORKER, ResourceKind.EGRESS, target).outcome is Outcome.ALLOW
+
+    for written in (f"{name}{port}", f"{host}{port}"):  # 운영자가 URL 에 적힌 대로 써도 같다
+        rule = getattr(registry, record)(WORKER, ResourceKind.EGRESS, written, reason="r")
+        assert rule.target == target
+        assert registry.decide(WORKER, ResourceKind.EGRESS, target).outcome is not Outcome.ALLOW
+        registry.lift(rule.rule_id)
+
+
+def test_a_rule_and_a_url_name_the_same_host_for_every_bmp_character():
+    """한쪽만 소문자로 바꾸면 그 글자가 든 호스트의 회수가 비껴간다 (#1249)."""
+    differing = []
+    for code in range(0x80, 0x10000):
+        host = f"a{chr(code)}b.example"
+        target = url_target(f"https://{host}/")
+        if target is not None and declared_egress_target(host) != target:
+            differing.append(hex(code))
+
+    assert differing == []
+
+
+@pytest.mark.parametrize(
+    ("written", "target"),
+    [
+        ("한" * 60 + ".example", "한" * 60 + ".example"),
+        ("[fe80::1%ｌｏ]", "fe80::1%lo"),  # 대괄호 안의 zone 이름도 URL 과 같은 이름이 된다
+        ("[fe80::1%ｌｏ]:8443", "fe80::1%lo:8443"),
+    ],
+)
+def test_a_non_ascii_egress_rule_that_is_not_a_name_is_not_encoded(registry, written, target):
+    assert registry.revoke(WORKER, ResourceKind.EGRESS, written, reason="r").target == target
 
 
 def test_an_egress_target_with_a_non_numeric_port_is_kept_as_given(registry):

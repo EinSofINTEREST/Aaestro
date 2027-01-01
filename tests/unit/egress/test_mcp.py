@@ -1358,3 +1358,152 @@ async def test_a_remote_mcp_server_that_breaks_mid_stream_is_logged_by_its_name(
     assert interrupted["mcp_server"] == "corp"
     assert interrupted["agent"] == RESEARCHER
     assert TOKEN not in str(logs)
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "a" * 64 + ".corp.example",
+        "a..b.corp.example",
+        "한" * 60 + ".corp.example",
+        "a［］x",
+        "a［evil.example",
+        "a¨b.example",
+    ],
+    ids=["long-label", "empty-label", "non-ascii", "brackets", "bracket", "space"],
+)
+async def test_an_unencodable_server_host_is_a_502_without_a_traceback(tmp_path, host):
+    """선언은 요청마다 읽으므로 기동이 막지 못한다 — 해석 실패와 같이 답한다 (#1249)."""
+    registry, server = Identities(), Server()
+    registry.allowed |= {host, "", "evil.example"}
+    resolved = []
+
+    async def resolver(name, port):
+        resolved.append(name)
+        return [PUBLIC]
+
+    target = termination(tmp_path, registry, server, corp={"url": f"https://{host}/mcp"})
+    target.resolver = resolver
+    target.private_destinations = {host, "", "evil.example"}
+    with structlog.testing.capture_logs() as logs:
+        async with client_for(target) as client:
+            response = await post(client)
+
+    assert response.status_code == 502 and response.json()["error"]["code"] == "NET_001"
+    assert registry.asked == [] and resolved == [] and server.seen == []
+    (unresolved,) = [e for e in logs if e["event"] == "mcp upstream did not resolve"]
+    assert unresolved["error_code"] == "NET_001" and unresolved["mcp_server"] == "corp"
+    assert host not in str(logs)
+    assert not [e for e in logs if "exc_info" in e or e["log_level"] == "error"]
+
+
+async def test_an_encodable_non_ascii_server_host_is_sent_by_its_ascii_name(tmp_path):
+    """Host 는 비ASCII 를 싣지 못한다 — 그대로 실으면 정상 이름도 500 이었다 (#1249)."""
+    registry, server = Identities(), Server()
+    registry.allowed.add("xn--bj0bj06e.example:8443")
+    options = {"corp": {"url": "https://한글.example:8443/mcp"}}
+    target = termination(
+        tmp_path, registry, server, addresses={"xn--bj0bj06e.example": PUBLIC}, **options
+    )
+    async with client_for(target) as client:
+        response = await post(client)
+
+    assert response.status_code == 200
+    [sent] = server.seen
+    assert sent.headers["host"] == "xn--bj0bj06e.example:8443"
+    assert sent.extensions["sni_hostname"] == "xn--bj0bj06e.example"
+    assert (sent.url.host, sent.url.port) == (PUBLIC, 8443)
+
+
+@pytest.mark.parametrize(
+    ("url", "host"),
+    [
+        (" https://mcp.corp.example/mcp", "mcp.corp.example"),
+        ("https://mcp.corp.example/mcp\n", "mcp.corp.example"),
+        ("\thttps://mcp.corp\n.example/mcp", "mcp.corp.example"),
+        ("https://MCP.corp.example:443/mcp", "MCP.corp.example:443"),
+    ],
+)
+async def test_a_url_with_stray_whitespace_reaches_the_decided_server(tmp_path, url, host):
+    """``httpx.URL`` 로 다시 풀면 호스트가 비거나 거절된다 — 빈 이름의 해석은 루프백이다 (#1249)."""
+    registry, server = Identities(), Server()
+    resolved = []
+
+    async def resolver(name, port):
+        resolved.append(name)
+        return [PUBLIC]
+
+    target = termination(tmp_path, registry, server, corp={"url": url})
+    target.resolver = resolver
+    async with client_for(target) as client:
+        response = await post(client)
+
+    assert response.status_code == 200
+    assert resolved == ["mcp.corp.example"]
+    [sent] = server.seen
+    assert (sent.url.host, sent.url.path) == (PUBLIC, "/mcp")
+    assert sent.headers["host"] == host
+    assert sent.extensions["sni_hostname"] == "mcp.corp.example"
+
+
+@pytest.mark.parametrize("host", ["xn--a.corp.example", "☃.corp.example"])
+async def test_a_name_httpx_cannot_read_back_still_reaches_the_server(tmp_path, host):
+    """확인한 주소로 보내므로 httpx 가 이름을 되돌려 읽지 않는다 — provider 의 https 와 다르다."""
+    registry, server = Identities(), Server()
+    name = host.encode("idna").decode()
+    registry.allowed.add(name)
+    target = termination(
+        tmp_path, registry, server, corp={"url": f"https://{host}/mcp"}, addresses={name: PUBLIC}
+    )
+    async with client_for(target) as client:
+        response = await post(client)
+
+    assert response.status_code == 200
+    assert [sent.headers["host"] for sent in server.seen] == [name]
+
+
+async def test_a_declared_path_httpx_refuses_is_a_502(tmp_path):
+    registry, server = Identities(), Server()
+    target = termination(
+        tmp_path, registry, server, corp={"url": "https://mcp.corp.example/a\x01b"}
+    )
+    async with client_for(target) as client:
+        response = await post(client)
+
+    assert response.status_code == 502 and response.json()["error"]["code"] == "NET_001"
+    assert server.seen == []
+
+
+@pytest.mark.parametrize(
+    ("host", "name"),
+    [
+        ("ｅvil.example", "evil.example"),
+        ("evil。example", "evil.example"),
+        ("１２７.0.0.1", "127.0.0.1"),
+        ("straße.example", "strasse.example"),
+        ("한글.example", "xn--bj0bj06e.example"),
+    ],
+)
+async def test_the_decided_name_is_the_name_resolved_and_sent(tmp_path, host, name):
+    """판정만 다른 표기로 하면 회수를 비껴간다 (#1249)."""
+    registry, server = Identities(), Server()
+    registry.allowed.add(name)
+    resolved = []
+
+    async def resolver(looked_up, port):
+        resolved.append(looked_up)
+        return [PUBLIC]
+
+    target = termination(tmp_path, registry, server, corp={"url": f"https://{host}/mcp"})
+    target.resolver = resolver
+    async with client_for(target) as client:
+        response = await post(client)
+        registry.allowed.discard(name)
+        refused = await post(client)
+
+    assert (response.status_code, resolved) == (200, [name])
+    decided = [asked for _, asked in registry.asked if asked != "corp/search"]
+    assert decided == [name, name]
+    [sent] = server.seen
+    assert (sent.headers["host"], sent.extensions["sni_hostname"]) == (name, name)
+    assert "ACC_001" in refused.text

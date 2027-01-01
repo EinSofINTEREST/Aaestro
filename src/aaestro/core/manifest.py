@@ -53,6 +53,44 @@ def split_url(value: str) -> SplitResult | None:
         return None
 
 
+def ascii_host(host: str | None) -> str:
+    """The name ``getaddrinfo`` looks ``host`` up under (#1249).
+
+    stdlib ``idna`` — 해석기와 같은 코덱이다.
+
+    빈 이름은 올린다 — 해석기는 None · 빈 이름에 루프백을 돌려줘, 판정하지 않은 곳에 붙게 된다.
+
+    Raises:
+        UnicodeError: 63자를 넘는 레이블, 빈 레이블, 바꿀 수 없는 글자, 빈 이름.
+    """
+    # 코덱의 대소문자 표는 옛 유니코드다 — 먼저 낮춰 URL 의 hostname 과 같은 이름이 되게 한다
+    name = (host or "").lower().encode("idna").decode("ascii")
+    if not name.strip("."):
+        raise UnicodeError("host name is empty")
+    name.encode("idna")  # 글자 하나가 점 여럿이 되기도 한다 (``…``) — 해석기가 받을 이름인지 본다
+    return name
+
+
+def with_ascii_host(parts: SplitResult) -> SplitResult:
+    """``parts`` with a non-ASCII host name replaced by its ASCII form — 나머지는 그대로다 (#1249).
+
+    판정 · 해석 · ``Host`` · SNI 가 같은 이름을 쓰게 한다. URL 전체를 다른 파서로 다시 풀지 않는다 —
+    공백 · 개행의 처리가 달라 호스트가 어긋난다.
+
+    Raises:
+        UnicodeError: ``ascii_host`` 와 같고, 바꾼 이름이 URL 에서 다른 호스트로 읽히는 것도다
+            (전각 대괄호는 ``[`` 가 된다).
+    """
+    name = ascii_host(parts.hostname)
+    if parts.netloc.isascii():
+        return parts
+    host = f"[{name}]" if ":" in name else name
+    replaced = parts._replace(netloc=host if parts.port is None else f"{host}:{parts.port}")
+    if replaced.hostname != name:
+        raise UnicodeError("host name reads as another host once encoded")
+    return replaced
+
+
 def _url_port(parts: SplitResult) -> int | None:
     """포트 — 없으면 ``None``, 숫자가 아니거나 범위 밖이면 :data:`INVALID_PORT` (원인은 버린다)."""
     try:
