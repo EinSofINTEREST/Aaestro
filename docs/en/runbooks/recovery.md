@@ -197,8 +197,9 @@ refused with `RT_006`, tear the `lost` ones down first.
    The teardown of a damaged row finds containers by the deployment label, and rewrites damaged `container_names` rows. If it
    fails with `containers of a corrupted deployment could not be identified` (`STOR_003`), check Docker and tear down again;
    a container without an `aaestro.agent` label has to be removed by hand first (step 2 lists them).
-   Limitation: if the deployment id column of a `container_names` network row is damaged too, the teardown ends `stopped` with
-   all containers removed but leaves that row and the sidecar network. Check `docker network ls --filter name=aaestro-`: the
+   Limitation: the teardown ends `stopped` with all containers removed but leaves the sidecar network in two cases: the
+   deployment id column of its `container_names` network row is damaged too (the row stays as well), or the row's agent column
+   is damaged and nothing else names that agent (not in the record, and no container of it is left). Check `docker network ls --filter name=aaestro-`: the
    network has no labels, its name is `aaestro-` plus the output of `printf '%s\0' network <id> <agent> | sha256sum | cut -c1-20`.
    Remove it with `docker network rm <name>` (if the egress proxy is still attached, `docker network disconnect <name>
    <proxy container>` first).

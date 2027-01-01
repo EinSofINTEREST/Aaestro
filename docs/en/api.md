@@ -1033,6 +1033,8 @@ not removed either: the deployment stays `lost` and the next teardown looks agai
 deployment, damaged record or not, does not rely on the recorded agent names alone: it adds the agents the
 control plane still holds for that deployment (containers it failed to remove, starts still being cleaned up,
 sidecar shares) and those of the containers labeled `aaestro.deployment=<id>`, and looks at both again at the end.
+Agents found this way are written to the record before anything is removed, so a teardown cut short still leaves their
+names for the next one; if that write fails, nothing is removed and the request fails with `STOR_003`.
 Whatever is left is named in `error` (`agent containers not removed: <agents>`). When an undamaged record's
 containers or labels cannot be read at the end, or one has no `aaestro.agent` label, the teardown still removes what
 it knows and the deployment stays `lost`; if nothing else is known to be left, `error` is

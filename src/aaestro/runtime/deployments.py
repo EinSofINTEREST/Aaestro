@@ -1650,6 +1650,7 @@ class DeploymentManager:
             await asyncio.wait({starting})
         # 되감기가 적은 FAILED · LOST 를 해체의 결과가 덮는다 — 이름은 그 기록에서 읽는다
         record = await self.fetch(deployment_id)
+        unnamed: set[str] = set()
         if starting is None and record.status in (
             DeploymentStatus.STOPPED,
             DeploymentStatus.FAILED,
@@ -1667,12 +1668,18 @@ class DeploymentManager:
             except AaestroError:
                 if record.unreadable:
                     raise  # 무엇을 띄웠는지 모른다 — 아니면 `_stop` 이 끝에 다시 묻는다
+            unnamed = found - {*record.declared, *(a.name for a in record.agents)}
             record = replace(
                 record, declared=tuple(dict.fromkeys([*record.declared, *sorted(found)]))
             )
         # 기동 도중 끊긴 배포는 agents 가 비어 있다 — 선언된 이름이 컨테이너를 찾는 유일한 단서다
         names = list(dict.fromkeys([*record.declared, *(a.name for a in record.agents)]))
         await self._repair_names(record, names)
+        if unnamed:
+            # 지우기 **전에** 적는다 — 컨테이너만 지우고 끊기면 라벨도 없어 다음 해체가 그
+            # 에이전트의 네트워크를 찾지 못한다 (#1283)
+            self._revoke_identities(deployment_id)
+            await _settle(self._put, replace(record, updated_at=_now()))
         return await self._stop(record, names)
 
     async def _labeled_names(self, deployment_id: str) -> set[str]:
@@ -1703,8 +1710,8 @@ class DeploymentManager:
         """기록이나 이름 표가 손상됐으면 손상 · 누락된 키를 해시 이름으로 한 번에 채운다 (#1261).
 
         손상된 행을 두면 네트워크 · 레플리카 조회가 매번 실패해 해체가 끝나지 않고, 그 행을 지우는
-        자리에 닿지 못한다. 행이 없으면 정리가 옛 이름의 네트워크를 겨냥해 실제 것을 남긴다. 읽히는
-        행은 그대로 둔다 — 넘겨받은 옛 이름일 수 있다.
+        자리에 닿지 못한다. 손상된 기록은 누락된 키도 채운다 — 이름을 못 읽는 기록은 이름 표에서
+        에이전트를 읽는다 (`_record`). 읽히는 행은 그대로 둔다 — 넘겨받은 옛 이름일 수 있다.
         채우지 못하면 신원만 회수하고 올린다 — 표는 그대로라 다음 해체가 다시 한다.
         기록에 없는 레플리카의 행은 채우지 못한다 — 그 정리 중인 기동은 `_stop` 이 launcher 로 본다.
         """
@@ -1717,7 +1724,7 @@ class DeploymentManager:
             if err.details.get("kind") != "row":
                 if not record.unreadable:
                     return  # 쿼리 실패는 이름을 쓰는 뒤의 단계가 각자의 닫는 쪽으로 처리한다
-                # 누락된 행을 채우지 않고 지나가면 실제 네트워크를 남긴 채 끝난다
+                # 누락된 행을 채우지 않고 지나가면 다음 해체가 에이전트를 읽을 곳이 없다
                 self._revoke_identities(deployment_id)
                 raise
         keys = [

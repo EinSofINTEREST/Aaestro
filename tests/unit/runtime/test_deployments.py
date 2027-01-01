@@ -5318,9 +5318,10 @@ async def test_a_sidecar_starts_before_its_agent_which_joins_its_network(
     await manager.teardown(record.deployment_id)
 
     assert docker.find(sidecar_name(record)) is None, "해체가 사이드카를 남겼다"
-    # beta 는 사이드카가 없어 표에 네트워크 행이 없다 — #889 이전 이름의 네트워크를 지우러 간다
+    # beta 는 사이드카가 없어 표에 네트워크 행이 없다 — 해시와 #889 이전 이름을 모두 지우러 간다
     assert docker.removed_networks == [
         sidecar_net(record),
+        sidecar_net(record, BETA),
         prehash_sidecar_network(record.deployment_id, BETA),
     ]
     assert running(docker) == []
