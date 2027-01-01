@@ -50,7 +50,9 @@ async def call(
 ) -> tuple[httpx.Response, Read]:
     """Call the app over raw ASGI — ``total`` is the chunk count when ``chunks`` is lazy."""
     sent_headers = [
-        (name.lower().encode(), value.encode()) for name, value in (headers or {}).items()
+        # 와이어의 바이트 하나가 문자 하나다 — starlette 도 latin-1 로 되읽는다
+        (name.lower().encode(), value.encode("latin-1"))
+        for name, value in (headers or {}).items()
     ]
     if declared is not None:
         raw = declared if isinstance(declared, bytes) else str(declared).encode()

@@ -753,6 +753,8 @@ def _refusals(metrics, reason: str) -> float | None:
 
 
 LIMIT = A2A_BODY_MAX_BYTES
+NON_ASCII = {"latin1": "caf\xe9", "utf8": "caf\xc3\xa9"}
+"""비 ASCII 자격 — 와이어의 latin-1 · UTF-8 바이트를 서버가 latin-1 로 읽은 모양."""
 QUARTER = b" " * (LIMIT // 4)
 
 
@@ -780,12 +782,17 @@ def _oversize_case(case: str, app) -> dict:
             "none": {},
             "forged": {**good, TOKEN_HEADER: "forged"},
             "undeclared": {**good, CALLER_HEADER: WRITER},
+            **{name: {**good, TOKEN_HEADER: value} for name, value in NON_ASCII.items()},
         }[kind]
     headers = _admitted_headers("registry_mode", app)
     if kind == "none":
         return {}
     if kind == "long":
         return {TICKET_HEADER: "t" * (MAX_TICKET_CHARS + 1)}
+    if kind in NON_ASCII:
+        # 대역이 아니라 실제 클라이언트로 — 표를 해시하고 JSON 으로 싣는 자리까지 지난다
+        app.state.guard.verifier = _denying_registry()
+        return {TICKET_HEADER: NON_ASCII[kind]}
     if kind != "valid":
         verdict = _verdicts()[kind]
 
@@ -795,6 +802,22 @@ def _oversize_case(case: str, app) -> dict:
 
         app.state.guard.verifier = Registry()
     return {**headers, CALLER_HEADER: FORGED} if kind == "mismatch" else headers
+
+
+def _denying_registry():
+    import httpx
+
+    from aaestro.access.client import AccessClient
+
+    def deny(_request):
+        return httpx.Response(
+            200,
+            json={"agent": None, "decision": "deny", "decided_by": "unknown-ticket", "version": 1},
+        )
+
+    base = "http://registry.test"
+    http = httpx.AsyncClient(transport=httpx.MockTransport(deny), base_url=base)
+    return AccessClient(base_url=base, enforcer_token="identity", component="a2a", http=http)
 
 
 def _mode_of(case: str) -> str:
@@ -840,12 +863,16 @@ async def test_an_oversized_body_of_a_verified_caller_is_drained(
         "token:none",
         "token:forged",
         "token:undeclared",
+        "token:latin1",
+        "token:utf8",
         "registry:none",
         "registry:long",
         "registry:denied",
         "registry:undecidable",
         "registry:misconfigured",
         "registry:mismatch",
+        "registry:latin1",
+        "registry:utf8",
     ],
 )
 @pytest.mark.parametrize(
@@ -889,21 +916,51 @@ async def test_a_real_peer_receives_the_oversize_refusal(case, chunked, request,
     assert _counted(metrics) == {"malformed": float(body_cap.ROUNDS)}
 
 
-@pytest.mark.parametrize("logged", [False, True])
-async def test_recognizing_a_caller_leaves_the_misconfigured_state_alone(registry_mode, logged):
-    """버릴지 묻는 것은 판정의 기록이 아니다 — 다음 misconfigured 의 ERROR 를 삼키거나 되살리지
-    않는다."""
+@pytest.mark.parametrize("encoding", sorted(NON_ASCII))
+@pytest.mark.parametrize("method", ["SendMessage", "SendStreamingMessage"])
+async def test_a_non_ascii_token_is_denied_not_an_internal_error(injected, method, encoding):
+    """비 ASCII 토큰은 발급된 토큰일 수 없다 — 비교가 터져 -32603 이 되지 않는다."""
+    metrics = Metrics()
+    app = build_a2a_app(manifest(PLANNER), invoke, metrics=metrics)
+    headers = {
+        name: value.encode("latin-1")
+        for name, value in _oversize_case(f"token:{encoding}", app).items()
+    }
+
+    answer = await _ask(app, method, _new_task(), headers)
+
+    assert answer["error"]["code"] == UNSUPPORTED
+    assert f"a2a:{ErrorCode.A2A_004}" in answer["error"]["message"]
+    assert _counted(metrics) == {"denied": 1.0}
+
+
+@pytest.mark.parametrize(("source", "left"), [("FRESH", False), ("CACHE", True)])
+async def test_recognizing_a_caller_lowers_the_misconfigured_state_only_when_fresh(
+    registry_mode, source, left
+):
+    """FRESH 통과는 어느 경로가 물었든 상태를 내린다 — 뒤의 요청은 그 판정의 캐시만 본다."""
+    from aaestro.access.client import DecisionSource, Verdict
+
+    class Registry:
+        async def verify_ticket(self, ticket):
+            return Verdict(RESEARCHER, True, "declaration", DecisionSource[source])
+
     app = build_a2a_app(manifest(PLANNER), invoke)
     guard = app.state.guard
-    guard._misconfigured_logged = logged
+    headers = _oversize_case("registry:valid", app)
+    guard.verifier = Registry()
+    guard._misconfigured_logged = True
 
-    answers = [
-        await guard.recognizes(_oversize_case(f"registry:{kind}", app))
-        for kind in ("valid", "misconfigured")
-    ]
+    assert await guard.recognizes(headers) is True
+    assert guard._misconfigured_logged is left
 
-    assert answers == [True, False]
-    assert guard._misconfigured_logged is logged
+
+async def test_recognizing_never_raises_the_misconfigured_state(registry_mode):
+    """버릴지 묻는 거절은 기록이 아니다 — 올리면 다음 misconfigured 의 ERROR 를 삼킨다."""
+    app = build_a2a_app(manifest(PLANNER), invoke)
+
+    assert await app.state.guard.recognizes(_oversize_case("registry:misconfigured", app)) is False
+    assert app.state.guard._misconfigured_logged is False
 
 
 async def test_a_body_within_the_limit_asks_nobody_whether_to_drain(registry_mode):

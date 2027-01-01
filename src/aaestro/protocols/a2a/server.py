@@ -45,7 +45,7 @@ from aaestro.protocols.telemetry import A2aRefusal
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 
-    from aaestro.access.client import AccessClient, Verdict
+    from aaestro.access.client import AccessClient
     from aaestro.protocols.a2a.client import A2AServer
     from aaestro.protocols.telemetry import A2aInboundTelemetry
 
@@ -320,11 +320,11 @@ class InboundGuard:
         """
         if self.verifier is None:
             return self._token_caller(headers), None
-        from aaestro.access.client import DecisionSource, ticket_hash
+        from aaestro.access.client import ticket_hash
         from aaestro.protocols.a2a.tickets import TICKET_HEADER
 
         try:
-            caller, verdict = await self._judge_ticket(self.verifier, headers)
+            caller = await self._judge_ticket(self.verifier, headers)
         except _Refused as refused:
             self.refused(refused.reason)
             if refused.reason is A2aRefusal.MISCONFIGURED:
@@ -337,17 +337,13 @@ class InboundGuard:
                     **refused.fields,
                 )
             raise refused.error from None
-        if verdict.source is DecisionSource.FRESH:
-            # 레지스트리가 방금 우리 자격으로 확인해 줬다 — 다음 misconfigured 는 다시 ERROR 다.
-            # 캐시 적중은 우리 자격을 다시 쓴 것이 아니라 증거가 아니다
-            self._misconfigured_logged = False
         return caller, ticket_hash(headers.get(TICKET_HEADER, ""))
 
     async def recognizes(self, headers: Mapping[str, str]) -> bool:
-        """Whether the credential names a caller this agent accepts — judged, never recorded.
+        """Whether the credential names a caller this agent accepts — a refusal is not recorded.
 
-        ``admit_verified`` 와 같은 판정이되 세지도 남기지도 않는다: 넘친 본문을 읽어 버릴지만 가르고
-        그 요청의 거절은 ``malformed`` 하나로 센다 (#1263).
+        ``admit_verified`` 와 같은 판정이되 거절을 세지도 남기지도 않는다: 넘친 본문을 읽어 버릴지만
+        가르고 그 요청의 거절은 ``malformed`` 하나로 센다 (#1263).
         """
         try:
             if self.verifier is None:
@@ -358,10 +354,8 @@ class InboundGuard:
             return False
         return True
 
-    async def _judge_ticket(
-        self, verifier: AccessClient, headers: Mapping[str, str]
-    ) -> tuple[str, Verdict]:
-        """표로 확인한 호출자와 그 판정 — 집계 · 로그는 부르는 쪽이 한다 (``_Refused``)."""
+    async def _judge_ticket(self, verifier: AccessClient, headers: Mapping[str, str]) -> str:
+        """표로 확인한 호출자 — 거절의 집계 · 로그는 부르는 쪽이 한다 (``_Refused``)."""
         from aaestro.access.client import DecisionSource
         from aaestro.protocols.a2a.tickets import MAX_TICKET_CHARS, TICKET_HEADER
 
@@ -402,7 +396,12 @@ class InboundGuard:
                 ticket_agent=verdict.agent,
                 decision_source=source,
             )
-        return verdict.agent, verdict
+        if verdict.source is DecisionSource.FRESH:
+            # 레지스트리가 방금 우리 자격으로 확인해 줬다 — 다음 misconfigured 는 다시 ERROR 다.
+            # 캐시 적중은 우리 자격을 다시 쓴 것이 아니라 증거가 아니다. 어느 경로가 물었든 여기서
+            # 내린다 — 뒤의 요청은 이 판정의 캐시만 보므로 미루면 아무도 내리지 못한다
+            self._misconfigured_logged = False
+        return verdict.agent
 
     async def caller_in_run(
         self, headers: Mapping[str, str], task: TaskRequest, caller: str
@@ -541,6 +540,11 @@ class InboundGuard:
             # 헤더가 없으면 방향을 확인할 방법이 없다 — 이름만 주장하는 호출과 같다
             raise _Refused(
                 A2aRefusal.NO_CREDENTIAL, _unverified_refusal(self.server.agent, "no token")
+            )
+        if not token.isascii():
+            # 발급한 토큰은 hex 다 — compare_digest 는 비 ASCII str 에 TypeError 를 낸다
+            raise _Refused(
+                A2aRefusal.DENIED, _unverified_refusal(self.server.agent, "invalid edge token")
             )
         try:
             self.server.authorize(caller, token)

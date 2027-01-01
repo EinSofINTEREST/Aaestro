@@ -64,6 +64,9 @@ class BodyCap:
     ``add_middleware``) 에 붙인다 — 예외가 앱의 핸들러에 닿고, 자격 없는 요청은 ``receive`` 를
     부르지 않으므로 본문을 읽지 않는다.
 
+    한계: 버리는 동안 상한 안에서 이미 받은 조각은 앱의 ``Request.body()`` 가 쥔다 — 요청당 최대
+    상한 + 넘긴 조각 하나이고, 버린 조각은 쌓이지 않는다.
+
     Args:
         limit: The cap in bytes, or a function of the scope. 첫 ``receive`` 때 정한다 — 라우트가
             매칭된 뒤라 ``scope["route"]`` 로 가를 수 있다.
