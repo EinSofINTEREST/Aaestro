@@ -180,8 +180,9 @@ iteration checkpoint 를 남기지 않은 run 은 재개할 수 없다 (`STOR_00
    컨테이너를 찾고, 손상된 `container_names` 행은 다시 적는다. `containers of a corrupted deployment could not be
    identified` (`STOR_003`) 로 실패하면 Docker 를 확인하고 다시 해체한다 — `aaestro.agent` 라벨이 없는 컨테이너는 먼저
    직접 지운다 (2번으로 찾는다).
-   한계: `container_names` 의 네트워크 행이 배포 id 열까지 손상되면 해체는 컨테이너를 모두 지우고 `stopped` 로 끝나지만 그
-   행과 사이드카 네트워크는 남는다. `docker network ls --filter name=aaestro-` 로 확인한다 — 네트워크에는 라벨이 없고, 이름은
+   한계: 더는 어디에도 이름이 없는 에이전트의 사이드카 네트워크는 해체가 남긴 채 `stopped` 로 끝난다 — 기록에 없고, 그
+   컨테이너가 하나도 남지 않았고, 그 에이전트의 `container_names` 행이 모두 없거나 (어느 열이든) 손상된 경우다. 배포 id 열이
+   손상된 행은 해체 뒤에도 표에 남는다. `docker network ls --filter name=aaestro-` 로 확인한다 — 네트워크에는 라벨이 없고, 이름은
    `aaestro-` 에 `printf '%s\0' network <id> <agent> | sha256sum | cut -c1-20` 의 출력을 붙인 것이다.
    `docker network rm <이름>` 으로 지운다 (이그레스 프록시가 아직 붙어 있으면 먼저 `docker network disconnect <이름>
    <프록시 컨테이너>`).

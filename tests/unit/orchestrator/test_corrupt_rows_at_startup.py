@@ -34,6 +34,7 @@ from aaestro.runtime.docker.engine import DockerEngine
 from aaestro.runtime.launcher import AgentLauncher
 from aaestro.runtime.names import NameKind, NameRow, hashed_name
 from aaestro.runtime.secret_source import EnvSecretSource
+from aaestro.runtime.sidecars import prehash_sidecar_network
 from tests.fixtures.waiting import until
 from tests.unit.runtime.test_deployments import (
     ALPHA,
@@ -594,9 +595,7 @@ async def test_a_corrupted_name_row_does_not_keep_an_intact_deployment_from_stop
         assert world.containers("alice") == set()
         assert world.containers("operator") == others
         assert manager.store.names_of(alice) == []
-        if (kind, column) != ("network", "deployment_id"):  # 주인을 모르는 이름은 찾지 못한다
-            network = hashed_name(NameKind.NETWORK, alice, ALPHA)
-            assert network in world.docker.removed_networks
+        assert hashed_name(NameKind.NETWORK, alice, ALPHA) in world.docker.removed_networks
 
 
 @pytest.mark.parametrize("record", ["intact", "damaged"])
@@ -771,20 +770,244 @@ async def test_an_intact_lost_deployment_stays_lost_while_docker_cannot_be_asked
 ):
     world.spoil("status", "lost")
     manager, alice = world.manager(), world.ids["alice"]
-    real = world.docker.labeled
-
-    def unreachable(labels: dict[str, str]) -> tuple[str, ...]:
-        if "aaestro.deployment" in labels:
-            raise RuntimeError("daemon hiccup")
-        return real(labels)
 
     with monkeypatch.context() as patched:
-        patched.setattr(world.docker, "labeled", unreachable)
+        patched.setattr(world.docker, "labeled", unlisted_by_deployment(world))
         torn = await manager.teardown(alice)
     assert (torn.status, torn.error) == ("lost", "deployment containers could not be listed")
     assert "alice" not in world.live_identities()
 
     assert (await manager.teardown(alice)).status == "stopped"
+
+
+def forget_alpha(world: World, *, damaged: tuple[str, ...] = ()) -> None:
+    """ALPHA 를 모르는 손상 없는 ``lost`` 기록 — ``damaged`` 종류의 이름 행은 에이전트 열을 깬다."""
+    world.spoil("status", "lost")
+    world.spoil("agents", "[]")
+    world.spoil("declared", f'["{BETA}"]')
+    for kind in damaged:
+        world.spoil_names("agent", BAD_TEXT, kind=kind)
+
+
+def unlisted_by_deployment(world: World, *, times: int | None = None) -> Any:
+    """배포 라벨 조회만 (``times`` 번, 없으면 늘) 실패하는 ``labeled``."""
+    real, asked = world.docker.labeled, []
+
+    def labeled(labels: dict[str, str]) -> tuple[str, ...]:
+        if "aaestro.deployment" in labels:
+            asked.append(labels)
+            if times is None or len(asked) <= times:
+                raise RuntimeError("daemon hiccup")
+        return real(labels)
+
+    return labeled
+
+
+async def lose_the_name_of_alpha(
+    world: World, manager: DeploymentManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """첫 해체가 ALPHA 의 손상된 이름 행을 버린다 — 라벨 조회가 실패해 ALPHA 를 모른 채로."""
+    forget_alpha(world, damaged=("agent", "network", "sidecar"))
+    with monkeypatch.context() as patched:
+        patched.setattr(world.docker, "labeled", unlisted_by_deployment(world))
+        torn = await manager.teardown(world.ids["alice"])
+    assert (torn.status, torn.error) == ("lost", "deployment containers could not be listed")
+    assert ALPHA not in {r.agent for r in manager.store.names_of(world.ids["alice"])}
+
+
+@pytest.mark.parametrize("stuck", [None, "hashed", "former"])
+async def test_teardown_removes_the_network_of_an_agent_whose_name_row_is_gone(
+    world, monkeypatch, stuck
+):
+    """행이 없어도 실제 해시 이름을 지운다 — 두 이름 중 하나라도 못 지우면 ``lost`` 다 (#1283)."""
+    manager, alice = world.manager(), world.ids["alice"]
+    await lose_the_name_of_alpha(world, manager, monkeypatch)
+    networks = {
+        "hashed": hashed_name(NameKind.NETWORK, alice, ALPHA),
+        "former": prehash_sidecar_network(alice, ALPHA),
+    }
+    real = world.docker.remove_network
+
+    def busy(name: str) -> None:
+        if name == networks[stuck]:
+            raise RuntimeError("network has active endpoints")
+        real(name)
+
+    if stuck:
+        with monkeypatch.context() as patched:
+            patched.setattr(world.docker, "remove_network", busy)
+            torn = await manager.teardown(alice)
+        assert (torn.status, torn.error) == ("lost", f"agent containers not removed: {ALPHA}")
+        assert networks[stuck] not in world.docker.removed_networks
+
+    torn = await manager.teardown(alice)
+
+    assert torn.status == "stopped", torn.error
+    assert set(networks.values()) <= set(world.docker.removed_networks)
+    assert world.containers("alice") == set()
+
+
+@pytest.mark.parametrize("damaged", [(), ("network",), ("network", "agent")])
+async def test_teardown_reads_the_agents_only_the_name_table_still_knows(world, damaged):
+    """컨테이너가 없어 라벨도 없다 — 읽히는 행이 하나라도 있으면 그 에이전트의 네트워크를 지운다."""
+    forget_alpha(world, damaged=damaged)
+    for container in world.containers("alice"):
+        world.docker.remove(container)
+
+    torn = await world.manager().teardown(world.ids["alice"])
+
+    assert torn.status == "stopped", torn.error
+    network = hashed_name(NameKind.NETWORK, world.ids["alice"], ALPHA)
+    assert network in world.docker.removed_networks
+
+
+async def test_an_agent_found_only_at_the_end_of_teardown_is_recorded_for_the_next_one(
+    world, monkeypatch
+):
+    """사유에만 적으면 운영자가 그 컨테이너를 직접 지운 뒤의 해체가 네트워크를 남긴다 (#1283)."""
+    forget_alpha(world, damaged=("agent", "network", "sidecar"))
+    manager, alice = world.manager(), world.ids["alice"]
+    with monkeypatch.context() as patched:
+        patched.setattr(world.docker, "labeled", unlisted_by_deployment(world, times=1))
+        torn = await manager.teardown(alice)
+    assert (torn.status, torn.error) == ("lost", f"agent containers not removed: {ALPHA}")
+    for container in world.containers("alice"):
+        world.docker.remove(container)  # docker rm
+
+    torn = await world.manager().teardown(alice)
+
+    assert torn.status == "stopped", torn.error
+    assert hashed_name(NameKind.NETWORK, alice, ALPHA) in world.docker.removed_networks
+
+
+@pytest.mark.parametrize("record", ["intact", "damaged"])
+@pytest.mark.parametrize("failing", ["repair", "read", "stop", "stop-on"])
+async def test_a_failed_name_query_does_not_lose_the_network_of_an_agent_found_by_label(
+    world, monkeypatch, failing, record
+):
+    """이름 표 조회가 어디서 실패하든 ``lost`` 이고 다음 프로세스의 해체가 네트워크를 지운다.
+
+    정리를 시작하기 전이면 아무것도 지우지 않는다. 컨테이너를 지운 뒤에는 라벨도 없으므로 기록에
+    적힌 이름으로만 찾는다 (#1283).
+    """
+    manager, alice = world.manager(), world.ids["alice"]
+    await lose_the_name_of_alpha(world, manager, monkeypatch)
+    network, real = hashed_name(NameKind.NETWORK, alice, ALPHA), manager.store.names_of
+    if record == "damaged":
+        world.spoil("error", BAD_TEXT)  # declared 는 읽힌다 — 이름 표로 채우지 않는다
+    containers, asked = world.containers("alice"), []
+
+    def unavailable(deployment_id: str) -> Any:
+        asked.append(deployment_id)
+        fails = {
+            "repair": len(asked) == 1,
+            "read": len(asked) == 2,
+            "stop": len(asked) > 2 and bool(world.containers("alice")),
+            "stop-on": len(asked) > 2,
+        }
+        if fails[failing]:
+            raise AaestroError(
+                category=ErrorCategory.STORAGE, code=ErrorCode.STOR_003, message="locked"
+            )
+        return real(deployment_id)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(manager.store, "names_of", unavailable)
+        with contextlib.nullcontext() if failing == "stop" else pytest.raises(AaestroError):
+            await manager.teardown(alice)
+    assert manager.store.get(alice).status == "lost"
+    assert network not in world.docker.removed_networks
+    untouched = failing in ("repair", "read")
+    assert world.containers("alice") == (containers if untouched else set())
+
+    torn = await world.manager().teardown(alice)
+
+    assert torn.status == "stopped", torn.error
+    assert network in world.docker.removed_networks
+
+
+@pytest.mark.parametrize("failing", ["names_of", "upsert"])
+async def test_a_lost_teardown_that_cannot_use_the_store_only_revokes_the_identities(
+    world, monkeypatch, failing
+):
+    """찾은 이름을 읽거나 적지 못한 채 컨테이너를 지우면 다음 해체가 그 에이전트를 모른다."""
+    forget_alpha(world)
+    manager, alice = world.manager(), world.ids["alice"]
+    before, containers = world.row(), world.containers("alice")
+    assert "alice" in world.live_identities()
+
+    with monkeypatch.context() as patched:
+        patched.setattr(manager.store, failing, locked)
+        with pytest.raises(AaestroError):
+            await manager.teardown(alice)
+    assert world.row() == before
+    assert world.containers("alice") == containers
+    assert "alice" not in world.live_identities()
+
+    assert (await manager.teardown(alice)).status == "stopped"
+
+
+def locked(*_args: object) -> None:
+    raise AaestroError(category=ErrorCategory.STORAGE, code=ErrorCode.STOR_003, message="locked")
+
+
+async def test_a_failed_revocation_does_not_keep_a_lost_teardown_from_removing_containers(
+    world, monkeypatch
+):
+    world.spoil("status", "lost")
+    manager, alice = world.manager(), world.ids["alice"]
+
+    with monkeypatch.context() as patched:
+        patched.setattr(world.access, "revoke_identities", locked)
+        with pytest.raises(AaestroError):
+            await manager.teardown(alice)
+    assert world.containers("alice") == set()
+    assert manager.store.get(alice).status == "lost"
+
+    assert (await manager.teardown(alice)).status == "stopped"
+    assert "alice" not in world.live_identities()
+
+
+async def test_a_failed_revocation_does_not_hide_why_a_lost_teardown_halted(world, monkeypatch):
+    forget_alpha(world)
+    manager = world.manager()
+
+    def denied(*_args: object) -> None:
+        raise AaestroError(
+            category=ErrorCategory.STORAGE, code=ErrorCode.STOR_003, message="access store"
+        )
+
+    monkeypatch.setattr(manager.store, "names_of", locked)
+    monkeypatch.setattr(world.access, "revoke_identities", denied)
+
+    with capture_logs() as logs, pytest.raises(AaestroError) as caught:
+        await manager.teardown(world.ids["alice"])
+
+    assert caught.value.message == "locked"
+    [logged] = errors(logs, "deployment identities not revoked")
+    assert (logged["deployment_id"], logged["error_code"]) == (
+        world.ids["alice"],
+        ErrorCode.STOR_003,
+    )
+
+
+@pytest.mark.parametrize("status", ["ready", "starting"])
+async def test_a_failed_name_query_does_not_halt_the_teardown_of_a_deployment_that_is_not_lost(
+    world, monkeypatch, status
+):
+    """기록이 이름을 다 안다 — 이름 표를 한 번 못 읽었다고 정리를 시작하지 않을 이유가 없다."""
+    world.spoil("status", status)
+    manager, alice = world.manager(), world.ids["alice"]
+    real, asked = manager.store.names_of, []
+
+    def once(deployment_id: str) -> Any:
+        asked.append(deployment_id)
+        return locked() if len(asked) == 1 else real(deployment_id)
+
+    monkeypatch.setattr(manager.store, "names_of", once)
+
+    assert (await manager.teardown(alice)).status == "stopped"
+    assert world.containers("alice") == set()
 
 
 async def test_teardown_of_an_intact_ready_deployment_does_not_look_up_containers_by_deployment(

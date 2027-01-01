@@ -422,9 +422,17 @@ class McpSidecars:
             )
             left = True
         else:
-            left |= await self._drop_network(
-                agent, recorded or prehash_sidecar_network(deployment, agent)
-            )
+            # 행이 없으면 #889 이전 배포이거나 행을 잃은 배포다 — 둘 다 이 배포만의 이름이고, 없는
+            # 네트워크를 지우는 것은 아무 일도 아니므로 가르지 않고 둘 다 지운다 (#1283)
+            for network in (
+                [recorded]
+                if recorded
+                else [
+                    hashed_name(NameKind.NETWORK, deployment, agent),
+                    prehash_sidecar_network(deployment, agent),
+                ]
+            ):
+                left |= await self._drop_network(agent, network)
         if legacy_removed and not legacy_spared:
             await self._drop_network(agent, legacy_sidecar_network(agent))
         return left
