@@ -501,7 +501,8 @@ class McpTermination:
         if upstream.token is not None:
             # 프록시가 붙인 자격이 되비치지 않게 — 모델 API 종단과 같은 가림 (#390)
             headers = {k: redact(v, upstream.token) for k, v in headers.items()}
-        issued = answer.headers.get(SESSION_HEADER)
+        # httpx 는 값을 UTF-8 로 풀기도 한다 — 다음 요청이 같은 바이트로 돌려주게 latin-1 로 읽는다
+        issued = httpx.Headers(answer.headers.raw, encoding="latin-1").get(SESSION_HEADER)
         token = upstream.token
         if token is not None and issued is not None and redact(issued, token) != issued:
             # 세션 id 는 서명해 그대로 돌려줘야 쓸 수 있다 — 가리면 세션이 깨지고, 그대로면
@@ -659,6 +660,8 @@ def _returnable_id(request_id: Any) -> Any:
     JSON 이 아닌 수는 id 를 모를 때의 ``null`` 이다 (#1277)."""
     if isinstance(request_id, str):
         return request_id.encode("utf-8", "replace").decode()
+    if isinstance(request_id, bool):  # int 의 하위 타입이지만 JSON 의 수가 아니다
+        return None
     if isinstance(request_id, int) or (isinstance(request_id, float) and math.isfinite(request_id)):
         return request_id
     return None

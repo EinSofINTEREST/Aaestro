@@ -1020,21 +1020,38 @@ async def test_a_non_ascii_forwarded_header_reaches_the_server_byte_for_byte(tmp
 
 
 class NonAsciiSessionServer(Server):
+    def __init__(self, session: bytes) -> None:
+        super().__init__()
+        self.session = session
+
     def handle(self, request: httpx.Request) -> httpx.Response:
         response = super().handle(request)
-        response.headers = httpx.Headers([(b"mcp-session-id", b"s-\xff")])
+        response.headers = httpx.Headers([(b"mcp-session-id", self.session)])
         return response
 
 
-async def test_a_non_ascii_session_id_returns_to_the_server_byte_for_byte(tmp_path):
-    server = NonAsciiSessionServer()
+@pytest.mark.parametrize(
+    "session", [b"s-\xff", b"s-\xc3\xa9", "s-한".encode()], ids=["not-utf-8", "utf-8", "korean"]
+)
+async def test_a_non_ascii_session_id_returns_to_the_server_byte_for_byte(tmp_path, session):
+    server = NonAsciiSessionServer(session)
     async with client_for(termination(tmp_path, Identities(), server)) as client:
         opened = await post(client)
         [sealed] = [v for k, v in opened.headers.raw if k == b"mcp-session-id"]
         again = await post(client, **{"mcp-session-id": sealed})
 
     assert again.status_code == 200
-    assert dict(server.seen[1].headers.raw)[b"mcp-session-id"] == b"s-\xff"
+    assert dict(server.seen[1].headers.raw)[b"mcp-session-id"] == session
+
+
+async def test_a_non_ascii_session_id_carrying_the_proxy_credential_is_refused(tmp_path):
+    server = NonAsciiSessionServer(f"s-é-{TOKEN}".encode())
+    async with client_for(termination(tmp_path, Identities(), server)) as client:
+        response = await post(client)
+
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] == "CFG_001"
+    assert "mcp-session-id" not in response.headers and TOKEN not in response.text
 
 
 @pytest.mark.parametrize("held", [False, True], ids=["denied", "held"])
@@ -1050,8 +1067,22 @@ async def test_a_non_ascii_session_id_returns_to_the_server_byte_for_byte(tmp_pa
         (b"1.5", 1.5),
         (b"9" * 400, int("9" * 400)),
         (b"null", None),
+        (b"true", None),
+        (b"false", None),
     ],
-    ids=["surrogate", "nan", "infinity", "overflow", "list", "korean", "fraction", "big", "null"],
+    ids=[
+        "surrogate",
+        "nan",
+        "infinity",
+        "overflow",
+        "list",
+        "korean",
+        "fraction",
+        "big",
+        "null",
+        "true",
+        "false",
+    ],
 )
 async def test_a_refusal_keeps_its_shape_when_the_request_id_cannot_be_encoded(
     tmp_path, raw_id, returned, held
