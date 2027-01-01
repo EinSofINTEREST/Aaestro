@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import ssl
 from pathlib import Path
 from typing import Annotated
 
@@ -26,7 +27,7 @@ from aaestro.access.client import DEPLOYMENT_UNREPORTED, AskOutcome, DecisionSou
 from aaestro.access.model import MAX_CREDENTIAL_CHARS, MAX_TARGET_CHARS, AskStatus
 from aaestro.catalog import Catalog
 from aaestro.egress.connect import EgressMode
-from aaestro.egress.mcp import McpTermination, McpUpstreams
+from aaestro.egress.mcp import McpTermination, McpUpstreams, failure_fields
 from aaestro.egress.providers import create_provider_app
 from aaestro.egress.redact import REDACTED
 from tests.fixtures.keys import RESEARCHER, WRITER
@@ -1304,6 +1305,27 @@ async def test_an_unreachable_server_is_logged_with_its_root_cause_but_no_text(t
     assert unreachable["errno"] == 111
     assert unreachable["error_code"] == "NET_001"
     assert "leaked" not in str(logs)
+
+
+def test_a_multi_address_failure_is_logged_by_its_first_refusal():
+    """주소가 둘 이상이면 anyio 가 실패를 묶는다 — 묶음 이름은 원인이 아니다 (#1285)."""
+    err, attempts = httpx.ConnectError("x"), OSError("all attempts failed")
+    refused = [ConnectionRefusedError(111, "::1"), ConnectionRefusedError(111, "127.0.0.1")]
+    err.__cause__, attempts.__cause__ = attempts, ExceptionGroup("attempts", refused)
+
+    assert failure_fields(err) == {
+        "cause": "ConnectError",
+        "root_cause": "ConnectionRefusedError",
+        "errno": 111,
+    }
+
+
+def test_a_tls_failure_is_logged_without_its_ssl_code_as_an_errno():
+    """SSL 코드는 OS errno 가 아니다 — 2 를 실으면 ENOENT 로 읽힌다 (#1285)."""
+    err = httpx.ConnectError("x")
+    err.__cause__ = ssl.SSLWantReadError(2, "want read")
+
+    assert failure_fields(err) == {"cause": "ConnectError", "root_cause": "SSLWantReadError"}
 
 
 async def test_a_cyclic_cause_chain_still_ends(tmp_path):

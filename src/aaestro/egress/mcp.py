@@ -25,6 +25,7 @@ import hmac
 import json
 import math
 import secrets
+import ssl
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from http.cookiejar import CookieJar, DefaultCookiePolicy
@@ -225,12 +226,20 @@ def failure_fields(err: Exception) -> dict[str, Any]:
     """
     root: BaseException = err
     for _ in range(MAX_CAUSE_DEPTH):
+        if isinstance(root, BaseExceptionGroup):  # 주소가 둘 이상인 호스트의 연결 실패 (anyio)
+            root = root.exceptions[0]
+            continue
         deeper = root.__cause__ or root.__context__
         if deeper is None:
             break
         root = deeper
     fields: dict[str, Any] = {"cause": type(err).__name__, "root_cause": type(root).__name__}
-    if isinstance(root, OSError) and isinstance(root.errno, int):
+    # SSLError 의 errno 는 OS errno 가 아니라 SSL 코드다 — 실으면 다른 오류로 읽힌다
+    if (
+        isinstance(root, OSError)
+        and not isinstance(root, ssl.SSLError)
+        and isinstance(root.errno, int)
+    ):
         fields["errno"] = root.errno
     return fields
 
