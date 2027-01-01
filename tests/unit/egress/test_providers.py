@@ -92,6 +92,20 @@ async def test_the_agent_identity_is_swapped_for_the_provider_key():
     assert sent.headers["anthropic-version"] == "2023-06-01"
 
 
+@pytest.mark.parametrize("name", ["content-type", "accept", "user-agent", "anthropic-beta"])
+@pytest.mark.parametrize("value", [b"\xff", "한글".encode()], ids=["latin-1", "utf-8"])
+async def test_a_non_ascii_forwarded_header_reaches_the_provider_byte_for_byte(name, value):
+    """값 판단은 provider 가 한다 — 프록시는 받은 바이트를 그대로 넘긴다 (#1277)."""
+    provider = Provider()
+    async with app_for(Registry(), provider) as client:
+        response = await call(client, **{name: value})
+
+    assert response.status_code == 200
+    [sent] = provider.seen
+    assert [v for k, v in sent.headers.raw if k.lower() == name.encode()] == [value]
+    assert sent.headers["x-api-key"] == KEY
+
+
 async def test_a_bearer_identity_is_accepted_too():
     provider = Provider()
     async with app_for(Registry(), provider) as client:

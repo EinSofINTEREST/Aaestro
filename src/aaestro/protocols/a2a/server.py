@@ -856,7 +856,7 @@ class SdkRefusalCounter:
             # 클라이언트가 본문을 다 보내기 전에 끊었다 — 거절이 아니고 답할 상대도 없다
             return
         try:
-            json.loads(body)
+            body = _with_encodable_id(body)
         except (ValueError, RecursionError):
             # 원인 문자열을 싣지 않는다 — 깨진 UTF-8 의 메시지는 받은 바이트를 되비춘다
             await self._answer(send, build_error_response(None, JSONParseError()))
@@ -916,6 +916,20 @@ class SdkRefusalCounter:
             headers.append((b"connection", b"close"))
         await send({"type": "http.response.start", "status": 200, "headers": headers})
         await send({"type": "http.response.body", "body": content})
+
+
+def _with_encodable_id(body: bytes) -> bytes:
+    """요청 ``id`` 의 짝 없는 surrogate 를 치환한 본문 — 그 밖의 본문은 받은 바이트 그대로다.
+
+    SDK 는 받은 id 를 모든 응답에 되싣고, UTF-8 로 쓸 수 없으면 응답 대신 500 이 된다 (#1277)."""
+    request = json.loads(body)
+    request_id = request.get("id") if isinstance(request, dict) else None
+    if not isinstance(request_id, str):
+        return body
+    encodable = request_id.encode("utf-8", "replace").decode()
+    if encodable == request_id:
+        return body
+    return json.dumps({**request, "id": encodable}).encode()
 
 
 def _error_code(body: bytes) -> int | None:

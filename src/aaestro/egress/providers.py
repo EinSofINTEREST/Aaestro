@@ -376,7 +376,8 @@ async def _forward(
             request.method,
             f"{base}/{endpoint}",
             params=request.query_params,
-            headers=headers,
+            # ASGI 가 latin-1 로 푼 값을 받은 바이트 그대로 보낸다 (#1277)
+            headers=httpx.Headers(headers, encoding="latin-1"),
             content=body,
         )
         try:

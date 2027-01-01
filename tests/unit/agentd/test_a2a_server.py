@@ -1097,6 +1097,40 @@ def _surrogate_body() -> dict:
     return MessageToDict(pb.SendMessageRequest(message=message))
 
 
+@pytest.mark.parametrize("mode", ["injected", "registry_mode"])
+@pytest.mark.parametrize("method", ["SendMessage", "SendStreamingMessage", "GetTask", "NoSuch"])
+@pytest.mark.parametrize(
+    ("raw_id", "returned"),
+    [(b'"\\ud800"', "?"), (b"NaN", None), (b'"\xed\x95\x9c"', "한"), (b"7", 7)],
+    ids=["surrogate", "nan", "korean", "number"],
+)
+async def test_a_request_id_that_cannot_be_encoded_does_not_break_the_answer(
+    mode, method, raw_id, returned, request
+):
+    """응답에 실을 수 없는 id 만 바뀐다 — 성공도 거절도 500 이 되지 않는다 (#1277)."""
+    from aaestro.core.agent import TaskResult
+    from tests.fixtures.builders import make_task
+
+    async def done(task):
+        return TaskResult.completed(task, output={"answer": "ok"})
+
+    request.getfixturevalue(mode)
+    app = build_a2a_app(manifest(PLANNER), done)
+    headers = _admitted_headers(mode, app)
+    task = make_task().model_copy(update={"run_id": "direct-t"})  # run 참여를 묻지 않는 태스크
+    body = _rpc(method, _sent(task) if method.startswith("Send") else {"id": "t"})
+
+    answer = await _raw(app, body.replace(b'"probe"', raw_id), headers)
+
+    assert answer.status_code == 200
+    text = answer.text
+    if answer.headers["content-type"].startswith("text/event-stream"):
+        text = next(x for x in text.splitlines() if x.startswith("data:")).removeprefix("data:")
+    assert json.loads(text)["id"] == returned
+    accepted = method.startswith("Send") and raw_id != b"NaN"
+    assert ("result" in json.loads(text)) is accepted
+
+
 ADMITTED_REFUSALS = {
     "surrogate": (_surrogate_body, "validation:VAL_002", "malformed", ErrorCode.A2A_003),
     "deep": (_deep_body, "a2a:A2A_005", "too_deep", ErrorCode.A2A_005),

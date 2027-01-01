@@ -23,6 +23,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import math
 import secrets
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
@@ -353,7 +354,7 @@ class McpTermination:
             return []
         try:
             parsed = json.loads(body)
-        except ValueError:
+        except (ValueError, RecursionError):
             return _http_error(refusal(400, ErrorCode.VAL_002, "mcp request is not JSON"))
         messages = parsed if isinstance(parsed, list) else [parsed]
         calls: list[tuple[Any, str, str]] = []
@@ -488,9 +489,7 @@ class McpTermination:
             return _http_error(
                 refusal(403, ErrorCode.ACC_001, "remote mcp server resolves to a private address")
             )
-        outbound = self._outbound(request, parts, address, upstream, body)
-        if session is not None:
-            outbound.headers[SESSION_HEADER] = session
+        outbound = self._outbound(request, parts, address, upstream, body, session)
         try:
             answer = await self.http.send(outbound, stream=True)
         except httpx.HTTPError as err:
@@ -556,11 +555,17 @@ class McpTermination:
         return public[0] if public else None
 
     def _outbound(
-        self, request: Request, parts: Any, address: str, upstream: McpUpstream, body: bytes
+        self,
+        request: Request,
+        parts: Any,
+        address: str,
+        upstream: McpUpstream,
+        body: bytes,
+        session: str | None,
     ) -> httpx.Request:
         host = f"[{address}]" if ":" in address else address
         netloc = f"{host}:{parts.port}" if parts.port else host
-        # 세션 id 는 서명을 벗긴 값으로 호출자가 따로 싣는다. 목록으로 둬 중복 헤더도 그대로 간다 —
+        # 세션 id 는 서명을 벗긴 값으로 따로 싣는다. 목록으로 둬 중복 헤더도 그대로 간다 —
         # 합치면 upstream 의 중복 라우팅 헤더 거절 (HEADER_MISMATCH) 을 프록시가 흐린다 (#645)
         headers = [
             (k, v)
@@ -572,11 +577,14 @@ class McpTermination:
         headers.append(("host", parts.netloc))
         if upstream.token is not None:
             headers.append(("authorization", f"Bearer {upstream.token}"))
+        if session is not None:
+            headers.append((SESSION_HEADER, session))
         extensions = {"sni_hostname": parts.hostname} if parts.scheme == "https" else {}
         return self.http.build_request(
             request.method,
             urlunsplit((parts.scheme, netloc, parts.path or "/", parts.query, "")),
-            headers=headers,
+            # ASGI 가 latin-1 로 푼 값을 받은 바이트 그대로 보낸다 — 판단은 서버가 한다 (#1277)
+            headers=httpx.Headers(headers, encoding="latin-1"),
             content=body,
             extensions=extensions,
         )
@@ -630,7 +638,7 @@ async def _disconnected(request: Request) -> None:
 def _parsed_or_none(body: bytes) -> Any:
     try:
         return json.loads(body) if body else None
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
 
 
@@ -646,13 +654,23 @@ def _http_error(refused: Refusal) -> JSONResponse:
     return JSONResponse(status_code=status, content=refusal_body(err))
 
 
+def _returnable_id(request_id: Any) -> Any:
+    """응답에 실을 수 있는 JSON-RPC id — 짝 없는 surrogate 는 치환하고, 문자열 · 수가 아닌 값과
+    JSON 이 아닌 수는 id 를 모를 때의 ``null`` 이다 (#1277)."""
+    if isinstance(request_id, str):
+        return request_id.encode("utf-8", "replace").decode()
+    if isinstance(request_id, int) or (isinstance(request_id, float) and math.isfinite(request_id)):
+        return request_id
+    return None
+
+
 def _rpc_error(request_id: Any, refused: Refusal) -> JSONResponse:
     _status, err = refused
     return JSONResponse(
         status_code=200,
         content={
             "jsonrpc": "2.0",
-            "id": request_id,
+            "id": _returnable_id(request_id),
             "error": {
                 "code": DENIED_RPC_CODE,
                 "message": f"{err.code}: {err.message}",

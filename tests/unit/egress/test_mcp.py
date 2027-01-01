@@ -22,8 +22,8 @@ from mcp_types.jsonrpc import HEADER_MISMATCH
 from mcp_types.version import LATEST_MODERN_VERSION
 from pydantic import Field
 
-from aaestro.access.client import DEPLOYMENT_UNREPORTED, DecisionSource
-from aaestro.access.model import MAX_CREDENTIAL_CHARS, MAX_TARGET_CHARS
+from aaestro.access.client import DEPLOYMENT_UNREPORTED, AskOutcome, DecisionSource
+from aaestro.access.model import MAX_CREDENTIAL_CHARS, MAX_TARGET_CHARS, AskStatus
 from aaestro.catalog import Catalog
 from aaestro.egress.connect import EgressMode
 from aaestro.egress.mcp import McpTermination, McpUpstreams
@@ -993,6 +993,103 @@ async def test_a_duplicated_routing_header_is_refused_through_the_proxy_as_it_is
     assert direct.status_code == 400 and direct.json()["error"]["code"] == HEADER_MISMATCH
     assert proxied.status_code == 400, "프록시를 거친 중복 헤더가 합쳐져 통과했다"
     assert proxied.json()["error"]["code"] == HEADER_MISMATCH
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("accept", b"\xff"),
+        ("content-type", b"\xff"),
+        ("mcp-name", b"\xff"),
+        ("last-event-id", b"\xff"),
+        ("mcp-protocol-version", b"\xff"),
+        ("mcp-param-q", "한글".encode()),
+    ],
+    ids=lambda v: v if isinstance(v, str) else "",
+)
+async def test_a_non_ascii_forwarded_header_reaches_the_server_byte_for_byte(tmp_path, name, value):
+    """값 판단은 MCP 서버가 한다 — 프록시는 받은 바이트를 그대로 넘긴다 (#1277)."""
+    server = Server()
+    async with client_for(termination(tmp_path, Identities(), server)) as client:
+        response = await post(client, **{name: value})
+
+    assert response.status_code == 200
+    [sent] = server.seen
+    assert [v for k, v in sent.headers.raw if k.lower() == name.encode()] == [value]
+    assert sent.headers["authorization"] == f"Bearer {TOKEN}"
+
+
+class NonAsciiSessionServer(Server):
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        response = super().handle(request)
+        response.headers = httpx.Headers([(b"mcp-session-id", b"s-\xff")])
+        return response
+
+
+async def test_a_non_ascii_session_id_returns_to_the_server_byte_for_byte(tmp_path):
+    server = NonAsciiSessionServer()
+    async with client_for(termination(tmp_path, Identities(), server)) as client:
+        opened = await post(client)
+        [sealed] = [v for k, v in opened.headers.raw if k == b"mcp-session-id"]
+        again = await post(client, **{"mcp-session-id": sealed})
+
+    assert again.status_code == 200
+    assert dict(server.seen[1].headers.raw)[b"mcp-session-id"] == b"s-\xff"
+
+
+@pytest.mark.parametrize("held", [False, True], ids=["denied", "held"])
+@pytest.mark.parametrize(
+    ("raw_id", "returned"),
+    [
+        (b'"\\ud800"', "?"),
+        (b"NaN", None),
+        (b"-Infinity", None),
+        (b"1e999", None),
+        (b'["\\ud800"]', None),
+        (b'"\xed\x95\x9c"', "한"),
+        (b"1.5", 1.5),
+        (b"9" * 400, int("9" * 400)),
+        (b"null", None),
+    ],
+    ids=["surrogate", "nan", "infinity", "overflow", "list", "korean", "fraction", "big", "null"],
+)
+async def test_a_refusal_keeps_its_shape_when_the_request_id_cannot_be_encoded(
+    tmp_path, raw_id, returned, held
+):
+    """실을 수 없는 id 만 바뀐다 — 상태와 에러는 평범한 id 의 거절과 같다 (#1277)."""
+    registry, server = Identities(), Server()
+    if held:
+        registry.asking.add("corp/search")
+        registry.outcomes["corp/search"] = AskOutcome(AskStatus.DENIED)
+    else:
+        registry.allowed.discard("corp/search")
+    plain = json.dumps(tool_call("search", 7)).encode()
+    async with client_for(termination(tmp_path, registry, server)) as client:
+        expected = await post(client, body=plain)
+        response = await post(client, body=plain.replace(b'"id": 7', b'"id": ' + raw_id))
+
+    assert response.status_code == expected.status_code == 200
+    assert response.json() == {**expected.json(), "id": returned}
+    assert response.json()["error"]["data"]["code"] == "ACC_001"
+    assert server.seen == []
+
+
+@pytest.mark.parametrize("where", ["body", "arguments"])
+async def test_a_deeply_nested_body_is_refused_like_a_broken_one(tmp_path, where):
+    """파서의 재귀 한도를 넘는 본문도 깨진 JSON 과 같은 거절이다 (#1277)."""
+    registry, server = Identities(), Server()
+    nested = b"[" * 200_000 + b"]" * 200_000
+    body = nested
+    if where == "arguments":
+        call = {**tool_call("search"), "params": {"name": "search", "arguments": "@"}}
+        body = json.dumps(call).encode().replace(b'"@"', nested)
+    async with client_for(termination(tmp_path, registry, server)) as client:
+        broken = await post(client, body=b"not json")
+        response = await post(client, body=body)
+
+    assert (response.status_code, response.content) == (400, broken.content)
+    assert response.json()["error"]["code"] == "VAL_002"
+    assert (registry.asked, server.seen) == ([], [])
 
 
 @pytest.mark.parametrize("path", list(BREAKS))
