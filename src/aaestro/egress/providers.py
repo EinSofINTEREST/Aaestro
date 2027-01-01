@@ -382,13 +382,14 @@ async def _forward(
         )
         try:
             answer = await client.send(outbound, stream=True)
-        except httpx.HTTPError as err:
+        except (httpx.HTTPError, httpx.InvalidURL) as err:
+            # 종류만 남긴다 — 예외 문자열에 upstream 이 준 값 (``location``) 이 실린다 (#1285)
             log.warning(
                 "provider upstream unreachable",
                 agent=verdict.agent or "",
                 resource=upstream.resource.value,
                 target=upstream.target,
-                exc_info=err,
+                cause=type(err).__name__,
             )
             return _error(refusal(502, ErrorCode.NET_001, "provider unreachable"))
         if answer.status_code != RATE_LIMITED:

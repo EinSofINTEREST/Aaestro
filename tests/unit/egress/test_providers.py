@@ -908,6 +908,42 @@ async def test_a_broken_stream_still_closes_the_upstream_response(path):
     assert stream.closed, "upstream 응답이 닫히지 않았다"
 
 
+@pytest.mark.parametrize("location", ["http://evil.example:leaked/", "leaked:path"])
+async def test_an_unparsable_location_is_a_502_logged_without_the_value(location):
+    """httpx 는 리다이렉트를 따르지 않아도 ``location`` 을 풀고 예외에 값을 싣는다 (#1285)."""
+    registry = Registry()
+    registry.allowed.add("anthropic")
+    app = create_provider_app(
+        registry,
+        {
+            "anthropic": Upstream(
+                base_url="https://api.anthropic.com",
+                target="anthropic",
+                api_key=KEY,
+                endpoints=ANTHROPIC_ENDPOINTS,
+                request_headers=ANTHROPIC_REQUEST_HEADERS,
+            )
+        },
+        http=httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(302, headers={"location": location})
+            )
+        ),
+    )
+    with capture_logs() as logs:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://egress"
+        ) as client:
+            response = await call(client)
+
+    assert "leaked" not in str(logs) + response.text
+    assert response.status_code == 502
+    (unreachable,) = [e for e in logs if e["event"] == "provider upstream unreachable"]
+    assert unreachable["cause"] in ("RemoteProtocolError", "InvalidURL")
+    assert unreachable["target"] == "anthropic"
+    assert "exc_info" not in unreachable
+
+
 async def test_an_upstream_that_breaks_mid_stream_is_logged_as_that_upstream_not_internal():
     """#980 — 200 의 일부를 보낸 뒤 upstream 이 끊기면 프록시 내부 오류 (ERROR INTERNAL_001) 가
     아니라 어느 provider 인지 남는다. 예외는 다시 올라간다 — 연결은 서버가 끊는다."""

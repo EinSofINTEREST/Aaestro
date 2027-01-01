@@ -492,10 +492,11 @@ class McpTermination:
         outbound = self._outbound(request, parts, address, upstream, body, session)
         try:
             answer = await self.http.send(outbound, stream=True)
-        except httpx.HTTPError as err:
+        except (httpx.HTTPError, httpx.InvalidURL) as err:
+            # 종류만 남긴다 — 예외 문자열에 upstream 이 준 값 (``location``) 이 실린다 (#1285)
             log.warning("mcp upstream unreachable", agent=agent,
                         resource=ResourceKind.EGRESS.value, target=upstream.target,
-                        exc_info=err)  # fmt: skip
+                        cause=type(err).__name__)  # fmt: skip
             return _http_error(refusal(502, ErrorCode.NET_001, "remote mcp server unreachable"))
         # httpx 는 값을 UTF-8 로 풀기도 한다 — 받은 바이트 그대로 돌려주게 latin-1 로 읽는다 (#1281)
         received = httpx.Headers(answer.headers.raw, encoding="latin-1")

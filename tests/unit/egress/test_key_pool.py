@@ -398,14 +398,14 @@ async def test_a_fallback_send_while_every_key_rests_is_never_resent():
     assert seen == [FIRST]
 
 
-# --- 가릴 수 없는 짧은 자격 (#903) ----------------------------------------------
+# --- 가릴 수 없는 짧은 자격 (#903) · 헤더에 실을 수 없는 자격 (#1285) -----------
 
 LONG_ENOUGH = "abcdefghijklmnop"[:MIN_SECRET_BYTES]
 TOO_SHORT = LONG_ENOUGH[:-1]
 JEV = json.dumps({"jev": {"kind": "jev", "base_url": "https://api.typesafe.ai", "locales": ["en"]}})
 
 
-@pytest.mark.parametrize(
+CREDENTIAL_SETTINGS = pytest.mark.parametrize(
     ("extra", "where"),
     [
         ({"ANTHROPIC_API_KEY": "{key}"}, ["ANTHROPIC_API_KEY"]),
@@ -421,6 +421,9 @@ JEV = json.dumps({"jev": {"kind": "jev", "base_url": "https://api.typesafe.ai", 
     ],
     ids=["single", "list", "decision", "mcp"],
 )
+
+
+@CREDENTIAL_SETTINGS
 def test_a_credential_shorter_than_the_masking_minimum_refuses_to_start(extra, where):
     """가림이 원문을 지키는 최소 길이에서는 뜨고, 한 바이트 짧으면 위치만 실어 거절한다."""
     fill = lambda key: {k: v.replace("{key}", key) for k, v in extra.items()}  # noqa: E731
@@ -442,12 +445,24 @@ def test_the_short_entry_of_a_key_list_is_named_by_its_position():
     assert "entry 2 of" in caught.value.message
 
 
-def test_the_minimum_counts_utf8_bytes_not_characters():
-    """latin-1 로 쓸 수 없는 키는 UTF-8 바이트로 잰다 — 4글자 · 8바이트 키는 뜬다."""
-    key = "가나ab"
-    assert len(key) < MIN_SECRET_BYTES <= len(key.encode())
+@CREDENTIAL_SETTINGS
+def test_a_credential_that_latin_1_cannot_carry_refuses_to_start(extra, where):
+    """헤더는 latin-1 로 나간다 — 못 싣는 자격은 요청의 500 이 아니라 기동이 거절한다 (#1285)."""
+    fill = lambda key: {k: v.replace("{key}", key) for k, v in extra.items()}  # noqa: E731
 
-    settings({**REGISTRY_ENV, "ANTHROPIC_API_KEY": key})
+    settings({**REGISTRY_ENV, **fill("éàüöéàüö")})
+    # 짝 없는 surrogate 는 환경변수의 깨진 UTF-8 바이트다 (surrogateescape)
+    for key in ("sk-가나다라-0001", "sk-euro-€-0001", "sk-broken-\udcff-0001"):
+        with pytest.raises(AaestroError) as caught:
+            settings({**REGISTRY_ENV, **fill(key)})
+
+        assert caught.value.code == "CFG_001"
+        assert "latin-1" in caught.value.message
+        assert caught.value.details["settings"] == where
+        assert ("entry 2 of" in caught.value.message) == (where == ["ANTHROPIC_API_KEYS"])
+        shown = str(caught.value) + str(caught.value.details)
+        assert not any(piece in shown for piece in (key, *key.split("-")[1:]))
+        assert caught.value.__cause__ is None and caught.value.__context__ is None
 
 
 @pytest.mark.parametrize(

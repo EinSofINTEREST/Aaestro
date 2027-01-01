@@ -1255,6 +1255,27 @@ async def test_a_broken_mcp_stream_still_closes_the_upstream_response(tmp_path, 
     assert stream.closed, "upstream 응답이 닫히지 않았다"
 
 
+@pytest.mark.parametrize("location", ["http://evil.example:leaked/", "leaked:path"])
+async def test_an_unparsable_location_is_a_502_logged_without_the_value(tmp_path, location):
+    """httpx 는 리다이렉트를 따르지 않아도 ``location`` 을 풀고 예외에 값을 싣는다 (#1285)."""
+    http = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(302, headers={"location": location})
+        )
+    )
+    target = termination(tmp_path, Identities(), Server(), http=http)
+    with structlog.testing.capture_logs() as logs:
+        async with client_for(target) as client:
+            response = await post(client)
+
+    assert "leaked" not in str(logs) + response.text
+    assert response.status_code == 502
+    (unreachable,) = [e for e in logs if e["event"] == "mcp upstream unreachable"]
+    assert unreachable["cause"] in ("RemoteProtocolError", "InvalidURL")
+    assert unreachable["target"] == "mcp.corp.example"
+    assert "exc_info" not in unreachable
+
+
 async def test_a_remote_mcp_server_that_breaks_mid_stream_is_logged_by_its_name(tmp_path):
     """#980 — 도중에 끊긴 upstream 은 어느 서버인지 남는다. 내부 오류 (ERROR) 가 아니다."""
     stream = TrackedStream(fail=True)
