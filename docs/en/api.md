@@ -103,7 +103,7 @@ The channel token ([channels.md](channels.md#the-channel-token)) reaches session
 operator token and an operator login session get the same) and — only for a session the channel created (`created_by`) — session lookup and
 posting a message (`GET /v1/sessions/{id}`, `POST /v1/sessions/{id}/messages`), and — only for a run the channel
 submitted (the run record's `submitted_by`, which the runs of a channel session carry) — run lookup, gate
-lookup, gate decisions and steer. For any other session or run (an operator's, an unknown one, a malformed
+lookup, gate decisions, steer and rating (`POST /v1/runs/{id}/feedback`, not reading feedback). For any other session or run (an operator's, an unknown one, a malformed
 id, a `direct-` run with no record) those routes answer the same `401` as any other route the token does not
 reach, so the existence is not revealed. Run submission, direct invoke, the deployment list and session
 listing and closing are operator-only. Session lookup carries `carried_to`: the id of the session that took this
@@ -1550,7 +1550,8 @@ signals still need the graph at the version the run started with — if the vers
 run ends, they are not stored (the same WARN as a failed write). When the run ends as `completed`, `failed` or `stopped`
 (driver exit, a control plane shutdown that stops the driver, reject, a drain of a waiting run, gate expiry) the declared signals are read from the checkpoint and
 stored. A run of a fork continues the source checkpoint's counts, so the attempts and passes of the source before the fork point are part of its signals. A run that closes as `failed` because its fork could not be prepared also records its end signals. A failed write does not change the run's result — it is a WARN `run feedback not recorded`; a cancellation (such as a control plane shutdown) that arrives while the end signals are being recorded waits for them, but a second one (the shutdown timeout) stops the read, and reading the checkpoint is limited to 10 seconds (past it, the same WARN); then, or when the process is killed meanwhile, they are not stored and nothing records them again. When a resume in the same control plane takes the run over meanwhile, the signals of the earlier attempt are dropped; a resume by another control plane is not detected. Operator token
-only; a channel token is refused.
+only, except that the `POST` also takes the channel token for a run the channel submitted
+([channels](channels.md#the-channel-token)); for any other run, and for both `GET`s, the channel token is refused (`401`).
 
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
@@ -1561,7 +1562,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 | Field | |
 |---|---|
 | `rating` | `up` or `down`. |
-| `by` | Who rates, for the audit trail. Required; the same rule and caveat as the `by` of a [steer](#post-v1runsrun_idsteer). |
+| `by` | Who rates, for the audit trail. Required; the same rule and caveat as the `by` of a [steer](#post-v1runsrun_idsteer). For a comment from a chat channel it is the person who replied, who may never have rated. |
 | `comment` | Optional, at most 1000 characters, no control characters. It is stored but never returned or logged — responses carry `comment_chars` only. |
 
 `201`: `{"run_id", "seq"}`. Ratings are append-only. `seq` is a store-wide counter that moves to a new value on every
@@ -1587,9 +1588,12 @@ empty).
 | `404` | `NF_001` | There is no record: the run is unknown, the record was pruned by `aaestro feedback-prune`, or its graph did not declare `feedback` when it started (for a rating: or did not declare `human_rating`). |
 | `400` | `VAL_002` | The body is malformed or has an unknown key, `rating` is not `up` or `down`, `by` breaks its rule, or `comment` is too long or has control characters. The received value is not echoed. |
 
-The audit log line `run feedback rating recorded` carries `run_id`, `graph`, `rating` and `comment_chars`. Records past
-`retention_days` are deleted by [`aaestro feedback-prune`](modules.md#feedback-collection), not by these routes; channel
-ratings are not part of this route set yet.
+The audit log line `run feedback rating recorded` carries `run_id`, `graph`, `rating`, `comment_chars`,
+`requested_by` (`operator` | `channel`, the token that asked) and `submitted_by` (who submitted the run). Records past
+`retention_days` are deleted by [`aaestro feedback-prune`](modules.md#feedback-collection), not by these routes. Ratings from
+a chat channel (`by` starts with `channel:`) come through the same `POST`: see [channels](channels.md#3-what-happens-to-a-message), step 11.
+A comment added there is one more rating with the same value and the `comment`. Its `by` is the person who replied, not
+the one who rated, so counting raters by `by` also counts people who only commented (`comment_chars` above 0).
 
 ### `POST /v1/runs/{run_id}/steer`
 

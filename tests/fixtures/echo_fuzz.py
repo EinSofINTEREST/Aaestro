@@ -174,7 +174,7 @@ RICH_CHANNEL: dict[str, Any] = {
                     "compactor": "writer",
                     "compactor_template": "summarize_session",
                 },
-                "deliver": ["run_result", "run_failed", "approval_request"],
+                "deliver": ["run_result", "run_failed", "approval_request", "feedback_prompt"],
                 "followup": "steer",
             },
             {

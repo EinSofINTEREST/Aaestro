@@ -1,6 +1,7 @@
 """Run feedback routes — operator ratings and recorded signals (#1090).
 
-운영자 라우터에만 붙는 피드백 표면. 평가 ``comment`` 본문은 응답 · 로그에 싣지 않는다 (글자 수만).
+피드백 표면. 평가 접수만 채널이 제출한 run 에 한해 채널 토큰에도 열리고 (#1092) 조회는 운영자
+전용이다. 평가 ``comment`` 본문은 응답 · 로그에 싣지 않는다 (글자 수만).
 """
 
 from __future__ import annotations
@@ -9,7 +10,7 @@ import asyncio
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import structlog
-from fastapi import APIRouter, Body, Query, status
+from fastapi import APIRouter, Body, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from aaestro.core.agent import MAX_STEER_BY_CHARS, steer_issuer_problem
@@ -18,11 +19,14 @@ from aaestro.orchestrator.bodies import parsed
 from aaestro.orchestrator.feedback import FeedbackRecord, FeedbackStore, Rating
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from aaestro.orchestrator.runs import RunService
     from aaestro.orchestrator.runstore import RunStore
 
 log = structlog.get_logger(__name__)
 
+RATING_ROUTE = "/v1/runs/{run_id}/feedback"
 MAX_FEEDBACK_COMMENT_CHARS = 1000
 """평가 ``comment`` 의 길이 상한 — 결정 ``reason`` 과 같은 값."""
 
@@ -92,14 +96,23 @@ def _view(record: FeedbackRecord, store: RunStore) -> dict[str, Any]:
     }
 
 
-def mount_feedback(api: APIRouter, runs: RunService, feedback: FeedbackStore) -> None:
-    """피드백 라우트를 운영자 라우터에 붙인다."""
+def mount_feedback(
+    api: APIRouter,
+    channel_runs: APIRouter,
+    runs: RunService,
+    feedback: FeedbackStore,
+    requesters: Callable[[Request], dict[str, str]],
+) -> None:
+    """평가 접수는 채널 run 라우터에, 조회 둘은 운영자 라우터에 붙인다.
+
+    ``requesters`` 는 감사 줄의 제출 · 요청 주체를 낸다 (`control._requesters`).
+    """
 
     async def views(records: list[FeedbackRecord]) -> list[dict[str, Any]]:
         return await asyncio.to_thread(lambda: [_view(r, runs.store) for r in records])
 
-    @api.post("/v1/runs/{run_id}/feedback", status_code=status.HTTP_201_CREATED)
-    async def rate_run(run_id: str, body: Annotated[Any, Body()]) -> dict[str, Any]:
+    @channel_runs.post(RATING_ROUTE, status_code=status.HTTP_201_CREATED)
+    async def rate_run(http: Request, run_id: str, body: Annotated[Any, Body()]) -> dict[str, Any]:
         """Append a human rating to a run's feedback record.
 
         기록이 없거나 run 시작 때 ``human_rating`` 이 선언되지 않았으면 ``NF_001`` 이다.
@@ -131,6 +144,7 @@ def mount_feedback(api: APIRouter, runs: RunService, feedback: FeedbackStore) ->
             graph=record.graph,
             rating=request.rating,
             comment_chars=len(request.comment or ""),
+            **requesters(http),
         )
         return {"run_id": run_id, "seq": seq}
 
@@ -157,4 +171,4 @@ def mount_feedback(api: APIRouter, runs: RunService, feedback: FeedbackStore) ->
         }
 
 
-__all__ = ["MAX_FEEDBACK_COMMENT_CHARS", "RatingRequest", "mount_feedback"]
+__all__ = ["MAX_FEEDBACK_COMMENT_CHARS", "RATING_ROUTE", "RatingRequest", "mount_feedback"]

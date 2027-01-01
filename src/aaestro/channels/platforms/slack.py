@@ -43,7 +43,7 @@ MAX_TEXT_CHARS = 4000
 MAX_LABEL_UNITS = 75
 """Block Kit 버튼 텍스트 상한."""
 MAX_SECTION_CHARS = 3000
-"""Block Kit section 텍스트 상한 — 전체 본문은 최상위 ``text`` (알림 · 접근성 대체) 에 남는다."""
+"""Block Kit section 텍스트 상한 — 넘는 본문은 section 여럿으로 나눈다."""
 AUTH_ERRORS = frozenset(
     {"invalid_auth", "not_authed", "token_revoked", "token_expired", "account_inactive",
      "missing_scope", "not_allowed_token_type"}
@@ -77,6 +77,7 @@ class SlackAdapter:
     """
 
     platform = "slack"
+    replies_nest = False
 
     def __init__(
         self,
@@ -375,6 +376,8 @@ def _message(frame: dict[str, Any]) -> tuple[InboundMessage | None, str]:
         is_direct=direct,
         text=text,
         reply_to=_reply_anchor(thread, anchor, direct=direct),
+        # thread 뿌리 자신도 thread_ts 를 실을 수 있다 (자기 ts) — 답글이 아니다
+        replied_to=thread if isinstance(thread, str) and thread != ts else None,
     ), ""
 
 
@@ -437,7 +440,7 @@ def _press(frame: dict[str, Any]) -> tuple[InboundMessage | None, str]:
 
 
 def _blocks(text: str, buttons: tuple[Any, ...]) -> list[dict[str, Any]]:
-    """Section + one actions block; ``action_id`` is the index, the value is opaque."""
+    """Sections + one actions block; ``action_id`` is the index, the value is opaque."""
     labels = [button.label.translate(_ESCAPES) for button in buttons]
     if any(
         len(label) > MAX_LABEL_UNITS for label in labels
@@ -459,17 +462,21 @@ def _blocks(text: str, buttons: tuple[Any, ...]) -> list[dict[str, Any]]:
     actions = {"type": "actions", "elements": elements}
     if not text:  # section 텍스트는 최소 1자 — 본문이 없으면 버튼만 보낸다
         return [actions]
-    return [
-        {
-            "type": "section",
-            "text": {"type": "plain_text", "text": _escaped(text, MAX_SECTION_CHARS)},
-        },
-        actions,
-    ]
+    # blocks 가 있으면 Slack 은 최상위 text 를 보이지 않는다 — 같은 본문을 전부 section 에 싣는다
+    sections = []
+    rest = _escaped(text)
+    while rest:
+        part = _prefix(rest, MAX_SECTION_CHARS)
+        sections.append({"type": "section", "text": {"type": "plain_text", "text": part}})
+        rest = rest[len(part) :]
+    return [*sections, actions]
 
 
-def _escaped(text: str, limit: int = MAX_TEXT_CHARS) -> str:
-    escaped = text.translate(_ESCAPES)
+def _escaped(text: str) -> str:
+    return _prefix(text.translate(_ESCAPES), MAX_TEXT_CHARS)
+
+
+def _prefix(escaped: str, limit: int) -> str:
     if len(escaped) <= limit:
         return escaped
     cut = escaped[:limit]

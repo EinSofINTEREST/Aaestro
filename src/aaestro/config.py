@@ -364,7 +364,8 @@ class OrchestratorConfig(BaseModel):
     """강제 지점(Memory Service, 이그레스 프록시, A2A 서버)이 판정 라우트에 내미는 토큰. control
     plane 토큰과 **달라야** 한다 — 같으면 강제 지점이 운영자 권한을 덤으로 갖는다."""
     channel_token: str | None = Field(default=None, min_length=1)
-    """채널 게이트웨이가 내미는 범위 토큰 (#366) — run 제출 · 배포 목록 · direct invoke 셋만 닿는다.
+    """채널 게이트웨이가 내미는 범위 토큰 (#366) — 세션 만들기 · 인증 확인과 채널이 만든 세션 ·
+    제출한 run 의 라우트 (조회 · 결정 · steer · 평가) 에만 닿는다.
     운영자 · 강제 지점 토큰과 **달라야** 한다 — 같으면 범위가 사라진다."""
     access_agent_url: str | None = Field(default=None, min_length=1)
     """에이전트 컨테이너에서 닿는 control plane 주소 — A2A 호출자가 표를 받고 피호출자가 확인하는 곳

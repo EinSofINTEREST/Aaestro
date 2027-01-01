@@ -161,6 +161,27 @@ async def test_get_run_reads_the_run_view_with_the_channel_token():
     assert view == {"status": "completed", "state": {"r": 1}}
 
 
+@pytest.mark.parametrize(
+    ("comment", "extra"), [(None, {}), ("nice", {"comment": "nice"})], ids=["bare", "comment"]
+)
+async def test_rate_posts_the_rating_and_omits_an_absent_comment(comment, extra):
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(201, json={"run_id": "r/1", "seq": 3})
+
+    control = client(handler)
+    answer = await control.rate("r/1", "up", "channel:ops:u1", comment)
+    await control.aclose()
+
+    (request,) = seen
+    assert request.method == "POST"
+    assert request.url.raw_path == b"/v1/runs/r%2F1/feedback"
+    assert json.loads(request.content) == {"rating": "up", "by": "channel:ops:u1", **extra}
+    assert answer == {"run_id": "r/1", "seq": 3}
+
+
 async def test_not_driven_here_501_is_restored_as_graph_001_with_run_id():
     from aaestro.orchestrator.control import not_driven_here
 

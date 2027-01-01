@@ -117,7 +117,7 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
 | `target.reply_key` | 선택, 에이전트 대상만. 이 출력 키의 값을 대화로 돌려보낸다 |
 | `target.result_key` | 선택, 그래프 대상만. `deliver: [run_result]` 가 돌려보내는 최종 state 필드 |
 | `followup` | 선택, `new_run` (기본) · `steer` · `ignore`. 세션에 진행 중인 run 이 있을 때 메시지가 하는 일 (아래). 에이전트 대상은 `new_run` 만 받는다 |
-| `deliver` | 선택, 그래프 대상만, 기본 `[]`. 게이트웨이가 제출한 run 이 끝났을 때 돌려보낼 것: `run_result` (`target.result_key` 필요) · `run_failed` (3절 9) · `approval_request` — 승인 게이트 알림 (10) |
+| `deliver` | 선택, 그래프 대상만, 기본 `[]`. 게이트웨이가 제출한 run 이 끝났을 때 돌려보낼 것: `run_result` (`target.result_key` 필요) · `run_failed` (3절 9) · `approval_request` — 승인 게이트 알림 (10) · `feedback_prompt` — 완료 메시지의 평가 버튼 (11) |
 | `spec.users.allow` | 채널을 쓸 수 있는 플랫폼 사용자 id. 빈 목록은 아무도 허용하지 않는다 |
 | `spec.users.approvers` | 선택, 기본 `[]`. 게이트 알림의 승인 · 반려 버튼을 누를 수 있는 사용자. `allow` 의 부분집합이어야 하고 중복은 안 된다. 비어 있으면 알림에 버튼이 없다 |
 
@@ -214,7 +214,7 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
    (<에러 코드>).` 를 보낸다. 코드는 알려진 Aaestro 코드일 때만 붙는다. 그 밖의 것 — 메시지 ·
    details · 본문 — 은 보내지 않는다 (대상 없음은 7 의 별도 안내). 다른 그래프 바인딩은 실패 안내를 보내지 않는다.
    영구 실패는 결과와 무관하게 done 으로 표시된다 — 재시작이 실패한 메시지를 되풀이하지 않게.
-   처리 한 번의 회신 (이 안내, 7 의 미배포 안내, 5 의 steer 안내, 결정 확인) 은 메시지를 done 으로 닫은 **뒤에**, 닫은
+   처리 한 번의 회신 (이 안내, 7 의 미배포 안내, 5 의 steer 안내, 결정 · 평가 · 코멘트의 답) 은 메시지를 done 으로 닫은 **뒤에**, 닫은
    처리만 보낸다: 닫기가 실패하면 아무것도 보내지 않고 `pending` 으로 남으며, 다음 처리가 자기 회신을 한 번 보낸다 (control
    plane 이 턴으로 답하는 재전송은 다른 회신을 보낼 수 있다 — 예를 들어 미배포 안내 대신 실패 안내). 닫은 뒤 보내기가
    실패한 회신은 다시 보내지 않는다. 회신은 대화 순서 잠금을 놓은 뒤에 나가므로 한 대화에서 뒤 메시지의 회신이 앞 메시지의
@@ -263,6 +263,27 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
       재시도는 `GRAPH_006` 이 된다. 성공하면 스레드에 `Decision recorded: <verdict>.`, `GRAPH_006` (이미
       결정 · 대기 아님) 이면 `This approval has already been decided.` 를 보낸다. 그 밖의 실패는 로그
       (코드만) 와 `failed` 계수만 남고 응답이 없다. 버튼은 `edit` 를 제공하지 않는다.
+11. **평가** (#1092). 바인딩이 `deliver: [feedback_prompt]` 를 선언하면 `completed` 로 끝난 run 의 메시지에 👍 · 👎
+    버튼 둘이 붙는다 (값 `rate-up:<run_id>` · `rate-down:<run_id>`): `run_result` 도 선언했으면 결과 글에, 아니면 고정 문구
+    `The run completed. How was the result?` 에 붙는다. 실패하거나 멈춘 run 에는 버튼이 없다. 그래프가 `human_rating` 을
+    수집해야 한다 ([modules](modules.md#피드백-수집)) — 아니면 눌림이 모두 거절된다.
+    - `users.allow` 의 누구나 평가한다. `approvers` 는 상관없다. 눌림은 이 채널이 그 대화에 완료를 전한 run 이어야 한다 —
+      아니면 로그 (WARN) 와 `failed` 계수만 남고 응답이 없으며 control plane 에 닿지 않는다.
+    - 눌림은 `POST /v1/runs/{run_id}/feedback` 을 한 번 부른다 (`rating`, `by` = `channel:<채널 이름>:<플랫폼 사용자 id>`).
+      평가는 추가만 되어 다시 보내면 두 번 남으므로 재시도하지 않는다. 답은 `Rating recorded: up. Reply to this message to
+      add a comment.` (또는 `down`), `This run does not take ratings.` (`NF_001`), `Your rating may not have been recorded.` (그
+      밖, 로그에 코드) 이다.
+    - **코멘트.** 그 `Rating recorded` 메시지에 단 답글은 코멘트로 남고 run 을 시작하지 않는다. Telegram 에서는 그 메시지에
+      답장하고 Slack 에서는 그 메시지의 스레드에 쓴다. 평가한 사람만이 아니라 `users.allow` 의 누구나 코멘트한다.
+      같은 평가를 `comment` 와 함께 한 번 더 보내고 (개행과 연속 공백은 공백 하나가 된다) `by` 는 답글을 단 사람이다.
+      답글이 여럿이면 모두 남는다. 답은 `Comment recorded.`, `Your comment was not recorded: it must be at most
+      1000 characters without control characters.` (빈 글도), `This run does not take ratings.`, `Your comment may
+      not have been recorded.` 이다.
+      코멘트 본문은 로그에 남기지 않고 길이 (`text_chars`) 만 남긴다. 결과 메시지를 포함해 다른 메시지에 단 답글은 보통
+      메시지다.
+    - 눌림이나 답글이 왔을 때 게이트웨이 저장소를 읽지 못하면 메시지를 `pending` 으로 두고 (ERROR `channel run delivery not
+      read, message left pending` / `channel rating prompt not read, message left pending`) 나중에 다시 처리한다. 답글이
+      run 을 시작하지는 않는다.
 
 ## 4. 전달 보장
 
@@ -383,7 +404,8 @@ volumes:
 `conversation sessions disabled — orchestrator.session_store is not set`), 채널 토큰은 `POST /v1/sessions` 에서 `401` 을
 받아 모든 메시지가 영구 실패한다: ERROR `channel message failed` (`error_code` `ACC_001`, `http_status` `401`),
 `inbound`/`failed` 계수, 그 규칙이 맞는 곳에서 8 의 실패 안내 — 틀린 채널 토큰과 같은 신호다. `pending` 으로 쌓이지는 않는다.
-저장소 스키마가 바뀌었고 (inbox `conversation_key` → `session_key` 와 새 `session_id` 열, `conversations` 표는
+저장소 스키마가 바뀌었고 (#1092 가 inbox 열 `replied_to` 와 `rating_prompts` 표를 더했으므로 그 전에 만든 저장소 파일도 같은
+절차가 필요하다. #1166 은 inbox `conversation_key` → `session_key` 와 새 `session_id` 열, `conversations` 표는
 `sessions` · `turn_watches` 로) 이전 도구는 없다: 게이트웨이를 멈추고
 **저장소 파일을 지운** 뒤 (`AAESTRO_CHANNEL_STORE` 의 경로, 이미지에서는 `/var/lib/aaestro/channels.db`) 새 것을
 띄운다. 옛 파일에 `pending` 으로 남은 메시지는 사라지고 옛 delivery key 의 중복 제거는 처음부터 다시 시작한다. control plane 을 먼저
@@ -415,14 +437,15 @@ control plane 의 `orchestrator.channel_token` (환경 override `AAESTRO_ORCHEST
 - `GET /v1/runs/{run_id}/gate`
 - `POST /v1/runs/{run_id}/decisions`
 - `POST /v1/runs/{run_id}/steer`
+- `POST /v1/runs/{run_id}/feedback` (피드백 조회는 운영자 전용이다)
 
-운영자가 제출한 run · 모르는 run · 기록이 없는 `direct-` run 에 이 넷을 부르면 채널 토큰이 다른 운영자
+운영자가 제출한 run · 모르는 run · 기록이 없는 `direct-` run 에 이 다섯을 부르면 채널 토큰이 다른 운영자
 라우트에서 받는 것과 같은 `401` 이다 — run 이 있는지 드러나지 않으므로 채널 토큰이 유출돼도 운영자의
-run 은 보거나 결정하지 못한다. run 목록 · drain · cancel · resume · fork · checkpoints 는 여전히 채널
+run 은 보거나 결정하거나 평가하지 못한다. run 목록 · drain · cancel · resume · fork · checkpoints 는 여전히 채널
 토큰에 닫혀 있다. **run 제출 (`POST /v1/runs`) · direct invoke (`POST /v1/agents/{name}/invoke`) · 배포 목록
 (`GET /v1/deployments`) 은 이제 운영자 전용이다** — 채널은 자기 세션을 통해서만 그래프 · 에이전트에 닿는다. 게이트웨이는
 모든 메시지와 에이전트 답에 세션 라우트를, run 결과 (#1081) · 게이트 알림 (#1083) 에 run 라우트의 앞 둘을, 승인자 버튼에
-결정 라우트를 쓴다. steer 는 아직 쓰지 않는다 (#1084).
+결정 라우트를, 평가와 코멘트 (#1092) 에 피드백 라우트를 쓴다. steer 는 아직 쓰지 않는다 (#1084).
 
 이 범위로도 할 수 있는 것: control plane 이 세션 대상으로 받아 주는 **어느** 그래프 · 에이전트 (배포) 에든 세션을 만들고,
 자기 세션에 메시지를 보내 run 을 띄우고, 자기가 만든 세션의 턴을 읽는다. 배포 목록이나 운영자의 run 은 읽지 못한다.
@@ -437,13 +460,13 @@ run 은 보거나 결정하지 못한다. run 목록 · drain · cancel · resum
   `created_by=channel` 로 안다. run 기록은 제출 주체 (`submitted_by`: `operator` | `channel`) 를 처음 기록 때
   남기고 재개가 덮지 않는다. fork run 은 운영자 것 (fork 는 운영자 전용) 이고, 필드가 없던 옛 기록도
   운영자 것이다.
-- 결정 · steer 감사 로그 줄에는 `submitted_by` (run 의 제출 주체) 와 `requested_by` (`channel` |
-  `operator`, 요청한 토큰) 가 실린다. 본문을 거절한 줄 (JSON 이 아니거나 키가 중복된 본문, 잘못된
+- 결정 · steer · 평가 감사 로그 줄에는 `submitted_by` (run 의 제출 주체) 와 `requested_by` (`channel` |
+  `operator`, 요청한 토큰) 가 실린다. 결정 · steer 는 본문을 거절한 줄 (JSON 이 아니거나 키가 중복된 본문, 잘못된
   `by` · `gate_id`) 도 같다. run 의 기록이 없으면 (운영자가 모르는 run 에 보낸 요청) `requested_by` 만
-  싣는다. 값 (`reason` · steer 본문) 은 싣지 않는다. 결정의
+  싣는다. 값 (`reason` · steer 본문 · 평가 코멘트) 은 싣지 않는다. 결정의
   `requested_by` 는 만료 (`approval_timeout_s`) 로 닫힌 게이트면 `system`, 대기 중 run 의 drain 이 닫은
   게이트면 `operator` 다. steer 는 접수 때 INFO `run steer queued` 줄도 남기고 거절 줄과 같은 필드를 싣는다.
-- 채널 토큰이 운영자의 run · 모르는 run 에 네 라우트를 불러 `401` 로 거절되면 control plane 이 WARN
+- 채널 토큰이 운영자의 run · 모르는 run 에 다섯 라우트를 불러 `401` 로 거절되면 control plane 이 WARN
   `channel run access refused` (`requested_by=channel`, `reason`) 를 남긴다. 경로의 run id 는 확인되지 않은
   호출자 문자열이라 싣지 않는다.
 - control token 이 없는 control plane 에 채널 토큰을 두면 경고를 남긴다: 모든 호출자가 모든 라우트에
@@ -460,11 +483,13 @@ run 은 보거나 결정하지 못한다. run 목록 · drain · cancel · resum
    들을 채널에 초대한다.
 4. 응답은 평문이고 (마크업 끔, `&` `<` `>` 이스케이프) 원래 스레드에 달린다. 스레드 밖 다이렉트 메시지 (와 그 안의 버튼
    눌림) 는 스레드가 아니라 최상위로 답한다: chat 전체가 한 세션이라 메시지 아래 스레드는 다른 세션이 되기 때문이다.
+   평가 버튼에 답하는 `Rating recorded` 도 run 의 스레드가 아니라 **채널 최상위에** 올라온다: Slack 의 스레드는 한 겹이라
+   스레드 밖의 메시지만 자기 답글을 가질 수 있고, 그 답글이 코멘트다 (3절 11).
 5. 버튼 입력을 받으려면 앱 설정에서 **Interactivity & Shortcuts** 를 켠다 (Socket Mode 에서는 Request
    URL 이 필요 없다). 눌림은 `interactive` envelope 으로 오고 메시지와 같이 확인되며, 보낸 사용자가
    허용 목록에 있어야 한다 (아니면 `CHAN_001`). 버튼 라벨은 64자 (Slack 이스케이프 `&` `<` `>` 뒤에는
    75자) 이하, 값은 64바이트 이하이고 넘으면 자르지 않고 보내기 전에 거절한다 (`VAL_002`). 승인자
-   (`spec.users.approvers`) 의 눌림은 게이트를 결정하고 (3절 10), 그 밖의 눌림은 무시한다.
+   (`spec.users.approvers`) 의 눌림은 게이트를 결정하고 (3절 10), 허용된 사용자의 평가 눌림은 run 을 평가하며 (3절 11), 그 밖의 눌림은 무시한다.
 
 저장소에 흔적 없이 건너뛰는 Slack 메시지: 편집 · 삭제 · 입장 등 subtype 이 있는 것, 봇이 쓴 글
 (게이트웨이 자신의 응답 포함), 빈 본문. 앱에서 Socket Mode 가 꺼져 있으면 `CFG_002` 로 기동이 실패한다.
@@ -525,8 +550,29 @@ run 은 보거나 결정하지 못한다. run 목록 · drain · cancel · resum
   모든 run 을 다시 1분 동안 5초 주기로 묻는다. 그만큼 오래 지켜본 run 의 승인 알림 · 종료 전달 · 재전송은 최대 60초
   늦을 수 있다.
 - 승인 버튼은 승인 · 반려만 한다. 대화에서 state 를 고치는 `edit` 는 제공하지 않는다.
+- 평가 (#1092):
+  - 완료 메시지를 보낸 지 7일이 지나면 눌림에 응답이 없다 (WARN 만). `Rating recorded` 메시지를 보낸 지 7일이 지나면 그
+    답글은 보통 메시지라 새 요청을 시작한다.
+  - control plane 이 평가 · 코멘트를 받은 뒤 메시지를 닫기 전에 게이트웨이가 죽으면 복구가 다시 보내 한 건이 더 남는다.
+    저장소에 닫기를 쓰지 못하는 동안에는 복구가 약 1분마다 다시 보내 그때마다 한 건씩 더 남고, 메시지를 받은 지 한 시간이
+    지나면 멈춘다 (pending 복구). 답의 `may not have been recorded` 는 확인을 받지 못했다는 뜻이다 (오류 · timeout): 이미 남았을 수
+    있고, 다시 누르거나 답하면 한 건이 더해진다.
+  - 그 한 시간에 닿은 메시지는 평가 · 코멘트가 이미 남았더라도 실패 (`TO_001`) 로 닫힌다. 눌림에는 아무것도 보내지 않는다.
+    답글은 바인딩이 `run_failed` 를 선언했을 때만 대화에 `The request could not be completed (TO_001).` 가 간다.
+  - 코멘트는 같은 등급의 평가가 한 건 더 남는 형식이다. 그래서 평가 수에는 코멘트가 든 기록 (`comment_chars` 가 0 보다 큰 것)
+    도 든다. 여러 번 누르면 모두 남는다.
+  - 남의 평가에 단 코멘트는 그 평가의 등급 그대로 답글을 단 사람의 이름으로 남는다. 그 사람이 평가한 적이 없어도 그렇다.
+    그래서 누름이 더 없어도 `up` · `down` 집계가 늘 수 있다.
+  - 게이트웨이가 `Rating recorded` 메시지를 기록하지 못했으면 그 메시지의 답글은 새 요청을 시작한다: 보낸 직후 죽었거나,
+    기록을 쓰지 못했거나 (WARN `channel rating prompt not recorded`), 전송 결과를 모르거나 (timeout 등, WARN `channel button
+    reply failed` — 메시지는 화면에 보일 수 있다), 기록이 끝나기 전에 답글이 온 경우다.
+  - Slack: `subtype` 이 붙은 스레드 답글 (예: 채널에도 보낸 `thread_broadcast`) 은 subtype 이 있는 다른 메시지처럼 건너뛰므로
+    코멘트로 남지 않는다. 실제 Slack 에서 확인하지는 않았다.
+  - 그래프가 `human_rating` 을 선언했는지는 검사하지 않는다: 선언하지 않은 그래프에 `feedback_prompt` 를 쓰면 버튼은 붙고
+    누를 때 `This run does not take ratings.` 로 답한다.
+  - 에이전트 대상에는 평가가 없다 (`deliver` 는 그래프 대상용이다).
 - 끝난 행은 정리한다: 시작 직후와 이후 한 시간마다 7일이 지난 행을 지운다 — `done` inbox 행, `sent` / `failed` /
-  `closed` run 전달 행, `sent` / `failed` 게이트 알림 (아직 지켜보는 run 의 알림은 남긴다), `sent` / `failed` / `closed` 턴 감시 행, 7일 동안 쓰이지 않았고 그 대화에
+  `closed` run 전달 행, `sent` / `failed` 게이트 알림 (아직 지켜보는 run 의 알림은 남긴다), `rating_prompts` 행 (어느 `Rating recorded` 메시지가 어느 평가의 것인지), `sent` / `failed` / `closed` 턴 감시 행, 7일 동안 쓰이지 않았고 그 대화에
   `pending` 메시지가 없는 `sessions` 매핑 행 (그 대화의 다음 메시지는 새 세션을 연다). 7일보다 오래 `pending` 으로 남은 메시지가 있으면 run 전달 · 턴 감시 행을 지우지 않는다 —
   닫기 전 확인 (pending 복구) 이 그 감시를 다시 걸 수 있기 때문이다. 도는 게이트웨이는 받은 뒤 한 시간이 지난 메시지를
   판정하므로 그런 메시지는 그보다 오래 내려가 있었거나 확인 · 닫기를 기록하지 못한 게이트웨이에만 남는다. `pending` · `watching` · `retry` · `sending` 행은 지우지 않는다. 7일은 플랫폼 재전달 창
