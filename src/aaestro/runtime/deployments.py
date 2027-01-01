@@ -1894,12 +1894,19 @@ class DeploymentManager:
                     self._revoke_orphaned_identities(record)
                 try:
                     await self._reattach_record(record, touched, held, limits_unread)
+                    # 선예약을 놓기 전에 — 놓은 뒤면 그 사이의 기동이 떠 있는 레플리카를 빼고 센다
+                    last = touched[-1] if touched else record
+                    known = last if last.deployment_id == record.deployment_id else record
+                    left = await self._unattached(known)
+                    if left is not None:
+                        await self._keep_leftovers(*left)
                 finally:
                     prereserved = held.pop(record.deployment_id, None)
                     self._release_prereserved(record.deployment_id, prereserved)
                 await self._forget_if_ended(record.deployment_id)
-                # 선예약을 놓은 뒤에 — 어느 경로로 LOST 가 됐든 남은 사이드카를 센다 (#910)
-                await self._restore_if_lost(record)
+                # 선예약을 놓은 뒤에 — 이미 예약된 키는 건너뛴다 (#910)
+                if left is not None:
+                    await self._restore_left_sidecars(*left)
         finally:
             for deployment_id, prereserved in held.items():
                 self._release_prereserved(deployment_id, prereserved)
@@ -1969,11 +1976,6 @@ class DeploymentManager:
         if record.status == DeploymentStatus.STARTING:
             # 기동 도중 죽은 배포다 — 붙일 기록(신원 포함)이 없으니 발급된 신원만 남는다
             self._revoke_orphaned_identities(record)
-        if record.status == DeploymentStatus.STARTING or (
-            record.status == DeploymentStatus.LOST and not record.agents
-        ):
-            # 기록에 레플리카가 없다 — 남은 컨테이너는 이름 · 라벨로만 찾는다 (#676)
-            await self._keep_leftovers(record)
         if record.status != DeploymentStatus.READY:
             return
         try:
@@ -2063,33 +2065,84 @@ class DeploymentManager:
         else:
             touched.append(await self._refresh(record))
 
-    async def _restore_if_lost(self, record: DeploymentRecord) -> None:
-        """이 배포의 재부착이 끝난 뒤 기록이 LOST 면 남은 사이드카를 quota 에 다시 센다 (#910).
+    async def _unattached(
+        self, record: DeploymentRecord
+    ) -> tuple[DeploymentRecord, dict[str, AgentManifest | None]] | None:
+        """재부착이 붙이지 않은 배포 (STARTING · LOST) 의 지금 기록과 에이전트 선언 — 아니면 None.
 
-        재시작으로 사라진 예약 (`sidecars_reserved`) 을 되살린다 — 처음부터 LOST 였든, 이번
-        재부착이 LOST 로 닫았든. #1041 이 이미 잡은 키는 launcher 가 건드리지 않는다. 해체가
-        사이드카를 지우면 놓는다 (`release_sidecars`).
+        처음부터 그 상태였든 이번 재부착이 LOST 로 닫았든 같다 — 컨테이너가 떠 있을 수 있어
+        해체까지 quota 에 센다 (#1282). ``record`` 는 이 재부착이 아는 마지막 기록이다 — 다시 읽지
+        못하면 그것으로 진행한다.
         """
+        unattached = (DeploymentStatus.STARTING, DeploymentStatus.LOST)
+        stored: DeploymentRecord | None
         try:
             stored = await _settle(self.store.get, record.deployment_id)
         except Exception as err:  # noqa: BLE001 — 다른 배포의 재부착은 계속한다; 로그로 드러낸다
             self._bind_log(record).warning(
-                "lost deployment not checked for left sidecars",
+                "deployment record not re-read; leftover containers counted by the known one"
+                if record.status in unattached
+                else "deployment record not re-read after the reattach",
                 error_code=_code(err),
                 error=type(err).__name__,
             )
-            return
-        if stored is None or stored.status != DeploymentStatus.LOST:
-            return
-        declarations = await asyncio.to_thread(self._restore_declarations, stored)
+            stored = record
+        if stored is None or stored.status not in unattached:
+            return None
+        if stored.unreadable:
+            # 이름이 손상됐을 수 있다 — 해체와 같이 라벨로 채운다
+            labeled = await self._readable_names(stored.deployment_id)
+            stored = replace(stored, declared=(*stored.declared, *sorted(labeled)))
+        return stored, await asyncio.to_thread(self._restore_declarations, stored)
+
+    async def _readable_names(self, deployment_id: str) -> set[str]:
+        """이 배포의 라벨을 단 컨테이너 중 읽히는 것의 에이전트 — 못 읽은 것은 WARN 하고 건너뛴다.
+
+        `_labeled_names` 는 하나라도 못 읽으면 올린다 — 해체는 모르는 채 끝내면 안 되지만, 세는
+        것은 읽히는 만큼이 낫다.
+        """
+        client = self.launcher.engine.client
+        names: set[str] = set()
+        try:
+            found = await asyncio.to_thread(client.labeled, {DEPLOYMENT_LABEL: deployment_id})
+        except Exception as err:  # noqa: BLE001 — 재부착은 계속한다; 로그로 드러낸다
+            log.warning(
+                "leftover containers could not be listed",
+                deployment_id=deployment_id,
+                error=type(err).__name__,
+            )
+            return names
+        for container_id in found:
+            try:
+                names.add((await asyncio.to_thread(client.labels_of, container_id))[AGENT_LABEL])
+            except Exception as err:  # noqa: BLE001 — 이 컨테이너만 모른다; 로그로 드러낸다
+                log.warning(
+                    "leftover container agent unknown; label not read",
+                    deployment_id=deployment_id,
+                    agent="unknown",
+                    container_id=container_id[:12],
+                    image="unknown",
+                    error=type(err).__name__,
+                )
+        return names
+
+    async def _restore_left_sidecars(
+        self, record: DeploymentRecord, declarations: Mapping[str, AgentManifest | None]
+    ) -> None:
+        """붙이지 않은 배포 (`_unattached`) 에 남은 사이드카를 quota 에 다시 센다 (#910).
+
+        에이전트가 종료됐어도 사이드카는 떠 있을 수 있다 — 에이전트 자리에 얹혀 세어지지 않는다.
+        재시작으로 사라진 예약 (`sidecars_reserved`) 을 되살린다. #1041 이 이미 잡은 키는 launcher
+        가 건드리지 않는다. 해체가 사이드카를 지우면 놓는다 (`release_sidecars`).
+        """
         for name, manifest in declarations.items():
-            await self.launcher.restore_sidecars(stored.deployment_id, name, manifest)
+            await self.launcher.restore_sidecars(record.deployment_id, name, manifest)
 
     def _restore_declarations(self, record: DeploymentRecord) -> dict[str, AgentManifest | None]:
         """복원할 에이전트와 읽히는 선언 — 파일을 읽으므로 루프 밖 (`to_thread`) 에서 돈다.
 
         이름은 기록의 것이고, 비어 있으면 (옛 기록) 그래프의 노드 에이전트다. 읽지 못한 선언은
-        None — 그 에이전트의 사이드카는 실제 한도로만 센다 (WARN).
+        None — 그 에이전트의 컨테이너는 실제 한도로만 센다 (WARN).
         """
         bound = self._bind_log(record)
         names = set(_agents_declared(record))
@@ -2098,7 +2151,7 @@ class DeploymentManager:
                 topology = self.catalog.graph(record.graph)
             except AaestroError as err:
                 bound.warning(
-                    "lost deployment names unknown, graph unreadable; left sidecars not counted",
+                    "deployment names unknown, graph unreadable; left containers not counted",
                     error_code=err.code,
                 )
                 return {}
@@ -2109,7 +2162,7 @@ class DeploymentManager:
                 found[name] = self.catalog.agent(name)
             except AaestroError as err:
                 bound.warning(
-                    "lost deployment manifest unreadable; left sidecars counted by their limits",
+                    "left agent manifest unreadable; its containers counted by their limits",
                     agent=name,
                     error_code=err.code,
                 )
@@ -2223,27 +2276,28 @@ class DeploymentManager:
         # 같은 기준을 한 곳에 둔다 — 저장소 목록은 루프 밖에서 읽는다 (#825)
         return not await asyncio.to_thread(self._name_held_by_other, name, deployment_id)
 
-    async def _keep_leftovers(self, record: DeploymentRecord) -> None:
-        """레플리카 기록 없이 남은 이 배포의 컨테이너를 launcher 에 넘긴다 (#676).
+    async def _keep_leftovers(
+        self, record: DeploymentRecord, declarations: Mapping[str, AgentManifest | None]
+    ) -> None:
+        """붙이지 않은 배포의 남은 컨테이너를 launcher 에 넘긴다 — 해체까지 센다 (#676 · #1282).
 
-        종료로 끊긴 기동 (STARTING) 과 기동 · 정리 실패가 겹친 배포 (``agents=()`` 인 LOST) 가
-        대상이다. 이 배포의 것인지는 `DEPLOYMENT_LABEL` 로 가른다 — 같은 이름을 다른 배포가 쥘 수
-        있어 이름만으로 넘겨받지 않는다. 가르지 못하거나 quota 에 셀 선언이 없으면 넘겨받지 않고
-        WARN 한다 (해체의 라벨 정리는 그대로 지운다). 쥔 A2A 포트는 라벨로 읽어 예약한다.
+        종료로 끊긴 기동 (STARTING) 과 LOST 가 대상이다. 이 배포의 것인지는 `DEPLOYMENT_LABEL` 로
+        가른다 — 같은 이름을 다른 배포가 쥘 수 있어 이름만으로 넘겨받지 않는다. 가르지 못하면
+        넘겨받지 않고 WARN 한다 (해체의 라벨 정리는 그대로 지운다). 재부착이 붙였다가 놓은
+        레플리카는 launcher 가 이미 세므로 건너뛴다. 쥔 A2A 포트는 라벨로 읽어 예약한다.
         """
         bound = self._bind_log(record)
         engine = self.launcher.engine
-        try:
-            manifests = {m.name: m for m in await asyncio.to_thread(self._graph_agents, record)}
-        except AaestroError:
-            manifests = {}
-        for name in record.declared:
+        tracked = {la.handle.container_id for la in self.launcher.launched.values()}
+        for name, manifest in declarations.items():
             try:
                 found = await asyncio.to_thread(engine.client.labeled, {AGENT_LABEL: name})
             except Exception as err:  # noqa: BLE001 — 찾지 못해도 재부착은 계속; 로그로 드러낸다
                 bound.warning("leftover containers could not be listed", agent=name, exc_info=err)
                 continue
             for container_id in found:
+                if container_id in tracked:
+                    continue
                 try:
                     labels = await asyncio.to_thread(engine.client.labels_of, container_id)
                 except Exception as err:  # noqa: BLE001 — 가르지 못하면 넘겨받지 않는다
@@ -2255,15 +2309,14 @@ class DeploymentManager:
                     continue  # 다른 배포의 컨테이너다
                 if labels.get(ROLE_LABEL) == SIDECAR_ROLE:
                     continue  # 사이드카는 `sidecars.stop` 이 정리한다
-                manifest = manifests.get(name)
                 replica = _label_int(labels.get("aaestro.replica"))
-                if owner is None or manifest is None or replica is None:
+                if owner is None or replica is None:
                     bound.warning(
-                        "leftover container not kept; owner or declaration unknown",
+                        "leftover container not kept; owner or replica unknown",
                         agent=name,
                         container_id=container_id[:12],
                         image="unknown",
-                        reason=reason if owner is None else "declaration or replica unknown",
+                        reason=reason if owner is None else "replica unknown",
                     )
                     continue
                 port = self._reserve_leftover_port(record, name, replica, labels, manifest)
@@ -2283,12 +2336,12 @@ class DeploymentManager:
         name: str,
         replica: int,
         labels: Mapping[str, str],
-        manifest: AgentManifest,
+        manifest: AgentManifest | None,
     ) -> int | None:
         """남은 컨테이너가 쥔 A2A 포트를 예약한다 — 예약한 포트 또는 None (#676)."""
         ports = self.launcher.ports
         label = _label_int(labels.get(A2A_PORT_LABEL))
-        if ports is None or not manifest.spec.a2a.enabled:
+        if ports is None or (manifest is not None and not manifest.spec.a2a.enabled):
             return None
         if label is None:
             self._bind_log(record).warning(

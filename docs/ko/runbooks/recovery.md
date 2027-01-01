@@ -163,6 +163,9 @@ iteration checkpoint 를 남기지 않은 run 은 재개할 수 없다 (`STOR_00
 
 옛 공용 사이드카 네트워크 (`aaestro-<agent>--mcp`) 의 삭제 실패는 배포를 `lost` 로 만들지 **않는다**.
 
+`lost` 배포의 에이전트 컨테이너는 그대로 남는다. 실행 중인 것은 해체가 지울 때까지 — control plane 을 재시작한 뒤에도 —
+호스트 · 그룹 quota 와 그 deployer 의 상한에 세고, control plane 이 뜰 때 이미 종료돼 있던 것은 세지 않는다. 요청은 가지 않는다. 새 배포가 `RT_006` 으로 거절되면 `lost` 배포부터 해체한다.
+
 **해소 절차**
 
 1. 원인을 읽는다: `GET /v1/deployments/{id}` 의 `error`, 위 경고가 있는지 control plane 로그.
@@ -182,9 +185,11 @@ iteration checkpoint 를 남기지 않은 run 은 재개할 수 없다 (`STOR_00
    `aaestro-` 에 `printf '%s\0' network <id> <agent> | sha256sum | cut -c1-20` 의 출력을 붙인 것이다.
    `docker network rm <이름>` 으로 지운다 (이그레스 프록시가 아직 붙어 있으면 먼저 `docker network disconnect <이름>
    <프록시 컨테이너>`).
-5. quota: 남은 사이드카는 배포가 `lost` 인 동안 호스트 · 그룹 quota 에 센다. 이 예약은 control plane 메모리에만
-   있어, control plane 을 재시작하면 `lost` 배포의 남은 사이드카는 돌고 있어도 **더 이상 세지 않는다**. quota
-   에 기대지 말고 위 절차로 지운다.
+5. quota: 남은 사이드카는 배포가 `lost` 인 동안, 해체가 지울 때까지 호스트 · 그룹 quota 에 센다. control plane 을
+   재시작하면 재부착이 다시 센다. 세지 못하는 것은 배포 라벨이 없는 사이드카 (#476 이전 — 로그 없이 건너뛴다),
+   에이전트 컨테이너가 남아 있지 않거나 매니페스트를 읽지 못하는데 라벨 (또는 사이드카 목록) 까지 읽지 못한 사이드카
+   (그 밖에는 남은 에이전트 컨테이너가 — 실행 중이든 종료됐든 — 선언한 사이드카 몫을 쥔다), 한도와 매니페스트를 둘 다 읽지 못한 사이드카다 (뒤의 둘은 로그에 경고가 남는다). quota 를
+   비우려면 위 절차로 사이드카를 지운다.
 
 ## 백업과 복원
 

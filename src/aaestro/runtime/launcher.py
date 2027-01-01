@@ -12,13 +12,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 import structlog
 
 from aaestro.core.errors import NETWORK_RETRY, AaestroError, ErrorCategory, ErrorCode
-from aaestro.core.manifest import ResourceSpec
+from aaestro.core.manifest import McpSpec, ResourceSpec
 from aaestro.core.routing import rendezvous
 from aaestro.memory.client import MEMORY_TOKEN_ENV, MEMORY_URL_ENV
 from aaestro.protocols.mcp.transport import MCP_SIDECARS_ENV
@@ -81,6 +81,14 @@ def _excess(held: tuple[float, int], manifest: AgentManifest) -> ResourceTotals:
     )
 
 
+def _largest(parts: Sequence[ResourceTotals]) -> ResourceTotals:
+    """성분별 최댓값."""
+    return ResourceTotals(
+        cpu_cores=max(p.cpu_cores for p in parts),
+        memory_bytes=max(p.memory_bytes for p in parts),
+    )
+
+
 @dataclass
 class LaunchedAgent:
     """A started agent and the client that can reach it.
@@ -128,10 +136,15 @@ class _Orphan:
     deployment: str
     replica: int
     manifests: tuple[AgentManifest, ...]
+    """비어 있으면 선언을 읽지 못했다 — 그룹을 몰라 ``held`` 로 호스트 · 사용자 합계에만 든다."""
     a2a_port: int | None = None
     """이 자리가 쥔 포트 — 컨테이너가 지워질 때, 그 자리를 쥔 다른 것이 없으면 놓는다 (#676)."""
     held: tuple[float, int] | None = None
     """재부착 때 읽은 실제 (CPU 코어, 메모리 바이트) 한도 — 선언보다 큰 만큼 더 센다 (#649)."""
+    exited: bool = False
+    """재부착 때 실행 중이 아니었다 — 자원을 쥐지 않으니 세지 않고 해체까지 추적만 한다 (#1282).
+
+    선언한 사이드카는 떠 있을 수 있다 — 그 몫은 남은 사이드카를 다 찾을 때까지 센다."""
 
 
 @dataclass(frozen=True)
@@ -670,29 +683,72 @@ class AgentLauncher:
         *,
         deployment: str,
         replica: int,
-        manifest: AgentManifest,
+        manifest: AgentManifest | None,
         a2a_port: int | None = None,
     ) -> None:
         """Take over a container a previous process left behind (#676).
 
-        재부착이 찾은, 기록에 레플리카가 없는 배포의 남은 컨테이너를 넘겨받는다 — 기동이 남긴 것
+        재부착이 붙이지 않은 배포의 남은 컨테이너를 넘겨받는다 — 기동이 남긴 것
         (`_own_orphans`) 과 같이 quota 에 세고, 그 에이전트의 다음 정지 · 그 레플리카의 다음 기동이
         지운다. ``a2a_port`` 는 호출자가 이미 예약한 것이고 지워질 때 놓는다.
 
-        실제 한도를 읽어 선언보다 크면 그만큼 더 센다 (#649). 읽지 못하면 선언으로 센다 — 넘겨받지
-        않으면 아예 세지 않게 된다 (`_held_by` 가 ERROR 를 남긴다).
+        실제 한도를 읽어 선언보다 크면 그만큼 더 센다 (#649). 읽지 못하면 선언으로 세고, 선언도
+        없으면 몫 없이 추적만 한다 (WARN) — `restore_sidecars` 와 같은 결이다 (#1282). 종료된
+        컨테이너는 선언한 사이드카 몫만 쥐고 추적하며, 상태를 읽지 못하면 센다.
+
+        같은 레플리카의 선예약 (`prereserve`) 은 여기서 놓는다 — 몫을 세기 시작하는 그 순간이라
+        두 번 세지도, 빠뜨리지도 않는다.
         """
-        held = await self._held_by(handle.container_id, handle.agent, handle.image, deployment)
+        manifests = () if manifest is None else (manifest,)
+        orphan = _Orphan(handle, deployment, replica, manifests, a2a_port)
+        # 한도를 기다리기 전에 올린다 — 그 사이 해체가 지우면 기록이 빠지고, 되살리지 않는다
+        self._orphans[handle.container_id] = orphan
+        if manifests:
+            self.release_launch(handle.agent, deployment=deployment, replica=replica)
+        exited = await self._exited(handle.container_id, handle.agent, handle.image, deployment)
+        held = (
+            None
+            if exited
+            else await self._held_by(
+                handle.container_id, handle.agent, handle.image, deployment, report=False
+            )
+        )
+        if handle.container_id in self._orphans:
+            self._orphans[handle.container_id] = replace(orphan, held=held, exited=exited)
+        if not manifests:  # 선언을 모르는 고아는 한도를 읽은 지금부터 세어진다
+            self.release_launch(handle.agent, deployment=deployment, replica=replica)
+        if held is None and not exited:
+            log.warning(
+                "left agent container limits unreadable",
+                deployment_id=deployment,
+                agent=handle.agent,
+                container_id=handle.short_id,
+                image=handle.image,
+                counted_by="nothing" if manifest is None else "declaration",
+            )
         log.warning(
-            "agent container left by an interrupted deployment; kept for removal",
+            "agent container left by an interrupted or lost deployment; kept for removal",
             deployment_id=deployment,
             agent=handle.agent,
             container_id=handle.short_id,
             image=handle.image,
         )
-        self._orphans[handle.container_id] = _Orphan(
-            handle, deployment, replica, (manifest,), a2a_port, held
-        )
+
+    async def _exited(self, container_id: str, agent: str, image: str, deployment: str) -> bool:
+        """종료된 컨테이너인가 — 상태를 읽지 못하면 False (과소 계산보다 세는 쪽이 안전하다)."""
+        try:
+            state = await asyncio.to_thread(self.engine.client.inspect, container_id)
+        except Exception as err:  # noqa: BLE001 — 세는 쪽으로 닫는다; 로그로 드러낸다
+            log.warning(
+                "left agent container state unreadable; counted as running",
+                deployment_id=deployment,
+                agent=agent,
+                container_id=container_id[:12],
+                image=image,
+                error=type(err).__name__,
+            )
+            return False
+        return state.get("Running") is False
 
     def orphan_removed(self, container_id: str, *, release_port: bool = True) -> None:
         """넘겨받은 컨테이너가 지워졌다 — 자리를 풀고 재부착이 예약한 포트를 놓는다.
@@ -832,8 +888,18 @@ class AgentLauncher:
             slots.setdefault((dep, name), []).append([held])
         for dep, helds in self._settling.values():
             slots.setdefault((dep, helds[0].name), []).append(helds)
+        reserved_sidecars = dict(self.sidecars_reserved)
         for orphan in self._orphans.values():
+            if not orphan.manifests:
+                continue  # 선언이 없으면 자리로 셀 수 없다 — 아래에서 실제 한도로 센다
             owner = (orphan.deployment, orphan.handle.agent)
+            if orphan.exited:
+                # 사이드카는 떠 있을 수 있다 — 찾기 전 (`_count_orphans_alone`) 에는 선언 몫을 센다
+                parts = [sidecar_demand(held) for held in orphan.manifests]
+                if owner in reserved_sidecars:
+                    parts.append(reserved_sidecars[owner][0])
+                reserved_sidecars[owner] = (_largest(parts), orphan.manifests[0].group)
+                continue
             slots.setdefault(owner, []).append(list(orphan.manifests))
             if orphan.held is not None:
                 excess[owner] = excess.get(owner, ResourceTotals()).plus(
@@ -860,8 +926,8 @@ class AgentLauncher:
             sidecars = [sidecar_demand(held) for held in helds]
             if owner in self.sidecars_held:
                 sidecars.append(self.sidecars_held[owner])
-            if owner in self.sidecars_reserved:
-                sidecars.append(self.sidecars_reserved[owner][0])
+            if owner in reserved_sidecars:
+                sidecars.append(reserved_sidecars[owner][0])
             demand = ResourceTotals(
                 cpu_cores=max(r.cpu_cores for r in each) * len(owned)
                 + max(s.cpu_cores for s in sidecars),
@@ -874,7 +940,7 @@ class AgentLauncher:
                 members = members.plus(demand)
             if mine(owner[0]):
                 users = users.plus(demand)
-        for owner, (reserved, member_of) in self.sidecars_reserved.items():
+        for owner, (reserved, member_of) in reserved_sidecars.items():
             if owner in slots:
                 continue  # 위에서 그 자리의 사이드카 몫과 함께 셌다
             host = host.plus(reserved)
@@ -882,6 +948,13 @@ class AgentLauncher:
                 members = members.plus(reserved)
             if mine(owner[0]):
                 users = users.plus(reserved)
+        for orphan in self._orphans.values():
+            if orphan.manifests or orphan.held is None:
+                continue
+            share = ResourceTotals(cpu_cores=orphan.held[0], memory_bytes=orphan.held[1])
+            host = host.plus(share)
+            if mine(orphan.deployment):
+                users = users.plus(share)
         try:
             if group is not None:
                 check_group_totals(group, members, agent=manifest.name)
@@ -1812,10 +1885,7 @@ class AgentLauncher:
             parts.append(held)
         if key in self.sidecars_reserved:
             parts.append(self.sidecars_reserved[key][0])
-        total = ResourceTotals(
-            cpu_cores=max(p.cpu_cores for p in parts),
-            memory_bytes=max(p.memory_bytes for p in parts),
-        )
+        total = _largest(parts)
         if total.cpu_cores or total.memory_bytes:
             self.sidecars_reserved[key] = (total, manifest.group)
 
@@ -1829,15 +1899,18 @@ class AgentLauncher:
     async def restore_sidecars(
         self, deployment: str, agent: str, manifest: AgentManifest | None
     ) -> None:
-        """재시작 뒤 LOST 배포에 남은 사이드카를 다시 예약한다 (#910) — quota 로 거절하지 않는다.
+        """재시작 뒤 붙이지 않은 배포 (LOST · STARTING) 에 남은 사이드카를 다시 예약한다 (#910).
 
+        quota 로 거절하지 않는다.
         해체 (`McpSidecars.stop`) 와 같이 에이전트 · 역할 라벨로 찾고, 배포 라벨이 이 배포인 것만
         센다. 몫은 실제 한도의 합과 선언 (``manifest``) 중 성분별로 큰 쪽이다 — 한도를 읽지 못한
         사이드카는 선언 몫으로만 들고, 선언도 없으면 세지 못한다. 이미 예약 · 넘겨받은 몫이 있으면
         건드리지 않는다. 남은 사이드카가 없으면 잡지 않는다. 재부착이 요청을 받기 전에 끝나므로 같은
         프로세스의 해체와 겹치지 않는다는 전제다.
-        shortcut: 배포 라벨이 없는 옛 사이드카 (#476 이전) 와 라벨 · 목록을 읽지 못한 사이드카는
-        세지 않는다 (WARN), 그런 배포가 남는 동안만의 과소 계산이다.
+        shortcut: 배포 라벨이 없는 옛 사이드카 (#476 이전) 는 세지 않는다 (로그 없음). 목록을
+        읽지 못하면 아무것도, 라벨을 읽지 못하면 그 사이드카만 되살리지 못한다 (WARN) — 남은
+        에이전트 컨테이너 (종료된 것 포함) 의 선언 몫이 대신 센다. 그 컨테이너가 없거나 선언도
+        읽지 못했을 때만 과소 계산이다. 그런 배포가 남는 동안만이다.
         """
         key = (deployment, agent)
         if key in self.sidecars_reserved or key in self.sidecars_held:
@@ -1849,7 +1922,7 @@ class AgentLauncher:
             )
         except Exception as err:  # noqa: BLE001 — 재부착은 계속한다; 세지 못한 것은 로그로 드러낸다
             log.warning(
-                "left mcp sidecars could not be listed; not counted",
+                "left mcp sidecars could not be listed; share not restored",
                 deployment_id=deployment,
                 agent=agent,
                 error=type(err).__name__,
@@ -1873,7 +1946,7 @@ class AgentLauncher:
             total = total.plus(ResourceTotals(cpu_cores=held[0], memory_bytes=held[1]))
         if unlabeled:
             log.warning(
-                "left mcp sidecar labels unreadable; not counted",
+                "left mcp sidecar labels unreadable; those sidecars not restored",
                 deployment_id=deployment,
                 agent=agent,
             )
@@ -1884,12 +1957,29 @@ class AgentLauncher:
                 agent=agent,
                 counted_by="declaration" if manifest is not None else "nothing",
             )
+        if not unlabeled:
+            self._count_orphans_alone(deployment, agent)
         if not found:
             return
         if manifest is not None:
             self.reserve_sidecars(manifest, deployment=deployment, held=total)
         elif total.cpu_cores or total.memory_bytes:
             self.sidecars_reserved[key] = (total, None)
+
+    def _count_orphans_alone(self, deployment: str, agent: str) -> None:
+        """남은 사이드카를 다 찾았다 — 남은 레플리카의 선언에서 사이드카를 뺀다 (#1282).
+
+        이제 사이드카 몫은 예약만 센다 — 하나라도 남았으면 선언 전체와 실제 합 중 큰 쪽이고
+        (`reserve_sidecars`), 모두 지워졌으면 없다. 그 전에는 선언 몫을 그대로 둔다 — 찾는 동안이나
+        찾지 못했을 때 떠 있는 사이드카를 빠뜨리지 않게.
+        """
+        for container_id, orphan in self._orphans.items():
+            if (orphan.deployment, orphan.handle.agent) == (deployment, agent):
+                alone = tuple(
+                    m.model_copy(update={"spec": m.spec.model_copy(update={"mcp": McpSpec()})})
+                    for m in orphan.manifests
+                )
+                self._orphans[container_id] = replace(orphan, manifests=alone)
 
     async def _drain(self, launched: LaunchedAgent) -> None:
         """02 Lifecycle 4 — 진행 중 태스크가 끝나길 기다린 뒤에 정지한다.

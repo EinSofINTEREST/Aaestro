@@ -1044,14 +1044,20 @@ deployment `lost` rather than `stopped`, and tearing it down again looks again. 
 keeps counting toward the host and group quota until it is removed, even after every replica has
 stopped and while the deployment is `lost`: the launcher reserves its share per (deployment, agent), the
 larger of the limit read at reattach and the declared share. The reservation lives in memory, so after
-a control plane restart the reattach counts again the sidecars a `lost` deployment left behind (found by
+a control plane restart the reattach counts again the sidecars a `lost` or `starting` deployment left behind (found by
 agent and role label, carrying this deployment's label), until a teardown removes them. This holds
 whether the deployment was already `lost` or this reattach marked it `lost`; a record without agent
 names takes them from its graph. A leftover sidecar whose limit cannot be read counts by its declared
 share (with a warning). An agent whose manifest cannot be read counts by its sidecars' limits, toward
 the host total only (with a warning); if neither can be read, that sidecar is not counted. A sidecar
-with no deployment label (before #476) or whose label cannot be read is not counted (a warning is
-logged). A sidecar from before
+with no deployment label (before #476) is skipped without a log line. As long as one sidecar of the agent is
+left, the whole declared sidecar share counts (or the actual limits, if larger), including sidecars already removed; the
+share is zero only when all of them are gone. If the sidecar list cannot be read, nothing is
+restored (with a warning, `share not restored`). If one sidecar's label cannot be read, only that one is skipped (with a
+warning, `those sidecars not restored`) and the others are restored as above. In both cases the agent's own leftover
+container, running or exited, keeps the declared sidecar share; it and a restored reservation count once, as the larger
+of the two. Without such a container, or if the manifest cannot be read either, the unread sidecars are not counted.
+A sidecar from before
 deployment ids (`aaestro-<agent>--mcp-<server>`, before #476 names) is removed, with its network, only if its label
 names this deployment, or it has no label and this deployment is the only live one that declares the
 agent. Failing to remove that old shared network is not counted as a leftover: the next teardown would
@@ -3386,12 +3392,19 @@ applies the budget of the `caller → callee` connection in the caller's graph a
   become `lost` rather than being deleted quietly. Reattaching also reserves the recorded A2A ports,
   so a new deployment cannot be given a port a surviving container still holds; a `lost` deployment
   keeps them until its containers are actually removed (a recorded port already held by another
-  replica makes the deployment `lost`). A deployment interrupted while `starting`, or one left
-  `lost` with no recorded replicas (a failed start whose cleanup also failed), has no replicas to
-  pick up: its leftover containers are found by agent label and kept only when their
-  `aaestro.deployment` label names that deployment. They count toward the quota, their A2A port
+  replica makes the deployment `lost`). The containers of a deployment that is not picked up — one
+  interrupted while `starting`, or one that is `lost`, whether it already was or this reattach marked it — are left
+  in place. They are found by agent label and kept only when their
+  `aaestro.deployment` label names that deployment. The ones running at the reattach count toward the host and group quota and the
+  deployer's limits until they are removed; an exited one holds no share of its own (its sidecars still count), so after a host restart the `lost` deployments'
+  exited agents do not block a redeploy. The state is read once, and one that cannot be read counts as running (WARN
+  `left agent container state unreadable; counted as running`). Running or not, their A2A port
   (label `aaestro.a2a_port`) is reserved, and the next stop of the agent (a teardown) or the next
-  start of that replica removes them. A container without the label (started before it existed) is
+  start of that replica removes them. Counting is all: they get no traffic, no health monitoring and no
+  identity back. Each counts as the larger of its declared and actual limits. If the limits cannot be read it counts by its
+  declaration (WARN `left agent container limits unreadable`, `counted_by`); if the manifest cannot be read, by its
+  actual limits toward the host total and the deployer's limits only (WARN `left agent manifest unreadable; its
+  containers counted by their limits`); if neither can be read it is not counted, but the teardown still removes it. A container without the label (started before it existed) is
   not kept; a warning names it, and tearing the deployment down still removes it. A teardown that
   cannot remove such a container leaves the deployment `lost` instead of `stopped`.
   A damaged row stops only what it belongs to. A deployment record row with an unreadable column (broken JSON, wrong type,

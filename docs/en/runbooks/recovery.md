@@ -177,6 +177,11 @@ A deployment is `lost` when the runtime cannot prove it is clean or gone. Its `e
 The old shared sidecar network (`aaestro-<agent>--mcp`) failing to delete does **not** make a
 deployment `lost`.
 
+The agent containers of a `lost` deployment are left in place. The running ones keep counting toward the host and group quota
+and the deployer's limits until a teardown removes them, also after a control plane restart; one that had already exited when
+the control plane started does not count. They get no traffic. If new deployments are
+refused with `RT_006`, tear the `lost` ones down first.
+
 **Resolve it**
 
 1. Read the cause: `GET /v1/deployments/{id}` (`error`), and the control plane log for the warnings above.
@@ -198,9 +203,11 @@ deployment `lost`.
    Remove it with `docker network rm <name>` (if the egress proxy is still attached, `docker network disconnect <name>
    <proxy container>` first).
 5. Quota: a sidecar that is left behind keeps counting toward the host and group quota while the
-   deployment is `lost`. That reservation lives in the control plane's memory only — after a
-   control plane restart a `lost` deployment's leftover sidecar is **not** counted any more, though it
-   still runs. Remove it with the steps above rather than relying on quota.
+   deployment is `lost`, until a teardown removes it. After a control plane restart the reattach counts it
+   again. Not counted: a sidecar without the deployment label (from before #476, skipped without a log line),
+   one whose label (or the sidecar list) cannot be read when no container of the agent is left or its manifest cannot be
+   read (otherwise that container, running or exited, keeps the declared sidecar share), and one whose limits and manifest are both unreadable (these two leave a
+   warning in the log). Free the quota by removing the sidecar with the steps above.
 
 ## Backup and Restore
 
