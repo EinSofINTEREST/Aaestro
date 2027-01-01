@@ -15,11 +15,12 @@ from aaestro.channels.gateway import (
     COMMENT_REFUSED_NOTICE,
     FEEDBACK_PROMPT_TEXT,
     PENDING_MAX_AGE_S,
+    STORE_RETENTION,
     channel_message_id,
 )
 from aaestro.channels.platforms.base import Button, InboundMessage, OutboundMessage
 from aaestro.channels.platforms.fake import FakeAdapter
-from aaestro.channels.store import CLOSED, RETRY, SENT, ChannelStore
+from aaestro.channels.store import CLOSED, RETRY, SEND_FAILED, SENDING, SENT, ChannelStore
 from aaestro.core.channel import ChannelManifest
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.observability.metrics import Metrics
@@ -264,6 +265,34 @@ async def test_press_counts_when_the_send_result_was_unknown(store, plane, contr
     await pressed(store, control, metrics, f"rate-up:{RUN}")
 
     assert len(plane.rated()) == 1
+
+
+@pytest.mark.parametrize("state", [SENDING, SENT, SEND_FAILED])
+@pytest.mark.parametrize(
+    ("late", "rated"), [(timedelta(0), 1), (timedelta(microseconds=1), 0)], ids=["due", "late"]
+)
+async def test_press_past_the_retention_is_refused_even_if_the_record_survives_the_prune(
+    store, plane, control, metrics, state, late, rated
+):
+    sent_at = datetime.now(UTC)
+    store.clock = lambda: sent_at
+    # 오래 남은 pending 메시지가 끝난 전달 기록의 정리도 막는다 — sending 은 언제나 남는다
+    assert await store.record("ops", message(key="c1:2"))
+    await store.watch("ops", RUN, "c1", False, "1")
+    assert await store.mark_sending("ops", RUN, "run_result")
+    if state != SENDING:
+        await store.settle("ops", RUN, state)
+    store.clock = lambda: sent_at + STORE_RETENTION + late
+    await store.prune("ops", STORE_RETENTION)
+    assert await store.run_delivery("ops", RUN) is not None
+
+    with capture_logs() as logs:
+        adapter = await replied(store, control, metrics, press(f"rate-up:{RUN}"))
+
+    assert len(plane.rated()) == rated and len(adapter.sent) == rated
+    warnings = [e["event"] for e in logs if e["log_level"] == "warning"]
+    refused = ["channel rating names a run this chat was not told about"]
+    assert warnings == ([] if rated else refused)
 
 
 @pytest.mark.parametrize(

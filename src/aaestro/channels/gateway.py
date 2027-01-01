@@ -1363,6 +1363,8 @@ class Gateway:
             or delivery.chat != message.chat
             or delivery.kind not in (RUN_RESULT, FEEDBACK_PROMPT)
             or delivery.state not in RATABLE_STATES
+            # 정리가 남기는 기록 (sending, 오래된 pending 이 있을 때의 전부) 도 기한은 같다
+            or datetime.fromisoformat(delivery.updated_at) < self._store.clock() - STORE_RETENTION
         ):
             log.warning("channel rating names a run this chat was not told about")
             return FAILED

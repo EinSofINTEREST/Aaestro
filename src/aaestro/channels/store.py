@@ -168,6 +168,7 @@ class RunDelivery:
     reply_to: str
     state: str
     kind: str | None
+    updated_at: str
 
 
 @dataclass(frozen=True)
@@ -604,7 +605,7 @@ class ChannelStore:
             "run delivery could not be read",
             channel,
             lambda conn: conn.execute(
-                "SELECT chat, reply_to, state, kind FROM run_deliveries "
+                "SELECT chat, reply_to, state, kind, updated_at FROM run_deliveries "
                 "WHERE channel = ? AND run_id = ?",
                 (channel, run_id),
             ).fetchone(),
