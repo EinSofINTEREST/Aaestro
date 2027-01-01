@@ -305,7 +305,9 @@ async def test_a_mission_whose_graph_cannot_be_built_fails_and_frees_its_slot(tm
     runs = mission.process(str(tmp_path / "runs.db"), mission.durable_saver(), topology)
 
     await runs.submit("dep-1", {"query": "q"}, run_id="r-1")
-    await asyncio.wait(list(runs.drivers.values()), timeout=5)
+    # 구동기는 이미 끝나 빠졌을 수 있다. 예외는 아래의 기록 · 결과 단언이 본다
+    drivers = list(runs.drivers.values())
+    await asyncio.wait_for(asyncio.gather(*drivers, return_exceptions=True), timeout=5)
 
     assert runs.submitter.manager.active(GraphMode.MISSION) == 0
     result = runs.result_of("r-1")
