@@ -20,7 +20,7 @@ from aaestro.access.registry import AccessRegistry
 from aaestro.access.store import InMemoryAccessStore
 from aaestro.authoring import Author
 from aaestro.catalog import Catalog
-from aaestro.core.errors import AaestroError, ErrorCode
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.orchestrator.accounts import SqliteAccountStore
 from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.owners import OPERATOR
@@ -39,11 +39,14 @@ from tests.unit.runtime.test_deployments import (
     ALPHA,
     BETA,
     FIRST,
+    PAIR,
     SECOND,
     NoSleep,
     Tick,
     TrackingDocker,
+    graph_doc,
     with_sidecar,
+    write,
 )
 from tests.unit.runtime.test_deployments import docker as docker  # noqa: F401
 from tests.unit.runtime.test_deployments import healthy as healthy  # noqa: F401
@@ -662,6 +665,171 @@ async def test_a_damaged_name_row_does_not_hide_a_start_still_being_cleaned_up(
     assert world.containers("cut") == set()
 
 
+async def cut_while_creating(
+    world: World, manager: DeploymentManager, held: HeldClient, graph: str, *, created: int
+) -> str:
+    """컨테이너 ``created`` 개를 세운 뒤 다음 생성이 붙잡힌 배포를 취소한다 — ``lost`` 로 남는다."""
+    manager.launcher.engine.cancel_wait_s = 0.01
+    deploying = asyncio.create_task(manager.deploy(graph))
+    for index in range(created):
+        await until(lambda index=index: len(held.held) > index)
+        held.held[index].set()
+    await until(lambda: len(held.held) > created)
+    deploying.cancel()
+    await until(deploying.done, timeout_s=2.0)
+    [record] = [r for r in manager.store.list() if r.deployment_id not in world.ids.values()]
+    assert (record.status, record.agents) == ("lost", ())
+    world.ids["cut"] = record.deployment_id
+    world.spoil("declared", BAD_TEXT, "cut")
+    return record.deployment_id
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+async def test_teardown_still_finds_an_agent_it_could_not_name_at_first(world, restarted):
+    """이름을 일부만 읽은 해체 뒤에 나타난 컨테이너도 다음 해체 (새 프로세스 포함) 가 지운다."""
+    write(world.workspace / "graphs" / f"{PAIR}.yaml", graph_doc(PAIR, [ALPHA, BETA]))
+    held = world.docker = HeldClient("create")
+    manager = world.manager()
+    try:
+        # alpha 의 사이드카 · 에이전트가 서고 beta 의 생성이 붙잡혔다
+        cut = await cut_while_creating(world, manager, held, PAIR, created=2)
+        world.sql(
+            world.deployments_path,
+            "UPDATE container_names SET agent = CAST(? AS TEXT) "
+            "WHERE deployment_id = ? AND agent = ?",
+            BAD_TEXT,
+            cut,
+            BETA,
+        )
+        lost = await manager.teardown(cut)
+        assert (lost.status, lost.error) == ("lost", f"agent containers not removed: {BETA}")
+        held._remove_failures = 1
+    finally:
+        held.release()
+    await manager.launcher.engine.settle_cleanups()
+    assert world.containers("cut"), "정리가 실패해 컨테이너가 남아야 한다"
+
+    torn = await (world.manager() if restarted else manager).teardown(cut)
+
+    assert torn.status == "stopped", torn.error
+    assert world.containers("cut") == set()
+    assert restarted or not manager.launcher.holds(cut)
+
+
+async def test_a_leftover_removed_by_hand_does_not_keep_the_deployment_lost(world):
+    held = world.docker = HeldClient("create")
+    manager = world.manager()
+    try:
+        cut = await cut_while_creating(world, manager, held, SECOND, created=0)
+        world.spoil_names("agent", BAD_TEXT, "cut")
+        held._remove_failures = 1
+    finally:
+        held.release()
+    await manager.launcher.engine.settle_cleanups()
+    assert manager.launcher.orphans_of(BETA, deployment=cut)
+    for container in world.containers("cut"):
+        held.remove(container)  # docker rm
+
+    torn = await manager.teardown(cut)
+
+    assert torn.status == "stopped", torn.error
+    assert not manager.launcher.holds(cut)
+
+
+async def test_sidecars_removed_by_hand_do_not_keep_an_unnamed_deployment_lost(world):
+    for column in ("agents", "declared"):
+        world.spoil(column, BAD_TEXT)
+    world.sql(world.deployments_path, "DELETE FROM container_names")
+    manager, alice = world.manager(), world.ids["alice"]
+    await manager.reattach()
+    assert (alice, ALPHA) in manager.launcher.sidecars_reserved
+    for container in world.containers("alice"):
+        world.docker.remove(container)  # docker rm
+
+    torn = await manager.teardown(alice)
+
+    assert torn.status == "stopped", torn.error
+    assert not manager.launcher.holds(alice)
+
+
+async def test_teardown_of_an_intact_lost_record_finds_the_agents_it_does_not_name(world):
+    """앞선 프로세스의 해체가 이름을 다 모르고 새로 쓴 기록 — launcher 도 모르니 라벨로 찾는다."""
+    world.spoil("status", "lost")
+    world.spoil("agents", "[]")
+    world.spoil("declared", f'["{BETA}"]')
+    others = world.containers("bob") | world.containers("operator")
+
+    torn = await world.manager().teardown(world.ids["alice"])
+
+    assert torn.status == "stopped", torn.error
+    assert world.containers("alice") == set()
+    assert world.containers("bob") | world.containers("operator") == others
+
+
+async def test_an_intact_lost_deployment_stays_lost_while_docker_cannot_be_asked(
+    world, monkeypatch
+):
+    world.spoil("status", "lost")
+    manager, alice = world.manager(), world.ids["alice"]
+    real = world.docker.labeled
+
+    def unreachable(labels: dict[str, str]) -> tuple[str, ...]:
+        if "aaestro.deployment" in labels:
+            raise RuntimeError("daemon hiccup")
+        return real(labels)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(world.docker, "labeled", unreachable)
+        torn = await manager.teardown(alice)
+    assert (torn.status, torn.error) == ("lost", "deployment containers could not be listed")
+    assert "alice" not in world.live_identities()
+
+    assert (await manager.teardown(alice)).status == "stopped"
+
+
+async def test_teardown_of_an_intact_ready_deployment_does_not_look_up_containers_by_deployment(
+    world, monkeypatch
+):
+    manager, asked, real = world.manager(), [], world.docker.labeled
+
+    def spy(labels: dict[str, str]) -> tuple[str, ...]:
+        asked.append(labels)
+        return real(labels)
+
+    monkeypatch.setattr(world.docker, "labeled", spy)
+
+    assert (await manager.teardown(world.ids["alice"])).status == "stopped"
+    assert asked
+    assert not [labels for labels in asked if "aaestro.deployment" in labels]
+
+
+async def test_a_failed_name_query_does_not_skip_the_repair_of_a_corrupted_deployment(
+    world, monkeypatch
+):
+    """복구를 건너뛰면 행이 없어 옛 이름의 네트워크를 지우고 실제 것을 남긴 채 끝난다."""
+    for column in ("agents", "declared"):
+        world.spoil(column, BAD_TEXT)
+    world.sql(world.deployments_path, "DELETE FROM container_names")
+    manager, alice = world.manager(), world.ids["alice"]
+    before = world.row()
+
+    def unavailable(_deployment_id: str) -> None:
+        raise AaestroError(
+            category=ErrorCategory.STORAGE, code=ErrorCode.STOR_003, message="locked"
+        )
+
+    with monkeypatch.context() as patched:
+        patched.setattr(manager.store, "names_of", unavailable)
+        with pytest.raises(AaestroError) as caught:
+            await manager.teardown(alice)
+    assert caught.value.code == ErrorCode.STOR_003
+    assert world.row() == before
+    assert "alice" not in world.live_identities()
+
+    assert (await manager.teardown(alice)).status == "stopped"
+    assert hashed_name(NameKind.NETWORK, alice, ALPHA) in world.docker.removed_networks
+
+
 async def test_teardown_during_reattach_does_not_count_the_prereserved_share_as_left(
     world, monkeypatch
 ):
@@ -751,6 +919,26 @@ def test_repair_names_adds_missing_keys_keeps_recorded_ones_and_skips_a_taken_na
 
     assert sorted(store.names_of("dep-1"), key=lambda r: r.name) == [new, old]
     assert store.names_of("dep-2") == [other]
+
+
+@pytest.mark.parametrize("column", ["name", "agent", "kind", "member"])
+def test_repair_names_drops_an_undecodable_row_and_refills_its_key(tmp_path, column):
+    path = tmp_path / "names.db"
+    store = SqliteDeploymentStore(path=path)
+    kept = NameRow("aaestro-former", "dep-1", ALPHA, NameKind.NETWORK)
+    store.ensure_name(kept)
+    store.ensure_name(NameRow("aaestro-damaged", "dep-1", ALPHA, NameKind.AGENT, "0"))
+    with contextlib.closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute(
+            f"UPDATE container_names SET {column} = CAST(? AS TEXT) "  # noqa: S608 — 상수
+            "WHERE name = 'aaestro-damaged'",
+            (BAD_TEXT,),
+        )
+    new = NameRow("aaestro-hash", "dep-1", ALPHA, NameKind.AGENT, "0")
+
+    store.repair_names("dep-1", [NameRow("aaestro-other", "dep-1", ALPHA, NameKind.NETWORK), new])
+
+    assert sorted(store.names_of("dep-1"), key=lambda r: r.name) == [kept, new]
 
 
 async def test_teardown_still_fails_when_the_name_table_cannot_be_queried(world):

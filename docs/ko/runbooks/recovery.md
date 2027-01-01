@@ -151,6 +151,7 @@ iteration checkpoint 를 남기지 않은 run 은 재개할 수 없다 (`STOR_00
 | `reason` 의 시작 | 원인 |
 |---|---|
 | `agent containers not removed: …` | 해체 · 되감긴 기동이 레플리카를 지우지 못했거나, 컨테이너의 라벨을 읽지 못했거나 (그러면 지우지 않는다), 되감긴 기동의 엔진 정리가 아직 끝나지 않았다 |
+| `deployment containers could not be listed` | `lost` 배포의 해체가 아는 것은 지웠지만 그 배포의 컨테이너 목록 · 라벨을 읽지 못했거나 `aaestro.agent` 라벨이 없는 컨테이너가 있다. Docker 를 확인하고 (2번으로 찾는다) 다시 해체한다 |
 | (자기 reason 없음 — 위 줄로 나타난다) | 사이드카나 이 배포의 사이드카 네트워크를 지우지 못했거나, 사이드카 목록 · 사이드카의 라벨 · 네트워크 이름을 읽지 못했다: 로그에 `mcp sidecar removal failed`, `mcp sidecars could not be listed`, `mcp sidecar owner could not be checked`, `mcp sidecar network name could not be read` 가 남는다 |
 | `containers missing: …` | control plane 재시작 뒤 레플리카 컨테이너가 없거나 조회하지 못했다 |
 | `mcp sidecars not restored: …` | 재부착이 사이드카를 되살리지 못했다 |

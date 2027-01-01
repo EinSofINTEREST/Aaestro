@@ -1658,29 +1658,42 @@ class DeploymentManager:
             self._forget(deployment_id)
             await _settle(self.store.drop_names, deployment_id)
             return record
-        if record.unreadable or not (record.declared or record.agents):
-            # 이름이 없는 기록은 정리 중인 기동 때문에 앞선 해체가 LOST 로 새로 쓴 것일 수 있다.
+        if record.status == DeploymentStatus.LOST:
+            # 기록의 이름이 모자랄 수 있다 — 손상됐거나, 앞선 해체가 이름을 다 모르고 새로 썼다.
             # 합친 이름을 기록에 싣는다 — 일부가 남아 LOST 로 새로 써도 다음 해체가 찾는다 (#1261)
-            labeled = await self._labeled_names(deployment_id)
-            record = replace(record, declared=tuple(dict.fromkeys([*record.declared, *labeled])))
+            found = self.launcher.agents_held(deployment_id)
+            try:
+                found |= await self._labeled_names(deployment_id)
+            except AaestroError:
+                if record.unreadable:
+                    raise  # 무엇을 띄웠는지 모른다 — 아니면 `_stop` 이 끝에 다시 묻는다
+            record = replace(
+                record, declared=tuple(dict.fromkeys([*record.declared, *sorted(found)]))
+            )
         # 기동 도중 끊긴 배포는 agents 가 비어 있다 — 선언된 이름이 컨테이너를 찾는 유일한 단서다
         names = list(dict.fromkeys([*record.declared, *(a.name for a in record.agents)]))
         await self._repair_names(record, names)
         return await self._stop(record, names)
 
-    async def _labeled_names(self, deployment_id: str) -> list[str]:
-        """이 배포의 라벨을 단 컨테이너의 에이전트 — 손상된 기록이 빠뜨린 이름을 찾는다 (#1261).
+    async def _labeled_names(self, deployment_id: str) -> set[str]:
+        """이 배포의 라벨을 단 컨테이너의 에이전트 — 기록이 빠뜨린 이름을 찾는다 (#1261).
 
         Raises:
             AaestroError: STORAGE/``STOR_003`` — 라벨을 다 읽지 못해 무엇을 띄웠는지 모른다. STOPPED
-                를 적으면 남은 컨테이너를 찾을 길이 사라지므로 신원만 회수하고 해체를 멈춘다.
+                를 적으면 남은 컨테이너를 찾을 길이 사라지므로 신원을 회수하고 올린다 — 손상된
+                기록이면 해체가 멈추고, 아니면 아는 이름을 정리한 뒤 LOST 로 남는다.
         """
         client = self.launcher.engine.client
         try:
             found = await asyncio.to_thread(client.labeled, {DEPLOYMENT_LABEL: deployment_id})
-            return [(await asyncio.to_thread(client.labels_of, c))[AGENT_LABEL] for c in found]
+            return {(await asyncio.to_thread(client.labels_of, c))[AGENT_LABEL] for c in found}
         except Exception as err:
             self._revoke_identities(deployment_id)
+            log.warning(
+                "deployment containers could not be identified",
+                deployment_id=deployment_id,
+                error=type(err).__name__,
+            )
             raise _storage_error(
                 "containers of a corrupted deployment could not be identified",
                 deployment_id=deployment_id,
@@ -1693,7 +1706,7 @@ class DeploymentManager:
         자리에 닿지 못한다. 행이 없으면 정리가 옛 이름의 네트워크를 겨냥해 실제 것을 남긴다. 읽히는
         행은 그대로 둔다 — 넘겨받은 옛 이름일 수 있다.
         채우지 못하면 신원만 회수하고 올린다 — 표는 그대로라 다음 해체가 다시 한다.
-        기록에 없는 레플리카의 행은 채우지 못한다 — 그 정리 중인 기동은 `_stop` 이 배포 단위로 센다.
+        기록에 없는 레플리카의 행은 채우지 못한다 — 그 정리 중인 기동은 `_stop` 이 launcher 로 본다.
         """
         deployment_id = record.deployment_id
         try:
@@ -1702,7 +1715,11 @@ class DeploymentManager:
                 return
         except AaestroError as err:
             if err.details.get("kind") != "row":
-                return  # 쿼리 실패는 이름을 쓰는 뒤의 단계가 각자의 닫는 쪽으로 처리한다
+                if not record.unreadable:
+                    return  # 쿼리 실패는 이름을 쓰는 뒤의 단계가 각자의 닫는 쪽으로 처리한다
+                # 누락된 행을 채우지 않고 지나가면 실제 네트워크를 남긴 채 끝난다
+                self._revoke_identities(deployment_id)
+                raise
         keys = [
             *((NameKind.NETWORK, name, "") for name in names),
             *((NameKind.AGENT, a.name, str(a.replica)) for a in record.agents),
@@ -1757,19 +1774,24 @@ class DeploymentManager:
         left = list(
             dict.fromkeys([*await self._left_behind(record.deployment_id, names), *survivors])
         )
-        if (
-            not left
-            and record.status == DeploymentStatus.LOST
-            and self.launcher.holds(record.deployment_id)
-        ):
-            # 이름 행이 손상된 정리 중인 기동은 위가 찾지 못한다 — launcher 는 배포로 센다. READY 는
+        unlisted = False
+        if record.status == DeploymentStatus.LOST:
+            # 기록이 모르는 에이전트는 위가 찾지 못한다 — launcher 가 쥔 것과 라벨로 본다. READY 는
             # 재부착의 선예약도 세므로 보지 않는다 (그 기록의 레플리카는 위가 찾는다)
-            left = [*names] or ["unknown"]
+            held = self.launcher.agents_held(record.deployment_id)
+            try:
+                held |= await self._labeled_names(record.deployment_id)
+            except AaestroError:
+                unlisted = True  # 남았을 수 있다 — 다음 해체가 다시 본다
+            left = list(dict.fromkeys([*left, *sorted(held)]))
         touched: list[DeploymentRecord] = []
-        if left:
-            await self._mark_lost(
-                record, f"agent containers not removed: {', '.join(left)}", touched
+        if left or unlisted:
+            reason = (
+                f"agent containers not removed: {', '.join(left)}"
+                if left
+                else "deployment containers could not be listed"
             )
+            await self._mark_lost(record, reason, touched)
         if failures:
             raise failures[0]
         if touched:

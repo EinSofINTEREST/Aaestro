@@ -1579,6 +1579,18 @@ class AgentLauncher:
             or any(dep == deployment for dep, _ in (*self.sidecars_held, *self.sidecars_reserved))
         )
 
+    def agents_held(self, deployment: str) -> set[str]:
+        """`holds` 가 세는 표들의 에이전트 이름 — 기록이 잃은 이름을 해체가 찾는다 (#1261)."""
+        running = (key for key, la in self.launched.items() if not la.stopped)
+        pairs = [
+            *((dep, name) for dep, name, _ in (*running, *self._reserved, *self._admitted)),
+            *((dep, held.name) for dep, helds in self._settling.values() for held in helds),
+            *((o.deployment, o.handle.agent) for o in self._orphans.values()),
+            *self.sidecars_held,
+            *self.sidecars_reserved,
+        ]
+        return {name for dep, name in pairs if dep == deployment}
+
     def deployments_of(self, agent: str) -> list[str]:
         """이 에이전트의 레플리카를 가진 배포들 — 이름만 아는 호출자가 배포를 가를 때 쓴다."""
         return sorted({dep for (dep, name, _) in self.launched if name == agent})
