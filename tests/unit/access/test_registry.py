@@ -363,7 +363,8 @@ def test_a_rule_and_a_url_name_the_same_host_for_every_bmp_character():
     ("written", "target"),
     [
         ("한" * 60 + ".example", "한" * 60 + ".example"),
-        ("[fe80::1%é]:8443", "fe80::1%é:8443"),  # 대괄호 안은 이름이 아니라 주소다
+        ("[fe80::1%ｌｏ]", "fe80::1%lo"),  # 대괄호 안의 zone 이름도 URL 과 같은 이름이 된다
+        ("[fe80::1%ｌｏ]:8443", "fe80::1%lo:8443"),
     ],
 )
 def test_a_non_ascii_egress_rule_that_is_not_a_name_is_not_encoded(registry, written, target):

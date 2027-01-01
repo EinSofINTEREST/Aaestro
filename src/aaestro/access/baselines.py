@@ -378,18 +378,21 @@ def declared_egress_target(value: str) -> str:
     Raises:
         ValueError: 포트가 수가 아니거나 바꿀 수 없는 비ASCII 이름.
     """
-    if not value.isascii() and not value.startswith("["):
-        host, sep, port = value.rpartition(":") if ":" in value else (value, "", "")
-        value = f"{ascii_host(host)}{sep}{port}"
     # CONNECT 의 _split_authority 와 같게 대괄호를 벗긴다 — 닫는 대괄호가 없는 깨진 값은 아래로 둔다
     if value.startswith("[") and "]" in value:
         host, _, port = value[1:].partition("]")
         port = port.removeprefix(":")
-        return egress_target(host, int(port)) if port else egress_target(host)
-    if value.count(":") > 1 and not value.startswith("["):
-        return egress_target(value)  # 대괄호 없는 IPv6 — 끝 조각은 포트가 아니다
-    host, _, port = value.rpartition(":") if ":" in value else (value, "", "")
-    return egress_target(host, int(port)) if port else egress_target(value)
+        bare = host
+    elif value.count(":") > 1 and not value.startswith("["):
+        host, port, bare = value, "", value  # 대괄호 없는 IPv6 — 끝 조각은 포트가 아니다
+    else:
+        host, _, port = value.rpartition(":") if ":" in value else (value, "", "")
+        bare = value
+    if not host.isascii():
+        # 포트를 뗀 이름만 바꾼다 — url_target 과 같은 순서다 (대괄호 안의 zone 이름 포함)
+        host = ascii_host(host)
+        bare = host if port else f"{host}{bare[len(bare.rstrip(':')) :]}"
+    return egress_target(host, int(port)) if port else egress_target(bare)
 
 
 @dataclass(frozen=True)
