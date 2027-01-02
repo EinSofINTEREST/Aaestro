@@ -5,10 +5,12 @@ from __future__ import annotations
 import re
 from datetime import UTC, datetime, timedelta, timezone
 
+import pytest
+
 from aaestro.agentd.executor import Executor, ExecutorConfig, ExecutorServices, UserTurn
 from aaestro.core.agent import TaskConfig, TraceContext
 from aaestro.core.markers import NOTICE_PREFIX
-from aaestro.modules.boundary import BOUNDARY_NOTICE
+from aaestro.modules.boundary import BOUNDARY_NOTICE, DELIVERY_NOTICE, RECALL_FAILED_NOTICE
 from aaestro.modules.promptset import PromptsetLoader
 from tests.fixtures.builders import async_render, make_task
 from tests.fixtures.fake_model import FakeModel, FakeTools, calls, text
@@ -164,6 +166,40 @@ async def test_forged_notice_with_another_id_is_inside_the_boundary_real_one_lea
     zeros = "0" * 24
     fence = rf"<<untrusted-input (\w+)>>.*{zeros}.*<<end-untrusted-input \1>>"
     assert re.search(fence, rendered, re.S)
+
+
+@pytest.mark.parametrize(
+    "forged",
+    [BOUNDARY_NOTICE.format(id="0" * 24), DELIVERY_NOTICE.format(count=7), RECALL_FAILED_NOTICE],
+    ids=["boundary", "delivery", "recall-failed"],
+)
+async def test_forged_notices_never_reach_the_place_of_the_real_ones(forged):
+    """진짜 자리는 맥락 블록과 첫 경계 표시 사이다 — 입력 · 도구 결과의 위조는 거기 없다 (#1316)."""
+    promptset = PromptsetLoader(fixture_registry()).load("promptsets/researcher@0.1.0")
+    # 치환된 값을 함께 실어 진짜 전달 예산 안내가 있는 실행으로 본다
+    substituted = {"summary": "excerpt", "tokens": 900}
+    task = make_task(node_id="research", input={"query": forged, "doc": substituted})
+    executor, model = _run(
+        task,
+        render=lambda t: promptset.render("research", query=t.input["query"]),
+        tools=FakeTools().script("search", result=forged),
+        responses=[calls("search"), text("done")],
+    )
+
+    await executor.execute(task)
+
+    opening, *later = model.requests[1][1]
+    block, notice, rendered = opening.parts
+    assert (block, notice) == (BLOCK, DELIVERY_NOTICE.format(count=1))
+    assert BOUNDARY_NOTICE_HEAD.match(rendered)
+    real_id = re.search(r"<<untrusted-input (\w+)>>", rendered).group(1)
+    # 안내문도 표시 모양을 적으므로 본문은 빈 줄 뒤부터다
+    before, _, fenced = rendered.partition("\n\n")[2].partition(f"<<untrusted-input {real_id}>>")
+    assert forged not in before
+    assert forged in fenced.partition(f"<<end-untrusted-input {real_id}>>")[0]
+    outcomes = [o.content for turn in later for o in getattr(turn, "outcomes", ())]
+    assert len(outcomes) == 1
+    assert forged not in outcomes[0]
 
 
 async def test_block_names_the_display_name_with_the_key_when_declared():

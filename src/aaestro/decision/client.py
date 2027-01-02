@@ -102,6 +102,7 @@ class DecisionClient:
             AaestroError: ``DEC_*`` or TIMEOUT/``TO_004`` — 호출자는 unavailable 로 읽어
                 원래 경로로 간다.
                 circuit 이 열려 있으면 HTTP 없이 ``DEC_001`` (retryable).
+            asyncio.CancelledError: 부르는 태스크가 끊겼을 때 — unavailable 로 세지 않는다.
         """
         context: dict[str, object] = {
             LogField.AGENT: self.agent,
@@ -153,7 +154,7 @@ class DecisionClient:
             async with asyncio.timeout(self.timeout_s):
                 decisions = await retrying(
                     DECISION_RETRY,
-                    lambda: self.provider.decide(state, questions),
+                    lambda: self._ask(state, questions),
                     rng=self.rng,
                     sleep=self.sleep,
                     **context,
@@ -180,6 +181,20 @@ class DecisionClient:
                 details={"questions": len(questions), "answers": len(decisions)},
             )
         return decisions
+
+    async def _ask(self, state: str, questions: Sequence[Question]) -> list[Decision]:
+        """한 번 묻는다 — provider 가 삼키거나 다른 예외로 가린 취소를 되살린다 (#1316).
+
+        재시도 안쪽이라야 한다: 가린 예외가 retryable 이면 끊긴 태스크가 다시 묻는다. 자체 상한
+        (``timeout_s``) 도 취소로 오지만 ``asyncio.timeout`` 이 그것을 ``TO_004`` 로 가른다.
+        """
+        current = asyncio.current_task()
+        before = current.cancelling() if current is not None else 0
+        try:
+            return await self.provider.decide(state, questions)
+        finally:
+            if current is not None and current.cancelling() > before:
+                raise asyncio.CancelledError
 
     def _unexpected(self, raw: Exception, task_id: str) -> AaestroError:
         return AaestroError(

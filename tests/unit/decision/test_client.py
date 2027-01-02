@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import random
 import traceback
 
@@ -7,7 +8,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from aaestro.core.decision import Question, QuestionKind
-from aaestro.core.errors import AaestroError, CircuitState
+from aaestro.core.errors import AaestroError, CircuitState, ErrorCategory
 from aaestro.decision.client import DecisionClient
 from aaestro.decision.providers.jev import JevDecisionModel
 from aaestro.observability.metrics import Metrics
@@ -443,3 +444,99 @@ async def test_unencodable_state_takes_the_original_path_in_uses():
     assert kept == [True, True]
     assert flagged is False
     assert wire.calls == 0
+
+
+# --- 취소는 unavailable 이 아니다 (#1316) --------------------------------------------
+
+
+class _Interrupted:
+    """끊기면 취소를 다른 예외로 가리거나 (``error``) 삼키고 빈 답을 돌려주는 provider."""
+
+    max_questions = 200
+    max_state_chars = 16_000
+
+    def __init__(self, error: Exception | None) -> None:
+        self.error = error
+        self.calls = 0
+        self.waiting = asyncio.Event()
+
+    async def decide(self, state, questions):
+        self.calls += 1
+        self.waiting.set()
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.Event().wait()
+        if self.error is not None:
+            raise self.error
+        return []
+
+
+interrupted = pytest.mark.parametrize(
+    "error",
+    [
+        RuntimeError("cleanup failed"),
+        AaestroError(ErrorCategory.DECISION, "DEC_001", "connection lost", retryable=True),
+        None,
+    ],
+    ids=["masks", "masks-retryable", "swallows"],
+)
+
+
+def _interrupted_client(error, *, timeout_s=5.0):
+    metrics = Metrics()
+    client = DecisionClient(
+        provider=_Interrupted(error),
+        agent="planner",
+        provider_kind="jev",
+        model="jev-1",
+        timeout_s=timeout_s,
+        metrics=metrics,
+        sleep=_no_sleep,
+    )
+    return client, metrics
+
+
+@interrupted
+async def test_cancelling_a_decision_is_a_cancellation_not_a_failure(error):
+    client, metrics = _interrupted_client(error)
+    task = asyncio.create_task(_decide(client))
+    await client.provider.waiting.wait()
+
+    task.cancel()
+    await asyncio.wait({task}, timeout=2)
+
+    assert task.cancelled()
+    assert client.provider.calls == 1  # 끊긴 태스크가 다시 묻지 않는다
+    assert client.breaker._failures == 0
+    assert _unavailable(metrics, "error") == 0
+
+
+@interrupted
+async def test_the_decision_timeout_stays_to_004_when_the_provider_hides_it(error):
+    client, metrics = _interrupted_client(error, timeout_s=0.05)
+
+    with pytest.raises(AaestroError) as caught:
+        await asyncio.wait_for(_decide(client), 2)
+
+    assert caught.value.code == "TO_004"
+    assert client.provider.calls == 1
+    assert _unavailable(metrics, "timeout") == 1
+
+
+async def test_an_earlier_cancellation_does_not_turn_a_failure_into_one():
+    """앞서 취소를 받고 ``uncancel`` 하지 않은 태스크에서도 provider 오류는 오류다."""
+    client, _ = _client(Wire(httpx.Response(200, json={"answers": {"q0": {"noul": 2}}})))
+
+    async def already_cancelled():
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.Event().wait()
+        current = asyncio.current_task()
+        assert current is not None and current.cancelling() == 1
+        await _decide(client)
+
+    task = asyncio.create_task(already_cancelled())
+    await asyncio.sleep(0)
+    task.cancel()
+
+    with pytest.raises(AaestroError) as caught:
+        await task
+    assert caught.value.code == "DEC_004"
