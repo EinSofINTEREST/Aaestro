@@ -11,7 +11,6 @@ import asyncio
 import hashlib
 import json
 import os
-import unicodedata
 from collections.abc import Awaitable, Collection, Iterable, Mapping
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -24,7 +23,7 @@ from aaestro.access.baselines import url_target
 from aaestro.config import REPO_ROOT_ENV
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, raise_detached
 from aaestro.core.manifest import ascii_host, split_url, with_ascii_host
-from aaestro.core.startup import startup_guard
+from aaestro.core.startup import refuse_unsendable_credential, startup_guard
 from aaestro.observability.logging import LOG_FORMAT_ENV, LOG_LEVEL_ENV
 from aaestro.observability.metrics import (
     DEFAULT_METRICS_PORT,
@@ -95,6 +94,7 @@ def settings(environ: Mapping[str, str]) -> dict[str, Any]:
         # 판정 없이 뜨는 이그레스 프록시는 열린 문이다 — 기동하지 않는다
         raise _config("egress proxy requires the access registry URL and enforcer token",
                       [ACCESS_URL_ENV, ENFORCER_TOKEN_ENV])  # fmt: skip
+    refuse_unsendable_credential(token, [ENFORCER_TOKEN_ENV])
     raw_mode = environ.get(MODE_ENV, EgressMode.ENFORCE.value)
     try:
         mode = EgressMode(raw_mode)
@@ -329,21 +329,14 @@ def _keys(environ: Mapping[str, str], single: str, plural: str) -> tuple[str, ..
 def _refuse_unusable(secret: str, settings: list[str], where: str = "") -> None:
     """헤더에 실을 수 없거나 가림이 원문을 지킬 수 없는 자격은 기동하지 않는다.
 
-    자격은 latin-1 바이트로 나간다 — 그 밖의 글자가 들면 요청마다 500 이 된다. 제어 문자는
-    자격에 있을 수 없는 글자라 오설정으로 본다 — 개행 · CR · NUL 은 전송도 되지 않아 요청마다
-    일시 장애 같은 502 가 된다 (#1285).
+    헤더에 실을 수 있는지는 레지스트리 자격과 같은 검사다 (``refuse_unsendable_credential``).
     가림의 최소 길이 (``MIN_SECRET_BYTES``, #903) 는 UTF-8 과 실제로 보내는 latin-1 중 짧은 쪽으로
     잰다 — 가림이 두 형태 모두에 성립하게 (#1281).
     값 · 길이는 싣지 않는다 — 위치 (설정 이름 · 몇 번째 항목) 만.
     """
     from aaestro.egress.redact import MIN_SECRET_BYTES, encoded_forms
 
-    if any(unicodedata.category(char) == "Cc" for char in secret):
-        raise _config(f"{where}the credential has a control character, which no credential "
-                      "contains — check the setting", settings)  # fmt: skip
-    if any(ord(char) > 0xFF for char in secret):  # 인코딩해 보면 그 예외가 값을 싣는다
-        raise _config(f"{where}the credential has a character that latin-1 cannot carry in a "
-                      "request header", settings)  # fmt: skip
+    refuse_unsendable_credential(secret, settings, where)
     if min(map(len, encoded_forms(secret))) < MIN_SECRET_BYTES:
         raise _config(f"{where}the credential is shorter than the {MIN_SECRET_BYTES} bytes the "
                       "proxy can mask in responses", settings)  # fmt: skip

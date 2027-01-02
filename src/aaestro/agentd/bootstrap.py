@@ -509,7 +509,7 @@ def decision_client(
     declared = manifest.spec.decision
     if declared is None:
         return None
-    from aaestro.access.model import ACCESS_CREDENTIAL_ENV
+    from aaestro.access.model import ACCESS_CREDENTIAL_ENV, agent_identity
     from aaestro.decision import DECISION_KIND_ENV, DECISION_TIMEOUT_ENV, DECISION_URL_ENV
 
     url, kind, timeout = (
@@ -524,7 +524,7 @@ def decision_client(
             provider=declared.provider,
         )
         return None
-    identity = environ.get(ACCESS_CREDENTIAL_ENV, "").strip()
+    identity = agent_identity(environ)
     timeout_s = _positive_float(timeout)
     missing = [
         name

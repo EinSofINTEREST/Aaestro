@@ -117,6 +117,14 @@ def test_decision_client_partial_wiring_raises_cfg_001(dropped, replaced):
     assert "cred-researcher" not in str(exc.value.details)
 
 
+def test_decision_client_refuses_a_padded_identity_without_trimming():
+    with pytest.raises(AaestroError) as exc:
+        decision_client(deciding(), {**WIRED, ACCESS_CREDENTIAL_ENV: "front-back "})
+
+    assert exc.value.details == {"settings": [ACCESS_CREDENTIAL_ENV]}
+    assert "front" not in str(exc.value)
+
+
 @pytest.mark.parametrize("only", [DECISION_URL_ENV, DECISION_KIND_ENV, DECISION_TIMEOUT_ENV])
 def test_decision_client_one_of_three_settings_is_partial_not_unwired(only):
     """셋 중 하나만 있어도 runtime 이 주입하다 만 것이다 — 조용히 원래 경로로 가지 않는다."""

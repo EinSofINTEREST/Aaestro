@@ -19,7 +19,7 @@ import structlog
 import uvicorn
 
 from aaestro.config import CONFIG_DIR_ENV, ENVIRONMENT_ENV, REPO_ROOT_ENV, load_config
-from aaestro.core.startup import startup_guard
+from aaestro.core.startup import refuse_unsendable_credential, startup_guard
 from aaestro.memory.bootstrap import MemoryDeployment, build_deployment
 from aaestro.memory.client import MEMORY_ADMIN_TOKEN_ENV, MEMORY_TOKENS_PATH_ENV
 from aaestro.memory.curation import CurationMode, curation_loop
@@ -100,6 +100,7 @@ def _access(metrics: Metrics) -> Any:
             message="memory service registry mode needs both the access URL and enforcer token",
             details={"settings": [ACCESS_URL_ENV, ENFORCER_TOKEN_ENV]},
         )
+    refuse_unsendable_credential(token, [ENFORCER_TOKEN_ENV])
     return AccessClient(base_url=url, enforcer_token=token, component="memory", metrics=metrics)
 
 

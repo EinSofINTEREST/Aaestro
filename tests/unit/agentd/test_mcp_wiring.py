@@ -13,6 +13,7 @@ import asyncio
 import pytest
 import yaml
 
+from aaestro.access.model import ACCESS_CREDENTIAL_ENV
 from aaestro.agentd import __main__ as agentd
 from aaestro.agentd.mcp import build_mcp_client
 from aaestro.core.errors import AaestroError
@@ -67,6 +68,15 @@ class Launchers:
 def test_nothing_declared_builds_no_client():
     assert build_mcp_client(planner()) is None
     assert isinstance(build_mcp_client(with_servers(FS), environ={}), McpClient)
+
+
+def test_the_proxy_identity_is_refused_not_trimmed():
+    environ = {MCP_PROXY_URL_ENV: "http://proxy", ACCESS_CREDENTIAL_ENV: "front-back "}
+    with pytest.raises(AaestroError) as caught:
+        build_mcp_client(with_servers(FS), environ=environ)
+
+    assert caught.value.details == {"settings": [ACCESS_CREDENTIAL_ENV]}
+    assert "front" not in str(caught.value)
 
 
 SIDECAR = {

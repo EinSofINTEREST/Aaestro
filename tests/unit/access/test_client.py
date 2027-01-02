@@ -12,7 +12,12 @@ import pytest
 
 from aaestro.access.client import DEPLOYMENT_UNREPORTED, AccessClient, DecisionSource
 from aaestro.access.model import Mode, ResourceKind
+from aaestro.access.steward import PermissionAgent
+from aaestro.agentd.delivery import ResponseDelivery
+from aaestro.core.errors import AaestroError
 from aaestro.observability.metrics import Metrics
+from aaestro.protocols.a2a.tickets import TicketSource
+from tests.fixtures.builders import make_task
 from tests.fixtures.waiting import until
 
 SPACE = "group:research:knowledge"
@@ -996,3 +1001,35 @@ async def test_after_a_change_notification_a_lifted_ask_is_decided_again(client,
 
         after = await decide(client)
     assert (after.allowed, after.source) == (True, DecisionSource.FRESH)
+
+
+@pytest.mark.parametrize("sender", ["decide", "watch", "ticket", "deliver", "grant"])
+async def test_a_latin_1_registry_credential_is_sent_as_its_bytes(sender):
+    """기동이 받아들이는 자격은 실제로 나가야 한다 — httpx 기본은 ASCII 다 (#1292)."""
+    sent: list[bytes] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        sent.append(dict(request.headers.raw)[b"Authorization"])
+        return httpx.Response(400)
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="http://cp")
+    access = AccessClient(base_url="http://cp", enforcer_token="é", component="a2a", http=http)
+    asked = {"kind": "egress", "target": "a.example.com", "ttl_s": 1, "reason": "r"}
+    grant = make_task(input={"request": json.dumps(asked)}, caller="worker")
+    calls = {
+        "decide": lambda: decide(access),
+        "watch": access.watch,
+        "ticket": lambda: TicketSource(
+            agent="a", base_url="http://cp", credential="é", http=http
+        ).ticket_for("b"),
+        "deliver": lambda: ResponseDelivery(
+            agent="a", base_url="http://cp", credential="é", http=http
+        )("h", "r", "t", {}),
+        "grant": lambda: PermissionAgent(base_url="http://cp", credential="é", http=http).execute(
+            grant
+        ),
+    }
+    with contextlib.suppress(AaestroError, TimeoutError):
+        await asyncio.wait_for(calls[sender](), 0.2)
+
+    assert sent and set(sent) == {"Bearer é".encode("latin-1")}

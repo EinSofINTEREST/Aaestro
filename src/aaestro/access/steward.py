@@ -27,8 +27,14 @@ import httpx
 import structlog
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from aaestro.access.client import ACCESS_URL_ENV
-from aaestro.access.model import ACCESS_CREDENTIAL_ENV, Mode, ResourceKind, mode_problem
+from aaestro.access.client import ACCESS_URL_ENV, registry_headers
+from aaestro.access.model import (
+    ACCESS_CREDENTIAL_ENV,
+    Mode,
+    ResourceKind,
+    agent_identity,
+    mode_problem,
+)
 from aaestro.core.agent import TaskResult
 from aaestro.core.errors import (
     AaestroError,
@@ -95,7 +101,7 @@ class PermissionAgent:
     ) -> None:
         self._agent = manifest.name if manifest is not None else "permission-agent"
         self._base_url = base_url or os.environ.get(ACCESS_URL_ENV, "")
-        self._credential = credential or os.environ.get(ACCESS_CREDENTIAL_ENV, "")
+        self._credential = credential or agent_identity(os.environ)
         if not (self._base_url and self._credential):
             # 신원 없이 뜨면 아무것도 줄 수 없다 — 조용히 뜨면 원인 모를 실패만 남는다
             raise AaestroError(
@@ -171,7 +177,7 @@ class PermissionAgent:
             response = await self._http.post(
                 "/v1/access/grants",
                 json=body,
-                headers={"Authorization": f"Bearer {self._credential}"},
+                headers=registry_headers(self._credential),
             )
         except httpx.TransportError as err:
             raise self._unreachable(task, caller, asked) from err

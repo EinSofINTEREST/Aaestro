@@ -30,7 +30,7 @@ def build_mcp_client(
     """The client owning this agent's MCP sessions — None when nothing is declared."""
     if not manifest.spec.mcp.servers:
         return None
-    from aaestro.access.model import ACCESS_CREDENTIAL_ENV
+    from aaestro.access.model import agent_identity
     from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
     from aaestro.protocols.mcp.client import McpClient
     from aaestro.protocols.mcp.sdk import SdkHttpClient, SdkStdioClient
@@ -75,7 +75,7 @@ def build_mcp_client(
                 proxy_url=env.get(MCP_PROXY_URL_ENV) or None,
                 deployment=deployment,
                 sidecars=sidecars,
-                identity=env.get(ACCESS_CREDENTIAL_ENV) or None,
+                identity=agent_identity(env) or None,
             ),
         ),
         metrics=metrics,
