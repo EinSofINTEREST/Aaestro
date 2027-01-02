@@ -393,8 +393,10 @@ agent that is `pending` cannot be deployed (`ACC_001`). When a host is written d
 actually connected to (`https://ｅvil.example/mcp`), a separate highlighted line below the target shows
 that name (**실제 연결** `evil.example`), or says that the host name cannot be connected to; invisible and
 text-direction characters in the written value are shown as `\u202e`. The name is the one a deployment behind the
-egress proxy connects to. The same lines appear under the declaration in the
-catalog and in the agent editor's **declarations not in the form** block (#1303). The page and the routes behind it are in
+egress proxy connects to. The written value has its own box, so text inside it cannot pass for the
+highlighted line. The same lines appear under the declaration in the
+catalog and in the agent editor's **declarations not in the form** block (#1303); if the server's declared targets
+no longer match the declaration on screen, a notice to load the agent again takes their place. The page and the routes behind it are in
 [External access approval](api.md#login-sessions-web-ui). A `user` session sees only its own agents, graphs and member
 groups in the catalog; screen details are still moving.
 

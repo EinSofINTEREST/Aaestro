@@ -26,8 +26,25 @@ const targetItem = (t) => el("li", {}, [`${t.kind}${t.server ? ` · ${t.server}`
   ...(t.connects_to === undefined ? [] : [el("div", { className: "target-actual" }, t.connects_to === null
     ? [el("strong", { textContent: "연결할 수 없는 호스트 이름입니다" })]
     : [el("strong", { textContent: "실제 연결" }), el("code", { textContent: t.connects_to })])])]);
-// 선언 전문 (JSON) 아래에는 표기와 실제 이름이 다른 대상만 적는다
-const renamedTargets = (access) => access.targets.filter((t) => t.connects_to !== undefined).map(targetItem);
+// 선언 문서의 외부 접속 대상을 비교할 키로 — 서버의 external_targets 와 같은 항목이다. 이름은 이 대상만으로
+// 정해지므로 키가 같으면 이름도 같다 (metadata.version 은 같은 버전의 다른 내용을 놓친다)
+const targetsKey = (targets) => JSON.stringify(targets.map((t) => JSON.stringify([t.kind, t.server || "", t.target])).sort());
+const declaredKey = ({ spec }) => targetsKey([
+  ...(spec.runtime?.egress || []).map((target) => ({ kind: "egress", target })),
+  ...(spec.mcp?.servers || []).flatMap((s) => [
+    ...(s.url ? [{ kind: "mcp", server: s.name, target: s.url }] : []),
+    ...(s.sidecar ? [{ kind: "sidecar", server: s.name, target: s.sidecar.image }] : []),
+  ]),
+]);
+// 선언 전문 (JSON) 아래에는 표기와 실제 이름이 다른 대상만 적는다. 서버의 지금 선언이 화면의 doc 과
+// 다르면 null — 다른 선언의 이름을 옆에 두지 않는다
+async function renamedTargets(name, doc) {
+  const { targets } = await api.agentExternalAccess(name);
+  return targetsKey(targets) === declaredKey(doc)
+    ? targets.filter((t) => t.connects_to !== undefined).map(targetItem) : null;
+}
+const staleTargets = () => [el("li", { className: "target-stale",
+  textContent: "서버의 외부 접속 선언이 이 화면과 다릅니다 — 에이전트를 다시 불러와 실제 연결 이름을 확인하세요" })];
 
 // 모든 클라이언트가 같은 401 처리를 쓴다 — 세션이 끝나면 어느 호출이든 로그인 양식을 되살린다
 // 교체된 옛 클라이언트의 늦은 401 은 무시한다 — 새로 로그인한 세션 화면을 지우지 않게.
@@ -309,7 +326,7 @@ async function loadCatalog() {
   fill("#catalog-agents", agents.items, (a) => `${agentShown(a.name)}@${a.version} — ${a.model.provider}/${a.model.name}`, (a) => api.agent(a.name),
     (a) => a.external_access?.state === "pending" ? "외부 접속 승인 대기"
       : a.external_access?.state === "approved" ? "외부 접속 승인됨" : null,
-    async (a) => renamedTargets(await api.agentExternalAccess(a.name)));
+    async (a, doc) => await renamedTargets(a.name, doc) || staleTargets());
   fill("#catalog-graphs", graphs.items, (g) => `${graphShown(g.name)}@${g.version} (${g.mode}, ${g.nodes} nodes)`, (g) => api.graph(g.name));
   fill("#catalog-groups", groups.items, (g) => g.name, (g) => Promise.resolve(g));
   const modules = Object.entries(catalog.modules).flatMap(([type, items]) => items.map((m) => ({ type, ...m })));
@@ -345,7 +362,8 @@ function fill(selector, items, label, detail, badge = () => null, names = () => 
       const badgeText = badge(item);
       return el("li", { onclick: async () => {
       try {
-        const [shown, shownNames] = await Promise.all([detail(item), names(item)]);
+        const shown = await detail(item);
+        const shownNames = await names(item, shown);
         $("#catalog-detail").textContent = JSON.stringify(shown, null, 2); $("#catalog-detail").className = "detail";
         $("#catalog-detail-names").replaceChildren(...shownNames);
       }
@@ -714,22 +732,23 @@ function showAgent(doc) {
 // 폼에 없는 선언과 모델 변경 경고 — 저장이 쓰는 원본(agentBase 와 같은 규칙)과 지금 폼 값으로 다시 그린다 (#388).
 // 이름 입력이 다른 기존 에이전트를 가리키면 그 선언이 원본이다. 조회가 비동기라 마지막 호출만 반영한다.
 let hiddenSeq = 0;
-let hiddenNames = { base: null, names: [] }; // 이름은 원본이 바뀔 때만 다시 읽는다 — 폼 입력마다 조회하지 않는다
+let hiddenNames = { key: null, names: [] }; // 이름은 원본의 대상이 바뀔 때만 다시 읽는다 — 폼 입력마다 조회하지 않는다
 async function refreshAgentHidden() {
   const f = agentForm;
   const form = { name: f.name.value.trim(), provider: f.provider.value.trim(), model: f.model.value.trim(),
     memorysets: selected(f.memorysets) };
   const seq = ++hiddenSeq;
-  let base = null, names = null, failure = null;
+  let base = null, key = null, names = [], failure = null;
   // 이름이 비었거나 패턴에 어긋난 입력 중간값은 조회하지 않는다 — 서버가 400 을 내 상태줄을 더럽힌다
   if (form.name && !f.name.validity.patternMismatch) {
     try {
       base = await agentBase(form.name);
-      if (base && base !== hiddenNames.base) names = renamedTargets(await api.agentExternalAccess(form.name));
+      key = base && declaredKey(base);
+      if (base) names = key === hiddenNames.key ? hiddenNames.names : await renamedTargets(form.name, base);
     } catch (err) { failure = err; }
   }
   if (seq !== hiddenSeq) return;
-  if (base !== hiddenNames.base) hiddenNames = { base: names && base, names: names || [] }; // 못 읽었으면 다음에 다시
+  hiddenNames = { key: failure || !names ? null : key, names: names || staleTargets() }; // 못 읽었거나 다른 선언이면 다음에 다시
   const hidden = hiddenDeclarations(base, form);
   $("#agent-hidden").hidden = !hidden;
   $("#agent-hidden-json").textContent = hidden ? JSON.stringify(hidden, null, 2) : "";

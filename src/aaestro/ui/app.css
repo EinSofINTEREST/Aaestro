@@ -89,6 +89,8 @@ td textarea { width: 100%; box-sizing: border-box; min-height: 5rem; font-family
 .approval-heading h3 { margin: 0; font-size: 1rem; overflow-wrap: anywhere; }
 .approval-owner { color: #52606d; margin: .5rem 0; }
 .approval-targets { margin: .5rem 0 .8rem; padding-left: 1.3rem; line-height: 1.5; overflow-wrap: anywhere; }
+.target-written { display: block; padding: .2rem .5rem; border: 1px solid #9aa5b1; background: #f5f7fa; white-space: pre-wrap; }
+.target-stale { color: #b00020; }
 .target-actual { margin: .2rem 0 .4rem; padding: .2rem .5rem; border-left: 3px solid #b26a00; background: #fff1cc; color: #1f2933; }
 .target-actual strong { margin-right: .5rem; }
 #session-create fieldset { min-width: 0; }

@@ -18,6 +18,7 @@ import pytest
 from pydantic import ValidationError
 
 from aaestro.core.manifest import AgentManifest
+from aaestro.deploy import external_targets, shown_targets
 from aaestro.ui import UI_ROOT
 from tests.e2e.test_stack import requires_docker
 from tests.e2e.test_ui_browser import browser  # noqa: F401 — 같은 브라우저 fixture
@@ -272,8 +273,12 @@ class Fake:
             if method == "DELETE":
                 self.agents.pop(name, None)
                 return ok(None, 204)
-        if re.fullmatch(r"/v1/agents/[^/]+/external-access", path):
-            return ok({"state": "not_required", "targets": [], "fingerprint": "f"})
+        m = re.fullmatch(r"/v1/agents/([^/]+)/external-access", path)
+        if m:
+            # 원시 응답은 모델을 거치지 못한다 — 외부 접속 대상이 없는 문서만 둔다
+            doc = self.agents.get(m.group(1))
+            targets = external_targets(AgentManifest.model_validate(doc)) if doc else []
+            return ok({"state": "not_required", "targets": shown_targets(targets)})
         m = re.fullmatch(r"/v1/agents/([^/]+)/(image|materials)", path)
         if m:
             name, kind = m.groups()
