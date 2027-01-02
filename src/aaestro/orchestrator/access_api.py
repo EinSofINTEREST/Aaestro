@@ -22,7 +22,7 @@ import structlog
 from fastapi import APIRouter, Body, FastAPI, HTTPException, Query, Request, Response, status
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from aaestro.access.baselines import connects_to
+from aaestro.access.baselines import declared_egress_target
 from aaestro.access.model import (
     MAX_CREDENTIAL_CHARS,
     MAX_TARGET_CHARS,
@@ -628,8 +628,20 @@ def _enforcer_or_agent(registry: AccessRegistry, enforcer_token: str | None) -> 
 
 
 def _egress_names(egress: tuple[str, ...]) -> dict[str, dict[str, str | None]]:
-    """상한에 적힌 이름과 판정하는 이름이 다른 항목만 — 상한은 적힌 그대로 비교한다 (#1303)."""
-    names = {written: shown["connects_to"] for written in egress if (shown := connects_to(written))}
+    """아무것도 덮지 않는 상한 항목 → 대신 적을 이름 (#1303).
+
+    부여 대상은 정규화되고 상한은 적힌 그대로 비교된다 (``registry._ceiling_covers``) — 정규형이
+    아닌 항목은 어떤 부여와도 맞지 않는다.
+    """
+    names: dict[str, str | None] = {}
+    for written in egress:
+        try:
+            name = declared_egress_target(written)
+        except ValueError:
+            names[written] = None
+            continue
+        if name != written:
+            names[written] = name
     return {"egress_connects_to": names} if names else {}
 
 

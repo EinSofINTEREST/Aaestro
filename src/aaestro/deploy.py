@@ -121,7 +121,12 @@ def shown_targets(targets: Sequence[Mapping[str, str]]) -> list[dict[str, str | 
 
     지문은 이것이 아니라 ``external_targets`` 로 낸다 — 표시가 바뀌어도 승인이 풀리지 않는다.
     """
-    return [{**t, **({} if t["kind"] == "sidecar" else connects_to(t["target"]))} for t in targets]
+    # egress 항목은 스키마가 ASCII host[:port] 만 받는다 — 스킴을 붙이면 같은 대상의 URL 이다
+    prefix = {"egress": "https://", "mcp": ""}
+    return [
+        {**t, **(connects_to(prefix[t["kind"]] + t["target"]) if t["kind"] in prefix else {})}
+        for t in targets
+    ]
 
 
 _STATE_REF_PREFIX = "state."

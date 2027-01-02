@@ -575,23 +575,27 @@ def url_target(url: str) -> str | None:
     return target if target_is_valid(target) else None
 
 
-def connects_to(written: str) -> dict[str, str | None]:
-    """What a screen shows next to a declared URL or ``host[:port]`` (#1303) — 표시용이다.
+def connects_to(url: str) -> dict[str, str | None]:
+    """What a screen shows next to a declared http(s) URL (#1303) — 표시용이다.
+
+    적힌 원문의 authority 와 견준다 — 파서가 지우거나 바꾼 글자 (탭 · 개행 · 켈빈 기호) 도 차이다.
 
     Returns:
-        ``{}`` when the written host already is the decided name, ``{"connects_to": <target>}`` when
-        it is not, ``{"connects_to": None}`` when the host has no such name (nothing connects).
+        ``{}`` when the written host is the decided name up to ASCII case and the default port,
+        ``{"connects_to": <target>}`` otherwise, ``None`` as the name when there is none.
     """
-    host: str | None = written.lower().removesuffix(f":{HTTPS_PORT}")
-    try:
-        if "://" in written:
-            target, host = url_target(written), urlsplit(written).hostname
-        else:
-            target = declared_egress_target(written)
-    except ValueError:
-        target = None
-    # 포트는 URL 의 스킴이 정하기도 한다 — 호스트만 견준다
-    if target is not None and host in (target, target.rpartition(":")[0].strip("[]")):
+    target = url_target(url)
+    if target is None:
+        return {"connects_to": None}
+    scheme, _, rest = url.partition("://")
+    written = re.split("[/?#]", rest, maxsplit=1)[0]
+    # 대상은 443 을 생략하고, 그때 IPv6 는 대괄호가 없다
+    name = f"[{target}]" if target.count(":") > 1 and not target.startswith("[") else target
+    same = {name, f"{name}:{HTTPS_PORT}"}
+    if scheme.lower() == "http":
+        same.add(name.removesuffix(f":{HTTP_PORT}"))
+    # isascii 먼저 — lower() 가 켈빈 기호를 k 로 바꾼다
+    if written.isascii() and written.lower() in same:
         return {}
     return {"connects_to": target}
 

@@ -297,7 +297,7 @@ async def test_shown_targets_name_the_actual_host_without_changing_the_approval(
         "broken": "https://a..b/mcp",
         "wide": "https://ｅvil.example/mcp",
     }
-    document = reaching(agent_doc(ALPHA), HOST)
+    document = reaching(agent_doc(ALPHA), HOST, "1572395042", f"{HOST}:443")
     document["spec"]["mcp"] = {
         "servers": [
             {"name": name, "transport": "streamable-http", "url": url} for name, url in urls.items()
@@ -307,7 +307,9 @@ async def test_shown_targets_name_the_actual_host_without_changing_the_approval(
         agent = await created(alice, "agents", document)
         graph = await created(alice, "graphs", graph_doc(ALPHA, agent=agent))
     shown = [
+        {"kind": "egress", "target": "1572395042", "connects_to": "93.184.216.34"},
         {"kind": "egress", "target": HOST},
+        {"kind": "egress", "target": f"{HOST}:443"},
         {"kind": "mcp", "server": "ascii", "target": urls["ascii"]},
         {"kind": "mcp", "server": "broken", "target": urls["broken"], "connects_to": None},
         {"kind": "mcp", "server": "wide", "target": urls["wide"], "connects_to": "evil.example"},

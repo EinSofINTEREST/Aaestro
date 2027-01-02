@@ -689,10 +689,20 @@ async def test_the_operator_view_shows_declarations_ceilings_and_recent_denials(
 
 
 async def test_the_operator_view_names_the_actual_host_of_a_ceiling_entry(api, tmp_path):
-    """상한은 적힌 그대로 두고, 판정하는 이름이 다른 항목만 그 이름을 더한다 (#1303)."""
+    """상한은 적힌 그대로 두고, 아무것도 덮지 않는 항목만 대신 적을 이름을 더한다 (#1303)."""
     path = tmp_path / "groups" / "research.yaml"
     group = yaml.safe_load(path.read_text(encoding="utf-8"))
-    egress = ["api.example", "한글.example", "a..b"]
+    egress = [
+        "api.example",
+        "api.example:8443",
+        "2001:db8::1",
+        "한글.example",
+        "a..b",
+        "other.example:443",
+        "API.example",
+        "2001:DB8::2",
+        "https://api.example",
+    ]
     group["spec"]["access"]["ceiling"]["egress"] = egress
     write(path, group)
 
@@ -703,6 +713,10 @@ async def test_the_operator_view_names_the_actual_host_of_a_ceiling_entry(api, t
     assert ceilings["research"]["egress_connects_to"] == {
         "한글.example": "xn--bj0bj06e.example",
         "a..b": None,
+        "other.example:443": "other.example",
+        "API.example": "api.example",
+        "2001:DB8::2": "2001:db8::2",
+        "https://api.example": None,
     }
     assert "egress_connects_to" not in ceilings["global"]
 

@@ -272,6 +272,8 @@ class Fake:
             if method == "DELETE":
                 self.agents.pop(name, None)
                 return ok(None, 204)
+        if re.fullmatch(r"/v1/agents/[^/]+/external-access", path):
+            return ok({"state": "not_required", "targets": [], "fingerprint": "f"})
         m = re.fullmatch(r"/v1/agents/([^/]+)/(image|materials)", path)
         if m:
             name, kind = m.groups()

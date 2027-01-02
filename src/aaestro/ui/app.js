@@ -14,13 +14,20 @@ const el = (tag, props = {}, children = []) => {
 const problemItem = (p) => el("li", { textContent: `${p.path}: ${p.code} ${p.message}${p.reason ? ` (${p.reason})` : ""}` },
   (p.errors || []).length ? [el("ul", {}, p.errors.map((e) => el("li", { textContent: `${e.field}: ${e.problem}` })))] : []);
 
-// 외부 접속 대상 한 줄 — 적힌 표기와, 서버가 다르다고 알린 실제 연결 이름 (#1303).
-// 적힌 표기는 bdi 로 가둔다 — 글 방향 제어 문자가 뒤에 오는 실제 이름의 표시를 뒤집지 못하게
-const targetItem = (t) => el("li", {}, [`${t.kind}${t.server ? ` · ${t.server}` : ""} · `, el("bdi", { textContent: t.target }),
-  ...(t.connects_to === undefined ? [] : [t.connects_to === null ? " — 연결할 수 없는 호스트 이름입니다 (ASCII 이름으로 바꿀 수 없음)"
-    : ` → 실제 연결: ${t.connects_to}`])]);
+// 보이지 않거나 글 방향 · 줄을 바꾸는 문자를 \u202e 같은 표기로 — 적힌 값이 화면을 흉내 내지 못하게 (#1303)
+const visibleText = (text) => text.replace(/[\p{C}\p{Zl}\p{Zp}\p{DI}]/gu, (c) => {
+  const hex = c.codePointAt(0).toString(16);
+  return hex.length > 4 ? `\\u{${hex}}` : `\\u${hex.padStart(4, "0")}`;
+});
+// 외부 접속 대상 — 서버가 다르다고 알린 실제 연결 이름은 적힌 값과 다른 블록에 그린다:
+// 같은 글 흐름에 두면 URL 에 적은 문구가 진짜 표시로 읽힌다
+const targetItem = (t) => el("li", {}, [`${t.kind}${t.server ? ` · ${t.server}` : ""} · `,
+  el("code", { className: "target-written", textContent: visibleText(t.target) }),
+  ...(t.connects_to === undefined ? [] : [el("div", { className: "target-actual" }, t.connects_to === null
+    ? [el("strong", { textContent: "연결할 수 없는 호스트 이름입니다" })]
+    : [el("strong", { textContent: "실제 연결" }), el("code", { textContent: t.connects_to })])])]);
 // 선언 전문 (JSON) 아래에는 표기와 실제 이름이 다른 대상만 적는다
-const renamedTargets = (agent) => (agent?.external_access?.targets || []).filter((t) => t.connects_to !== undefined).map(targetItem);
+const renamedTargets = (access) => access.targets.filter((t) => t.connects_to !== undefined).map(targetItem);
 
 // 모든 클라이언트가 같은 401 처리를 쓴다 — 세션이 끝나면 어느 호출이든 로그인 양식을 되살린다
 // 교체된 옛 클라이언트의 늦은 401 은 무시한다 — 새로 로그인한 세션 화면을 지우지 않게.
@@ -301,7 +308,8 @@ async function loadCatalog() {
 
   fill("#catalog-agents", agents.items, (a) => `${agentShown(a.name)}@${a.version} — ${a.model.provider}/${a.model.name}`, (a) => api.agent(a.name),
     (a) => a.external_access?.state === "pending" ? "외부 접속 승인 대기"
-      : a.external_access?.state === "approved" ? "외부 접속 승인됨" : null);
+      : a.external_access?.state === "approved" ? "외부 접속 승인됨" : null,
+    async (a) => renamedTargets(await api.agentExternalAccess(a.name)));
   fill("#catalog-graphs", graphs.items, (g) => `${graphShown(g.name)}@${g.version} (${g.mode}, ${g.nodes} nodes)`, (g) => api.graph(g.name));
   fill("#catalog-groups", groups.items, (g) => g.name, (g) => Promise.resolve(g));
   const modules = Object.entries(catalog.modules).flatMap(([type, items]) => items.map((m) => ({ type, ...m })));
@@ -330,14 +338,17 @@ function versionsOf(type) {
   return (catalog.modules[type] || []).flatMap((m) => m.versions.map((v) => [moduleRef(type, m.name, v), moduleRef(type, m.name, v)]));
 }
 
-function fill(selector, items, label, detail, badge = () => null) {
+function fill(selector, items, label, detail, badge = () => null, names = () => []) {
   $(selector).replaceChildren(
     ...items.map((item) => {
       const state = item.external_access?.state;
       const badgeText = badge(item);
       return el("li", { onclick: async () => {
-      try { $("#catalog-detail").textContent = JSON.stringify(await detail(item), null, 2); $("#catalog-detail").className = "detail";
-        $("#catalog-detail-names").replaceChildren(...renamedTargets(item)); }
+      try {
+        const [shown, shownNames] = await Promise.all([detail(item), names(item)]);
+        $("#catalog-detail").textContent = JSON.stringify(shown, null, 2); $("#catalog-detail").className = "detail";
+        $("#catalog-detail-names").replaceChildren(...shownNames);
+      }
       catch (err) { report(err); }
       } }, [el("span", { textContent: label(item) }), ...(badgeText ? [el("span", {
         className: `external-badge external-badge-${state}`, textContent: badgeText,
@@ -703,21 +714,26 @@ function showAgent(doc) {
 // 폼에 없는 선언과 모델 변경 경고 — 저장이 쓰는 원본(agentBase 와 같은 규칙)과 지금 폼 값으로 다시 그린다 (#388).
 // 이름 입력이 다른 기존 에이전트를 가리키면 그 선언이 원본이다. 조회가 비동기라 마지막 호출만 반영한다.
 let hiddenSeq = 0;
+let hiddenNames = { base: null, names: [] }; // 이름은 원본이 바뀔 때만 다시 읽는다 — 폼 입력마다 조회하지 않는다
 async function refreshAgentHidden() {
   const f = agentForm;
   const form = { name: f.name.value.trim(), provider: f.provider.value.trim(), model: f.model.value.trim(),
     memorysets: selected(f.memorysets) };
   const seq = ++hiddenSeq;
-  let base = null, failure = null;
+  let base = null, names = null, failure = null;
   // 이름이 비었거나 패턴에 어긋난 입력 중간값은 조회하지 않는다 — 서버가 400 을 내 상태줄을 더럽힌다
   if (form.name && !f.name.validity.patternMismatch) {
-    try { base = await agentBase(form.name); } catch (err) { failure = err; }
+    try {
+      base = await agentBase(form.name);
+      if (base && base !== hiddenNames.base) names = renamedTargets(await api.agentExternalAccess(form.name));
+    } catch (err) { failure = err; }
   }
   if (seq !== hiddenSeq) return;
+  if (base !== hiddenNames.base) hiddenNames = { base: names && base, names: names || [] }; // 못 읽었으면 다음에 다시
   const hidden = hiddenDeclarations(base, form);
   $("#agent-hidden").hidden = !hidden;
   $("#agent-hidden-json").textContent = hidden ? JSON.stringify(hidden, null, 2) : "";
-  $("#agent-hidden-names").replaceChildren(...renamedTargets(catalog.agents.find((a) => a.name === form.name)));
+  $("#agent-hidden-names").replaceChildren(...hiddenNames.names);
   $("#agent-notices").replaceChildren(...modelChangeNotices(base, form)
     .map((text) => el("li", { className: "warning", textContent: `경고: ${text}` })));
   if (failure) report(failure); // 오래된 원본을 그대로 두지 않고 비운 뒤 알린다
