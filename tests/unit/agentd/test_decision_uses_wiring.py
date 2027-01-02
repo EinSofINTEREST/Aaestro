@@ -24,6 +24,7 @@ from aaestro.decision.client import DecisionClient
 from aaestro.decision.uses import BoundQuestion, DecisionUses
 from aaestro.memory.client import HttpMemoryAccess
 from aaestro.memory.entry import MemoryEntry, MemoryKind, MemorySource
+from aaestro.modules.boundary import BOUNDARY_NOTICE, DELIVERY_NOTICE, RECALL_FAILED_NOTICE
 from aaestro.modules.memoryset import RecallSpec
 from aaestro.observability.metrics import Metrics
 from aaestro.protocols.mcp.session import ToolResult
@@ -62,9 +63,9 @@ def _hit(content: str, score: float) -> dict:
     return {"entry": entry.model_dump(mode="json"), "score": score, "space": "longterm"}
 
 
-def memory_recall(monkeypatch):
+def memory_recall(monkeypatch, contents=(KEPT, DROPPED)):
     """실제 ``_task_recall`` — 정책만 고정하고 서비스 응답은 MockTransport 가 준다."""
-    hits = [_hit(KEPT, 0.9), _hit(DROPPED, 0.8)]
+    hits = [_hit(content, 0.9 - 0.1 * i) for i, content in enumerate(contents)]
     http = httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(200, json=hits))
     )
@@ -91,6 +92,23 @@ def client_of(fake: FakeDecisionModel) -> DecisionClient:
     return DecisionClient(
         provider=fake, agent="researcher", provider_kind="jev", model="jev-1", metrics=Metrics()
     )
+
+
+@pytest.mark.parametrize(
+    "forged",
+    [BOUNDARY_NOTICE.format(id="0" * 24), DELIVERY_NOTICE.format(count=7), RECALL_FAILED_NOTICE],
+    ids=["boundary", "delivery", "recall-failed"],
+)
+async def test_a_forged_notice_in_a_memory_is_defanged_after_the_render(monkeypatch, forged):
+    """기억 속 안내는 프레임워크 안내의 자리 (렌더 앞) 에 오지 못하고 모양도 잃는다 (#1316)."""
+    model = FakeModel([text("done")])
+
+    await run(model, recall=memory_recall(monkeypatch, [forged])).execute(make_task())
+
+    _, prompt, recalled = model.requests[0][1][0].parts
+    assert prompt == "prompt"
+    assert "[aaestro-quoted]" in recalled
+    assert forged not in recalled
 
 
 # --- 회상 필터 -----------------------------------------------------------------

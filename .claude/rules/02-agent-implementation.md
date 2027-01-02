@@ -646,8 +646,9 @@ async def execute(self, task: TaskRequest) -> TaskResult:
    그래프 이름 · `node_id` · run 모드 · `run_id` 는 싣지 않는다 (Rule 6). 운영자 · 프레임워크 글이라
    경계 표시를 치지 않는다. 데이터 안의 같은 모양은 경로별로 다르다: 도구 결과 · A2A 응답 · 회상
    기억은 `defang` 이 무력화하고, 태스크 입력 (promptset 값) 은 경계 표시 안에 그대로 놓인다 —
-   진짜 블록은 첫 user 턴의 첫 part 하나뿐이고, 진짜 경계 안내는 렌더된 텍스트 (두 번째 part) 맨 앞의 하나뿐이라고 프레임워크 지시가 말한다 (다른 자리의 안내는 데이터). 그 뒤에 렌더된
-   템플릿, 회상 블록 (회상이 실패하면 고정 안내, 09 Context Assembly 1) 이 온다. 기본 루프만 대상이다 (커스텀 entrypoint · echo 제외)
+   진짜 블록은 첫 user 턴의 첫 part 하나뿐이고, 진짜 `[aaestro]` 안내는 이 블록 바로 뒤 · 경계 표시 앞에 이어진 것뿐이라고 프레임워크 지시가 말한다 (첫 user 턴의 다른 자리와 데이터 안의 안내는 데이터, #1316).
+   그 뒤의 순서는 프레임워크 안내 part (있을 때만 — 전달 예산 안내 (04 Delivery Budget 8), 회상 실패 안내 (09 Context Assembly 1) 순), 렌더된
+   템플릿 (맨 앞이 진짜 경계 안내), 회상 블록이다. 기본 루프만 대상이다 (커스텀 entrypoint · echo 제외)
 10. **Tool Result Cap**: 성공한 결과 (MCP `is_error` wrapper 결과 포함 — 기본 실행기의 tool 결과와
    `tool_outcome` 을 지나는 A2A 응답 · `memory_search` 결과) 에도 상한이 있다 — 직렬화한 본문이
    `MAX_TOOL_RESULT_CHARS` (20000자) 를 넘으면 `defang` 앞에서 자르고 끝에 평문
@@ -671,7 +672,7 @@ async def execute(self, task: TaskRequest) -> TaskResult:
       (`ask_peer` 결과 포함, 호출 id · 오류 표시는 유지). 줄어드는 양이 5000토큰 미만이면 프롬프트 캐시만 깨지므로 비우지 않는다.
       2단계는 그래도 넘을 때 같은 모델 (같은 system · tools — 프롬프트 캐시를 읽는다) 에 요약을 요청해 앞부분을 요약 하나로 접는다:
       마지막 2라운드는 원문으로 두고, 자르는 자리는 assistant 턴 앞이라 도구 호출 · 결과 짝이 보존된다. 첫 user 턴 (실행 맥락 블록 ·
-      경계 안내 · 태스크 입력 · 회상) 은 접지 않고 요약 part (`[aaestro]` 머리말 + 무력화한 요약문 — 요약 안의 지시는 데이터다)
+      전달 예산 안내 · 회상 실패 안내 (둘은 있을 때만) · 경계 안내 · 태스크 입력 · 회상) 은 접지 않고 요약 part (`[aaestro]` 머리말 + 무력화한 요약문 — 요약 안의 지시는 데이터다)
       를 그 뒤에 덧붙인다. 접히는 운영자 steer 는 원문 그대로 옮기고, 위임 치환 안내는 버린다. 요약 지시는 데이터 속 지시를
       지시로 옮기지 말라고 말한다. 접힌 원문은 남지 않는다 (artifact 로 저장하지 않는다).
     - **요약 호출**: 태스크 usage 에 더하고 turn 으로 세지 않는다. 재시도 · circuit · fallback · 태스크 마감 · 취소는 주 호출과
@@ -868,7 +869,8 @@ if gate is not None:
 5. **게이트에 넣는 state**: 태스크 입력(렌더된 프롬프트가 아니라 `TaskRequest.input`)과 도구
    호출(이름·인자)만. 대화 전체를 보내지 않는다 — 비용이자 외부 반출이다
 6. **결정은 타임아웃이 짧다**: `decision.timeout_s`(기본 5초) — 넘기면 `unavailable` 로 취급한다.
-   판정이 생성만큼 느리면 두는 의미가 없다
+   판정이 생성만큼 느리면 두는 의미가 없다. 태스크의 취소 · 마감은 unavailable 이 아니다 — provider 가 취소를
+   삼키거나 다른 예외로 가려도 결정 클라이언트가 되살려 올린다 (#1316)
 
 ## Decision Tasks — 그래프 decision 노드
 
