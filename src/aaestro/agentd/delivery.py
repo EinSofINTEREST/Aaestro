@@ -69,10 +69,13 @@ class ResponseDelivery:
             response = await self._client().post(
                 DELIVER_PATH,
                 content=content,
-                headers={
-                    "Authorization": f"Bearer {self.credential}",
-                    "Content-Type": "application/json",
-                },
+                headers=httpx.Headers(
+                    {
+                        "Authorization": f"Bearer {self.credential}",
+                        "Content-Type": "application/json",
+                    },
+                    encoding="latin-1",
+                ),
             )
         except httpx.HTTPError as err:
             raise self._unavailable() from err

@@ -733,8 +733,9 @@ class AccessClient:
             )
         return self.wait_http
 
-    def _headers(self) -> dict[str, str]:
-        return {"Authorization": f"Bearer {self.enforcer_token}"}
+    def _headers(self) -> httpx.Headers:
+        # httpx 기본은 ASCII 다 — 기동이 받아들인 latin-1 자격이 요청마다 터지지 않게 (#1292)
+        return httpx.Headers({"Authorization": f"Bearer {self.enforcer_token}"}, encoding="latin-1")
 
     def _reachable(self, reachable: bool) -> None:
         if self.metrics is not None:

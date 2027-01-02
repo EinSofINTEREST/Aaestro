@@ -32,6 +32,7 @@ from aaestro.core.manifest import AgentManifest
 from aaestro.observability.metrics import Metrics
 from aaestro.protocols.telemetry import A2aRefusal
 from tests.fixtures.builders import make_task
+from tests.fixtures.credentials import UNSENDABLE
 from tests.fixtures.keys import ECHO, RESEARCHER
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -523,6 +524,36 @@ def test_main_in_registry_mode_needs_no_token_mode_opt_in(entry):
     monkeypatch.setenv("AAESTRO_A2A_SECRET", "leftover-secret")
     monkeypatch.setenv(ACCESS_URL_ENV, "http://control-plane:8700")
     monkeypatch.setenv(ACCESS_CREDENTIAL_ENV, "identity")
+
+    agentd.main()
+
+    assert seen["token"] == "issued-token"
+
+
+@pytest.mark.parametrize("identity", [v for v in UNSENDABLE if "\x00" not in v])
+def test_main_with_an_identity_a_header_cannot_carry_refuses_to_start(entry, identity):
+    """뜨면 받은 호출의 판정마다 터진다 (#1292). NUL 은 환경변수에 들어갈 수 없다."""
+    agentd, monkeypatch, seen = entry
+    monkeypatch.setenv(agentd.AGENT_TOKEN_ENV, "issued-token")
+    monkeypatch.setenv("AAESTRO_ACCESS_URL", "http://control-plane:8700")
+    monkeypatch.setenv("AAESTRO_ACCESS_CREDENTIAL", identity)
+
+    with capture_logs() as logs, pytest.raises(SystemExit) as exc:
+        agentd.main()
+
+    assert exc.value.code == 1
+    (line,) = [entry for entry in logs if entry["log_level"] == "critical"]
+    assert line["error_code"] == "CFG_001"
+    assert line["details"] == {"settings": ["AAESTRO_ACCESS_CREDENTIAL"]}
+    assert "front" not in str(logs)
+    assert seen == {}
+
+
+def test_main_with_a_latin_1_identity_starts(entry):
+    agentd, monkeypatch, seen = entry
+    monkeypatch.setenv(agentd.AGENT_TOKEN_ENV, "issued-token")
+    monkeypatch.setenv("AAESTRO_ACCESS_URL", "http://control-plane:8700")
+    monkeypatch.setenv("AAESTRO_ACCESS_CREDENTIAL", "é")
 
     agentd.main()
 

@@ -39,6 +39,7 @@ from aaestro.core.errors import (
 )
 from aaestro.core.events import DoneEvent, ErrorEvent
 from aaestro.core.identifiers import target_is_valid
+from aaestro.core.startup import refuse_unsendable_credential
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -105,6 +106,7 @@ class PermissionAgent:
                 agent=self._agent,
                 details={"settings": [ACCESS_URL_ENV, ACCESS_CREDENTIAL_ENV]},
             )
+        refuse_unsendable_credential(self._credential, [ACCESS_CREDENTIAL_ENV])
         self._http = http or httpx.AsyncClient(base_url=self._base_url, timeout=REQUEST_TIMEOUT_S)
         self._completed: OrderedDict[TaskKey, TaskResult] = OrderedDict()
         self._inflight: dict[TaskKey, asyncio.Future[TaskResult]] = {}
@@ -171,7 +173,9 @@ class PermissionAgent:
             response = await self._http.post(
                 "/v1/access/grants",
                 json=body,
-                headers={"Authorization": f"Bearer {self._credential}"},
+                headers=httpx.Headers(
+                    {"Authorization": f"Bearer {self._credential}"}, encoding="latin-1"
+                ),
             )
         except httpx.TransportError as err:
             raise self._unreachable(task, caller, asked) from err

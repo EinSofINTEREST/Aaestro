@@ -18,6 +18,7 @@ from aaestro.egress.__main__ import (
 )
 from aaestro.egress.connect import EgressMode
 from aaestro.egress.providers import create_provider_app
+from tests.fixtures.credentials import UNSENDABLE
 from tests.fixtures.error_chain import chain_text
 from tests.unit.egress.test_connect import Registry
 
@@ -30,6 +31,21 @@ def test_the_proxy_does_not_start_without_the_registry():
         settings({"AAESTRO_ACCESS_URL": "http://control-plane:8700"})
 
     assert exc_info.value.code == ErrorCode.CFG_001
+
+
+@pytest.mark.parametrize("token", UNSENDABLE)
+def test_an_enforcer_token_a_header_cannot_carry_refuses_to_start(token):
+    """뜨면 판정마다 터진다 (#1292)."""
+    with pytest.raises(AaestroError) as caught:
+        settings({**REGISTRY, "AAESTRO_ACCESS_ENFORCER_TOKEN": token})
+
+    assert caught.value.code == ErrorCode.CFG_001
+    assert caught.value.details == {"settings": ["AAESTRO_ACCESS_ENFORCER_TOKEN"]}
+    assert "front" not in chain_text(caught.value)
+
+
+def test_a_latin_1_enforcer_token_starts():
+    assert settings({**REGISTRY, "AAESTRO_ACCESS_ENFORCER_TOKEN": "é"})["enforcer_token"] == "é"
 
 
 def test_enforce_is_the_default_and_an_unknown_mode_is_refused():

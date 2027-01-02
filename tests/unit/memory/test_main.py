@@ -14,6 +14,8 @@ from aaestro.memory import __main__ as entry
 from aaestro.memory.bootstrap import MemoryDeployment
 from aaestro.memory.http import store_worker
 from aaestro.observability.metrics import Metrics
+from tests.fixtures.credentials import UNSENDABLE
+from tests.fixtures.error_chain import chain_text
 
 
 def _app() -> SimpleNamespace:
@@ -53,6 +55,29 @@ def test_registry_mode_builds_a_memory_client(monkeypatch):
         "memory",
     )
     assert client.metrics is metrics, "노출되지 않는 계측기에 쓰면 아무도 못 본다"
+
+
+@pytest.mark.parametrize("token", UNSENDABLE)
+def test_an_enforcer_token_a_header_cannot_carry_refuses_to_start(monkeypatch, token):
+    """뜨면 판정마다 터진다 (#1292)."""
+    monkeypatch.setenv(ACCESS_URL_ENV, "http://control-plane:8700")
+    # NUL 은 진짜 환경변수에 못 들어가므로 매핑을 갈아 끼운다
+    environ = {**entry.os.environ, ENFORCER_TOKEN_ENV: token}
+    monkeypatch.setattr(entry.os, "environ", environ)
+
+    with pytest.raises(AaestroError) as caught:
+        entry._access(Metrics())  # noqa: SLF001
+
+    assert caught.value.code == ErrorCode.CFG_001
+    assert caught.value.details == {"settings": [ENFORCER_TOKEN_ENV]}
+    assert "front" not in chain_text(caught.value)
+
+
+def test_a_latin_1_enforcer_token_starts(monkeypatch):
+    monkeypatch.setenv(ACCESS_URL_ENV, "http://control-plane:8700")
+    monkeypatch.setenv(ENFORCER_TOKEN_ENV, "é")
+
+    assert entry._access(Metrics()).enforcer_token == "é"  # noqa: SLF001
 
 
 async def test_the_process_follows_the_change_feed_while_serving(monkeypatch):

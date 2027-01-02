@@ -67,7 +67,9 @@ class TicketSource:
             response = await self._client().post(
                 "/v1/access/a2a/tickets",
                 json={"callee": callee},
-                headers={"Authorization": f"Bearer {self.credential}"},
+                headers=httpx.Headers(
+                    {"Authorization": f"Bearer {self.credential}"}, encoding="latin-1"
+                ),
             )
         except httpx.TransportError as err:
             raise unreachable(self.agent, callee, reason="access registry unreachable") from err

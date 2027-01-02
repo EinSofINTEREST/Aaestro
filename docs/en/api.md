@@ -2119,6 +2119,8 @@ Every deployment issues one identity per agent and injects it as
 `AAESTRO_ACCESS_CREDENTIAL`. The registry stores only its SHA-256 hash; the value appears in no
 API response. Identities survive control plane restarts, are re-injected when supervision
 replaces a container, and stop working the moment the deployment is torn down or rolled back.
+An agent refuses to start (`CFG_001`, naming only the setting) with an identity a request header cannot
+carry — a character outside latin-1, or a control character.
 
 ### How a request is decided
 
@@ -2588,7 +2590,8 @@ left an allow record the operator must know about; any other kind of record stay
 ### Memory enforcement
 
 The Memory Service switches to **registry mode** when both of these are set in its environment
-(one without the other refuses to start, `CFG_001`):
+(one without the other refuses to start, `CFG_001`, and so does a token with a character outside latin-1
+or a control character, which a request header cannot carry — the error names only the setting):
 
 | Variable | Value |
 |---|---|
@@ -3025,7 +3028,7 @@ The proxy process takes:
 
 | Variable | Meaning |
 |---|---|
-| `AAESTRO_ACCESS_URL`, `AAESTRO_ACCESS_ENFORCER_TOKEN` | the registry — both required, or it refuses to start |
+| `AAESTRO_ACCESS_URL`, `AAESTRO_ACCESS_ENFORCER_TOKEN` | the registry — both required, or it refuses to start. So does a token a request header cannot carry: a character outside latin-1, or a control character (`CFG_001`, naming only the setting) |
 | `ANTHROPIC_API_KEY` | the key the proxy adds to model calls |
 | `AAESTRO_EGRESS_ANTHROPIC_UPSTREAM` | where model calls go (default `https://api.anthropic.com`) |
 | `OPENAI_COMPAT_API_KEY` | the key the proxy adds to `openai-compat` calls as `Authorization: Bearer`. A keyless local server still needs a placeholder. A provider key that is set but blank refuses to start (`CFG_001`) — this applies to `ANTHROPIC_API_KEY` too |

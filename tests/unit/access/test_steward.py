@@ -25,6 +25,8 @@ from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.runstore import InMemoryRunStore
 from tests.fixtures.access import KNOWLEDGE, PEER, STEWARD, WORKER, access_workspace
 from tests.fixtures.builders import make_task
+from tests.fixtures.credentials import UNSENDABLE
+from tests.fixtures.error_chain import chain_text
 
 
 @pytest.fixture
@@ -289,6 +291,16 @@ def test_the_agent_does_not_start_without_its_identity(monkeypatch):
         PermissionAgent()
 
     assert exc_info.value.code == ErrorCode.CFG_001
+
+
+@pytest.mark.parametrize("identity", UNSENDABLE)
+def test_an_identity_a_header_cannot_carry_refuses_to_start(identity):
+    with pytest.raises(AaestroError) as caught:
+        PermissionAgent(base_url="http://cp", credential=identity)
+
+    assert caught.value.code == ErrorCode.CFG_001
+    assert caught.value.details == {"settings": ["AAESTRO_ACCESS_CREDENTIAL"]}
+    assert "front" not in chain_text(caught.value)
 
 
 @pytest.mark.parametrize("ttl", [float("inf"), float("nan")])

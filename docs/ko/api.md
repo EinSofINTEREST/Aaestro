@@ -1893,7 +1893,8 @@ control plane 이 재부착한 배포 (예: 레지스트리 모드로 배포한 
 배포는 에이전트마다 신원을 하나씩 발급해 `AAESTRO_ACCESS_CREDENTIAL` 로 주입한다. 레지스트리는
 SHA-256 해시만 저장하며, 값은 어떤 API 응답에도 실리지 않는다. 신원은 control plane 재시작을
 넘어 유지되고, 감독이 컨테이너를 교체하면 다시 주입되며, 배포를 해체하거나 되감는 순간 통하지
-않게 된다.
+않게 된다. 요청 헤더에 실을 수 없는 신원 (latin-1 밖의 글자 · 제어 문자) 이면 에이전트는 기동을
+거부한다 (`CFG_001`, 설정 이름만 싣는다).
 
 ### 요청 판정 순서
 
@@ -2322,7 +2323,8 @@ id 는 `404` (`NF_001`). 결말마다 `aaestro_access_asks_total{resource, outco
 ### 메모리 강제
 
 Memory Service 는 환경에 아래 둘이 **모두** 있으면 **레지스트리 모드**로 뜬다 (하나만 있으면
-`CFG_001` 로 기동을 거부한다):
+`CFG_001` 로 기동을 거부한다. 요청 헤더에 실을 수 없는 토큰 — latin-1 밖의 글자 · 제어 문자 — 도 같고,
+에러에는 설정 이름만 싣는다):
 
 | 변수 | 값 |
 |---|---|
@@ -2706,7 +2708,7 @@ spec:
 
 | 변수 | 의미 |
 |---|---|
-| `AAESTRO_ACCESS_URL`, `AAESTRO_ACCESS_ENFORCER_TOKEN` | 레지스트리 — 둘 다 필수, 없으면 기동 거부 |
+| `AAESTRO_ACCESS_URL`, `AAESTRO_ACCESS_ENFORCER_TOKEN` | 레지스트리 — 둘 다 필수, 없으면 기동 거부. 요청 헤더에 실을 수 없는 토큰 (latin-1 밖의 글자 · 제어 문자) 도 기동 거부 (`CFG_001`, 설정 이름만 싣는다) |
 | `ANTHROPIC_API_KEY` | 프록시가 모델 호출에 붙이는 키 |
 | `AAESTRO_EGRESS_ANTHROPIC_UPSTREAM` | 모델 호출이 가는 곳 (기본 `https://api.anthropic.com`) |
 | `OPENAI_COMPAT_API_KEY` | 프록시가 `openai-compat` 호출에 `Authorization: Bearer` 로 붙이는 키. 키가 필요 없는 로컬 서버도 자리는 채운다. 설정했는데 공백뿐인 provider 키는 기동을 거부한다 (`CFG_001`) — `ANTHROPIC_API_KEY` 도 같다 |
