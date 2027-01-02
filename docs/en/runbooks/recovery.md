@@ -165,6 +165,10 @@ A deployment is `lost` when the runtime cannot prove it is clean or gone. Its `e
 
 **When it happens**
 
+When reattach closes a deployment as `lost`, it attaches nothing and revokes that deployment's agent
+identities. A deployment that was already `lost` before the restart is not revoked again (except one
+whose record row is damaged).
+
 | `reason` starts with | Cause |
 |---|---|
 | `agent containers not removed: …` | a teardown or a rolled-back start could not remove a replica, could not read a container's labels or check in the deployment store who owns one without a deployment label (it is not removed in either case; the latter logs WARN `container owner could not be checked; left for the next teardown`), or an engine cleanup of a rolled-back start is still pending. Also when the name table (`container_names`) kept failing during the cleanup: the named agents may have no container left (only their sidecar network could not be looked up); restore the deployment store and tear down again |
