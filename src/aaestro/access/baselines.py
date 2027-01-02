@@ -363,6 +363,10 @@ def legacy_egress_target(kind: ResourceKind, target: str) -> str | None:
     return None
 
 
+_COLONS = str.maketrans("：﹕", "::")
+"""nameprep 이 ``:`` 로 바꾸는 글자 — 먼저 바꿔야 이름에 콜론이 남지 않는다 (#1301)."""
+
+
 def egress_target(host: str, port: int = HTTPS_PORT) -> str:
     """판정 대상 이름 — 443 은 생략한다. 선언과 CONNECT 가 같은 이름을 쓰게 한 곳에서 정한다."""
     host = host.lower().rstrip(".")
@@ -378,6 +382,7 @@ def declared_egress_target(value: str) -> str:
     Raises:
         ValueError: 포트가 수가 아니거나 바꿀 수 없는 비ASCII 이름.
     """
+    value = value.translate(_COLONS)
     # CONNECT 의 _split_authority 와 같게 대괄호를 벗긴다 — 닫는 대괄호가 없는 깨진 값은 아래로 둔다
     if value.startswith("[") and "]" in value:
         host, _, port = value[1:].partition("]")

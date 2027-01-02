@@ -184,6 +184,7 @@ def refused(environ: dict[str, str]) -> AaestroError:
                 "1" * 64,
                 "a［］x",
                 "a［b.example",
+                "ev\\105l.example",  # 해석기가 이스케이프를 풀어 다른 이름을 찾는다 (#1301)
             )
         ),
         # httpx 가 이름을 IDNA 2008 로 다시 읽는 https 에서만 실패한다 — 평문은 해석한 주소로 간다

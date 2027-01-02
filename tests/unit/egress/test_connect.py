@@ -663,6 +663,22 @@ async def test_a_name_that_resolves_as_a_reserved_one_is_refused_before_any_deci
     assert registry.asked == [] and opened == []
 
 
+@pytest.mark.parametrize("host", ["x.inv\\097lid", "ev\\105l.example"])
+@pytest.mark.parametrize("mode", list(EgressMode))
+async def test_a_host_with_a_dns_escape_is_refused_before_any_decision(host, mode):
+    """해석기가 ``\\DDD`` 를 풀어 판정한 것과 다른 이름을 찾는다 (#1301)."""
+    registry = Registry()
+    registry.allowed.add(host)
+    async with echo_upstream() as upstream:
+        proxy, opened = proxy_for(registry, upstream, mode=mode)
+        async with running(proxy) as port:
+            status, body, _, writer = await connect(port, f"{host}:443", "Bearer cred-researcher")
+            writer.close()
+
+    assert status == 400 and "VAL_002" in body
+    assert registry.asked == [] and opened == []
+
+
 async def test_a_reserved_name_is_refused_in_record_mode_too():
     """기록 모드는 선언 밖 호출을 드러내려는 것이다 — 목적지가 될 수 없는 이름을 열 이유는 없다."""
     registry = Registry()
