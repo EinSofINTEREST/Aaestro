@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from itertools import count
 from pathlib import Path
@@ -505,10 +506,31 @@ async def test_a_registry_refusal_is_audited_with_the_source_of_that_verdict(ser
     with pytest.raises(AaestroError) as exc_info:
         await researcher.read("longterm")
 
-    assert exc_info.value.code == ErrorCode.MEM_001
+    assert exc_info.value.code == ErrorCode.ACC_002
     record = service.audit_log[-1]
     assert (record["op"], record["status"]) == ("read", "denied")
     assert record["decision_source"] == "unreachable"
+
+
+async def test_in_process_access_tells_an_undecided_space_from_a_denied_one(store):
+    """HTTP 를 거치지 않는 어댑터도 같은 사유로 답한다 (#1319)."""
+    token = replace(
+        RESEARCHER, spaces=(), refusals=(("undecided", "unreachable"), ("revoked", "fresh"))
+    )
+    access = ServiceMemoryAccess(
+        service=MemoryService(store=store), token=token, recall=Recall(indexes={}, store=store)
+    )
+    draft = {"kind": "fact", "content": "x"}
+
+    for alias, code in (("undecided", ErrorCode.ACC_002), ("revoked", ErrorCode.MEM_001)):
+        for call in (
+            access.read(alias),
+            access.append(alias, **draft),
+            access.search("q", spaces=[alias]),
+        ):
+            with pytest.raises(AaestroError) as exc_info:
+                await call
+            assert exc_info.value.code == code
 
 
 async def test_an_undeclared_alias_in_registry_mode_carries_the_identity_source(service, store):

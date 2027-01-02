@@ -130,7 +130,7 @@ class MemoryEntry(BaseModel):
    기억으로 위조된다. `source.run_id` 도 **토큰이 아는 run** 이다: run 에 속한 토큰
    (`issue_token(run_id=…)`, run space 가 있는 토큰) 이면 서비스가 그 run 으로 채우고, 호출자가 실은
    값은 그 run 과 같을 때만 받는다. 다른 run 이거나, run 을 모르는 토큰 (direct 태스크 · 에이전트 단위
-   토큰) 이 run 을 실으면 `VAL_002` (값은 싣지 않는다). 끝난 run 의 노드도 출처 run 을 남긴다 (노드였다는 사실이 출처다 —
+   토큰) 이 run 을 실으면 `VAL_002` (값은 싣지 않는다, 요청의 run 을 레지스트리에 조회하지 못했으면 `ACC_002` — Access Enforcement 5). 끝난 run 의 노드도 출처 run 을 남긴다 (노드였다는 사실이 출처다 —
    run space 의 쓰기만 끝난 뒤 막힌다). `task_id` · `node_id` 는 호출자 문맥이고 식별자
    형식 (문자열 · 비어 있지 않음 · 128자 이하 · 출력 가능한 문자만 · 앞뒤 공백 없음,
    [03](03-protocol-integration.md) A2A Client Rules 8, `core/identifiers.py`) 을 지나야 한다 — 어기면 `VAL_002`
@@ -358,12 +358,21 @@ Agent 컨테이너 (agentd) ──HTTP──▶ Memory Service (강제 지점) �
 4. **신원은 재시작을 넘는다**: Memory Service 를 재시작해도 떠 있는 에이전트의 신원이 무효가
    되지 않는다
 5. 판정 캐시·변경 알림·레지스트리 장애 시 동작은 01 Access Control 을 따른다 — 캐시에 없는
-   판정은 `MEM_001` 로 거부, 이미 허용된 캐시는 유지
+   판정은 거부, 이미 허용된 캐시는 유지. 거부의 사유는 갈린다 (#1319): 레지스트리가 답한 거부 (회수 · 비멤버 · 모르는 신원) 와
+   미선언은 `MEM_001` (401), 레지스트리의 답을 얻지 못하고 캐시도 없는 판정은 `ACC_002` (network, retryable, 503) 다 — 신원 확인 ·
+   space 판정 모두, 읽기 · 쓰기 · 검색 모두 같다. 어느 쪽이든 기억은 열리지 않는다
+   - 요청의 run 을 조회하지 못했으면 해석되지 않는 별칭도 `ACC_002` 다 — 그 run 의 space 인지 모른다
+   - 별칭을 지정한 검색에 둘이 섞이면 `MEM_001` 이 이긴다 (레지스트리가 돌아와도 같은 답이다)
+   - 호출자가 `source.run_id` 를 실은 쓰기도 요청의 run 을 조회하지 못했으면 `VAL_002` 가 아니라 `ACC_002` 다 — 주장이 맞는지 모른다 (감사 줄은 그 space 의 `failed`). 싣지 않은 쓰기는 run 없이 저장된다
+   - 지정하지 않은 검색 (auto-recall · `memory_search`) 과 `GET /v1/spaces` 는 허용된 space 만 본다. 허용된 것이 하나도 없고 판정하지 못한 것이 있으면
+     빈 결과 대신 `ACC_002` 다. 하나라도 허용되면 그 결과로 답하고 빠진 space 는 로그에만 남는다
+   - 강제 지점 자격이 거절된 (401 · 403) 레지스트리 답도 판정 불가다 — 경보는 `AccessRegistryRejected`
 6. 모든 접근 감사 로그: `agent`, `group`, `memory_space`, `op`, `status`, `decision_source` —
    거부 (`denied`) 와 실패 (`failed` — 저장소 장애, 검증 거절) 도 한 줄씩 남는다 (검색 · 회상 포함). 검색 · 회상이 본 별칭이 하나도 없이 실패하면 (space 가 없는 토큰) `memory_space` 를 고정값 `undeclared` 로 한 줄 남기고 메트릭도 `undeclared` · `failed` 로 한 번 센다 (#1043). 성공한 검색 · 회상도 본 space 가 없으면 `undeclared` · `ok` 한 줄을 남기지만 메트릭은 세지 않는다 (#1048). 인덱스에 닿기 전의 검증 거절 (HTTP 본문 · in-process 의 알 수 없는 인자 · 잘못된 `filters`) 은 예외다 — 별칭을 모르므로 감사 줄의 `memory_space` 도 `undeclared` 다 (#1047). 형태가 틀린 `spaces` (문자열 목록이 아닌 값) 도 같은 거절 (`VAL_002`, 값은 싣지 않는다) 이다 (#1051). `decision_source` 는
    그 접근을 허용 · 거부한 레지스트리 판정의 출처이고, space 판정을 묻지 않은 거부 (미선언 별칭) 는
-   신원 확인의 출처다. 레지스트리가 없는 토큰 모드는 `token`
-7. **신원 확인이 본문 파싱보다 먼저다**: 토큰이 없거나 통하지 않으면 본문이 어떻든 같은 `MEM_001` (401) 이다 —
+   신원 확인의 출처다. 레지스트리가 없는 토큰 모드는 `token`. space 를 판정하지 못해 닫은 접근 (`ACC_002`) 도 `denied` 이고 `decision_source` 가 `unreachable` 이다 (#1319). 지정하지 않은 검색이 run 조회 판정 불가로 닫히면 별칭을 모르므로 `undeclared` · `denied` · `unreachable` 한 줄 (메트릭 한 번) 을 남긴다 —
+   신원 단계의 거절은 판정 불가도 신원이 없어 줄을 남기지 않는다
+7. **신원 확인이 본문 파싱보다 먼저다**: 토큰이 없거나 통하지 않으면 본문이 어떻든 같은 `MEM_001` (401) 이다 (신원을 판정하지 못했으면 같은 자리에서 `ACC_002`, 5) —
    검증 거절의 필드 경로가 인증 전에 나가지 않는다. 본문 상한 (1 MiB, `MEMORY_BODY_MAX_BYTES`) 은 신원 확인 **뒤** 에 본다 — 넘으면 `413` + `VAL_002` (`connection: close`) 이고 (읽어 버리는 한도는 02 API Rules 7), 운영자 라우트도 같다. 신원이 확인된 에이전트의 413 · 깨진 UTF-8 400 도 `undeclared` 감사 줄 · 메트릭 한 줄이다 (6). space 별 판정은 본문의 space 목록이 필요하므로 그 뒤에 온다.
    무인증은 `GET /v1/health` (liveness 만) 뿐이고 API 문서 경로는 열지 않는다. 없는 라우트 (404) · 메서드 (405) 는
    라우트 매칭에서 나므로 인증보다 먼저다 — 405 는 typed (`VAL_002`), 404 는 control plane · agentd 와 같이 코드 없는
@@ -371,7 +380,7 @@ Agent 컨테이너 (agentd) ──HTTP──▶ Memory Service (강제 지점) �
    run 을 고르는 헤더 `X-Aaestro-Run` (#609) 도 이 단계에서 읽는다 — 값은 run id 의 UTF-8 퍼센트 인코딩 정규형이고 아니면 `VAL_002` (`not_percent_encoded`), 디코딩한 id 는 식별자 규칙 (`core/identifiers.py`) 에
    어긋나면 신원 확인 **뒤에** `VAL_002` 다 (값은 싣지 않는다). 그 run 의 run space 후보와 출처의 run
    (`source.run_id`) 은 헤더가 아니라 레지스트리의 run 조회 (그 run 의 노드인가 + 시작 시점 스냅샷의 별칭) 가
-   정한다 — 노드가 아니거나 레지스트리에 닿지 않고 캐시도 없으면 run 이 없는 요청으로 처리한다 (Rule 9).
+   정한다 — 노드가 아니면 run 이 없는 요청으로 처리한다 (Rule 9). 레지스트리에 닿지 않고 캐시도 없으면 run 없이 선언된 space 만 다루되, 그 run 을 알아야 답할 수 있는 것 (해석되지 않는 별칭 · `source.run_id` 주장 · 허용된 space 가 하나도 없는 미지정 검색) 은 `ACC_002` 다 (5).
    agentd 는 태스크의 `run_id` 를 호출마다 싣는다 (#610) — `direct-` run 은 싣지 않고, 서비스도 `direct-`
    헤더는 레지스트리에 묻지 않고 run 없음으로 본다 (run 참여 캐시는 `MAX_CACHED_RUNS` 로 묶인다). A2A 위임 태스크의 run id 는 호출자 (peer) 가 고른 값이라 인증된 것이 아니다 — 판정이 "이
    신원이 그 run 의 노드인가" 라 자기가 노드가 아닌 run 의 space 에는 닿지 않는다. 레지스트리 모드의
@@ -437,12 +446,12 @@ agentd 가 태스크 프롬프트를 구성할 때:
      태스크당 1회 그대로다. 한계: 입력 탓이 아닌 거절 (모델 이름 오류 등) 에서도 태스크마다 최대 4번 호출한다.
      그 밖의 status 로 거절하는 endpoint 와 상한이 250자 미만인 모델은 `max_input_chars` 를 선언해야 한다
    - **회상 실패는 태스크 실패가 아니다** (#1305): 회상이 실패하면 (Memory Service 도달 불가 · `MEM_003` · `MEM_004` ·
-     `VAL_002` · 예상 밖 예외) 회상 없이 진행하고 WARN `auto-recall failed, task continues without recalled memory`
+     `ACC_002` · `VAL_002` · 예상 밖 예외) 회상 없이 진행하고 WARN `auto-recall failed, task continues without recalled memory`
      (`agent` · `task_id` · `error_code`, 구조화 에러가 아니면 `INTERNAL_001` + `exception_type` — 질의 · 예외 문자열은
      싣지 않는다) 를 한 번 남긴다. 회상 블록은 없고, 렌더 앞에 고정 안내 (`modules/boundary.py` `RECALL_FAILED_NOTICE`) 가 놓여
      기억을 불러오지 못했고 `memory_search` 로 찾을 수 있다고 알린다 — 사유는 싣지 않고, `memory_search` 가 광고되지
      않으면 안내도 없다. 모델 요청은 그 밖에는 회상하지 않은 실행과 같다. 예외는 `MEM_001` 이다 — 권한 거부 · 미선언
-     space 는 태스크 실패다. 취소와 태스크 마감 (`TO_001`) 은 회상 도중이어도 그대로다
+     space 는 태스크 실패다. 레지스트리에 닿지 못해 판정하지 못한 것 (`ACC_002`) 은 거부가 아니라 회상 실패다 (#1319). 취소와 태스크 마감 (`TO_001`) 은 회상 도중이어도 그대로다
    - **회상 필터** (선택, manifest `spec.decision.recall_filter`): 검색 상위 k 를 결정 모델에
      "이 기억이 지금 태스크에 직접 쓸모가 있는가"(predicate) 로 **한 요청에** 묻고, `reject`
      는 뺀다. `uncertain` 은 `keep`(기본) — 검색 점수가 이미 통과시킨 것을 결정 모델이
@@ -534,7 +543,7 @@ agentd 가 태스크 프롬프트를 구성할 때:
 에러 코드 ([05-error-handling.md](05-error-handling.md) 체계에 통합):
 
 ```
-MEM_001: Space 미선언 / access 거부
+MEM_001: Space 미선언 / access 거부 (레지스트리 판정 불가는 ACC_002)
 MEM_002: 저장 실패 (storage) — 연결 · 잠금류 일시 장애는 retryable
 MEM_003: 인덱싱 실패 누적 / 재인덱싱 필요 / 임베딩 실패 (색인 · 질의 — provider 응답을 해석하지 못함 포함)
 MEM_004: 조회 · 검색 실패 / 인덱스 손상 (저장소의 읽기 쿼리 실패 · 손상된 행 포함) — 연결 · 잠금류 일시 장애는 retryable

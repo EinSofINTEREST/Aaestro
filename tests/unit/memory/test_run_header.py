@@ -366,7 +366,7 @@ async def test_while_the_registry_is_down_an_uncached_run_space_is_refused(stack
     await until(lambda: not stack.client._feed_alive)  # noqa: SLF001
     await asyncio.sleep(0.1)
 
-    assert (await refused(planner.append("scratch", **fact()))).code == ErrorCode.MEM_001
+    assert (await refused(planner.append("scratch", **fact()))).code == ErrorCode.ACC_002
 
 
 # --- 완료 조건 5 — 신원이 헤더 · 본문보다 먼저 ------------------------------------------

@@ -22,7 +22,7 @@ from aaestro.access.registry import AccessRegistry
 from aaestro.access.store import InMemoryAccessStore
 from aaestro.catalog import Catalog
 from aaestro.config import load_config
-from aaestro.core.errors import AaestroError, ErrorCode
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.manifest import MemoryMode
 from aaestro.memory.bootstrap import build_deployment
 from aaestro.memory.client import HttpMemoryAccess
@@ -213,7 +213,202 @@ async def test_while_the_registry_is_down_known_spaces_keep_working_and_new_ones
     await asyncio.sleep(0.1)  # 재확인 주기를 넘긴다
 
     await researcher.append("longterm", **fact("b"))
-    assert (await refused(researcher.append("knowledge", **fact()))).code == (ErrorCode.MEM_001)
+    assert undecided(await refused(researcher.append("knowledge", **fact())))
+
+    stack.registry_down = False
+    await settled(stack)
+    assert await researcher.read("knowledge") == [], "판정 불가였던 쓰기가 저장됐다"
+
+
+def undecided(error: AaestroError) -> bool:
+    """거부 (``MEM_001``) 가 아니라 판정 불가다 — HTTP 를 건너도 코드 · 분류 · 재시도가 남는다."""
+    return (error.code, error.category, error.retryable) == (
+        ErrorCode.ACC_002,
+        ErrorCategory.NETWORK,
+        True,
+    )
+
+
+async def known_then_down(stack: Stack) -> HttpMemoryAccess:
+    """신원만 캐시된 채 레지스트리가 멈춘 에이전트 — space 판정은 하나도 캐시에 없다."""
+    credential = stack.registry.issue_identity(RESEARCHER, "dep-1")
+    await settled(stack)
+    assert (await stack.client.identify(credential))[0] == RESEARCHER
+    stack.registry_down = True
+    return stack.agent(credential)
+
+
+async def test_an_identity_the_registry_could_not_decide_is_not_a_denial(stack):
+    """캐시에 없는 신원 — 닫히지만 모르는 · 폐기된 신원의 ``MEM_001`` 과 갈린다 (#1319)."""
+    credential = stack.registry.issue_identity(RESEARCHER, "dep-1")
+    stack.registry_down = True
+
+    response = await stack.memory_http.post(
+        "/v1/search", json={"query": "q"}, headers={"Authorization": f"Bearer {credential}"}
+    )
+
+    assert response.status_code == 503
+    assert response.json()["code"] == ErrorCode.ACC_002
+    assert undecided(await refused(stack.agent(credential).search("q")))
+    assert (await refused(stack.agent("").spaces())).code == ErrorCode.MEM_001
+
+
+async def test_spaces_the_registry_could_not_decide_are_closed_but_not_denied(stack):
+    researcher = await known_then_down(stack)
+
+    with structlog.testing.capture_logs() as logs:
+        for call in (
+            researcher.append("longterm", **fact()),
+            researcher.read("longterm"),
+            researcher.latest("longterm", "some-entry"),
+            researcher.search("q", spaces=["longterm"]),
+        ):
+            assert undecided(await refused(call))
+    assert undecided(await refused(researcher.read(f"local:{WRITER}:longterm")))
+    # 선언이 없다는 것은 레지스트리 없이도 안다
+    assert (await refused(researcher.read("no-such-alias"))).code == ErrorCode.MEM_001
+    rows = [line for line in logs if line["event"] == "memory access"]
+    assert [row["op"] for row in rows] == ["append", "read", "latest", "search"]
+    assert {(row["status"], row["decision_source"]) for row in rows} == {("denied", "unreachable")}
+
+
+async def test_an_unscoped_search_that_could_decide_nothing_is_not_an_empty_result(stack):
+    """빈 결과로 답하면 회상이 "기억이 없다" 로 읽는다."""
+    researcher = await known_then_down(stack)
+
+    with structlog.testing.capture_logs() as logs:
+        assert undecided(await refused(researcher.search("q")))
+
+    rows = [line for line in logs if line["event"] == "memory access"]
+    assert {row["memory_space"] for row in rows} >= {"longterm", "knowledge"}
+    assert {(row["status"], row["decision_source"]) for row in rows} == {("denied", "unreachable")}
+
+
+async def test_an_unscoped_search_still_answers_from_the_spaces_it_could_decide(stack):
+    credential = stack.registry.issue_identity(RESEARCHER, "dep-1")
+    await settled(stack)
+    researcher = stack.agent(credential)
+    await researcher.append("longterm", **fact())
+    stack.memory.indexer.drain()
+    assert await researcher.search("sidecar", spaces=["longterm"])
+    stack.registry_down = True
+
+    found = await researcher.search("sidecar")
+
+    assert [hit.space for hit in found] == [LONGTERM]
+    assert [s["alias"] for s in await researcher.spaces()] == ["longterm"]
+
+
+async def all_revoked(stack: Stack, *, known: tuple[str, ...] | None = None) -> HttpMemoryAccess:
+    """선언한 space 가 모두 회수된 에이전트 — ``known`` 의 거부만 (없으면 전부) 캐시하고 멈춘다."""
+    credential = stack.registry.issue_identity(RESEARCHER, "dep-1")
+    _, _, token = _gate_and_token()
+    for space in token.spaces:
+        stack.registry.revoke(RESEARCHER, ResourceKind.MEMORY, space.space_id, reason="incident")
+    await settled(stack)
+    researcher = stack.agent(credential)
+    for alias in known if known is not None else [s.alias for s in token.spaces]:
+        assert (await refused(researcher.read(alias))).code == ErrorCode.MEM_001
+    stack.registry_down = True
+    return researcher
+
+
+async def test_an_unscoped_search_closed_by_the_run_lookup_is_audited_as_unreachable(stack):
+    """선언한 space 는 모두 확정 거부다 — 모르는 것은 run space 뿐이고, 그 줄이 사유를 남긴다."""
+    researcher = await all_revoked(stack)
+    assert await researcher.search("q") == [], "run 을 고르지 않으면 모르는 것이 없다"
+    assert await researcher.spaces() == []
+
+    with structlog.testing.capture_logs() as logs:
+        assert undecided(await refused(researcher.search("q", run_id="run-1")))
+    assert undecided(await refused(researcher.spaces(run_id="run-1")))
+
+    rows = [line for line in logs if line["event"] == "memory access"]
+    sources = {row["memory_space"]: row["decision_source"] for row in rows}
+    assert sources.pop("undeclared") == "unreachable"
+    assert set(sources.values()) == {"cache"}
+    assert {row["status"] for row in rows} == {"denied"}
+
+
+async def test_an_unscoped_search_mixing_denied_and_undecided_spaces_is_undecided(stack):
+    """허용된 것이 없고 일부만 확정 거부다 — 나머지를 모르므로 "기억이 없다" 고 답하지 않는다."""
+    researcher = await all_revoked(stack, known=("knowledge",))
+
+    with structlog.testing.capture_logs() as logs:
+        assert undecided(await refused(researcher.search("q")))
+
+    rows = [line for line in logs if line["event"] == "memory access"]
+    sources = {row["memory_space"]: row["decision_source"] for row in rows}
+    assert sources.pop("knowledge") == "cache"
+    assert "undeclared" not in sources, "run 을 묻지 않은 호출에 run 의 줄이 남았다"
+    assert set(sources.values()) == {"unreachable"}
+
+
+async def test_listing_spaces_that_could_not_be_decided_is_not_an_empty_list(stack):
+    researcher = await known_then_down(stack)
+
+    assert undecided(await refused(researcher.spaces()))
+
+
+async def test_a_claimed_run_that_could_not_be_looked_up_is_not_a_callers_mistake(stack):
+    """장애가 끝나면 통할 쓰기다 — 비재시도 ``VAL_002`` 로 답하지 않는다."""
+    credential = stack.registry.issue_identity(RESEARCHER, "dep-1")
+    await settled(stack)
+    researcher = stack.agent(credential)
+    await researcher.append("longterm", **fact("a"))  # 쓰기 판정이 캐시된다
+    stack.registry_down = True
+
+    claimed = {"run_id": "run-1"}
+    error = await refused(
+        researcher.append("longterm", **fact("b"), source=claimed, run_id="run-1")
+    )
+    assert undecided(error)
+    # run 을 고르지 않은 요청의 주장은 지금처럼 호출자의 잘못이다
+    error = await refused(researcher.append("longterm", **fact("b"), source=claimed))
+    assert error.code == ErrorCode.VAL_002
+    stored = await researcher.append("longterm", **fact("c"), run_id="run-1")
+    assert stored.source.run_id is None
+
+
+@pytest.mark.parametrize("status", [401, 403])
+@pytest.mark.parametrize("stage", ["identity", "space"])
+async def test_a_refused_enforcer_credential_is_undecided_not_denied(stack, status, stage):
+    """레지스트리가 거절한 것은 에이전트가 아니라 이 서비스의 자격이다 — 판정은 없었다."""
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        if stage == "space" and request.url.path == "/v1/access/identities":
+            return httpx.Response(200, json={"agent": RESEARCHER, "version": 1})
+        return httpx.Response(status, json={})
+
+    stack.client.http = httpx.AsyncClient(
+        transport=httpx.MockTransport(refuse), base_url="http://cp"
+    )
+    researcher = stack.agent("identity")
+
+    assert undecided(await refused(researcher.read("longterm")))
+    assert undecided(await refused(researcher.search("q")))
+
+
+async def test_a_confirmed_denial_wins_over_an_undecided_space(stack):
+    """회수된 space 가 섞인 검색 — 레지스트리가 돌아와도 통하지 않으므로 거부다."""
+    credential = stack.registry.issue_identity(RESEARCHER, "dep-1")
+    stack.registry.revoke(RESEARCHER, ResourceKind.MEMORY, KNOWLEDGE, reason="incident")
+    await settled(stack)
+    researcher = stack.agent(credential)
+    assert (await refused(researcher.read("knowledge"))).code == ErrorCode.MEM_001
+    stack.registry_down = True
+
+    error = await refused(researcher.search("q", spaces=["longterm", "knowledge"]))
+
+    assert (error.code, error.details["memory_space"]) == (ErrorCode.MEM_001, "knowledge")
+
+
+async def test_a_run_space_is_undecided_while_the_run_cannot_be_looked_up(stack):
+    """run 참여를 묻지 못했으면 그 별칭이 선언됐는지도 모른다 — 미선언이라 답하지 않는다."""
+    researcher = await known_then_down(stack)
+
+    assert undecided(await refused(researcher.read("scratch", run_id="run-1")))
+    assert (await refused(researcher.read("scratch"))).code == ErrorCode.MEM_001
 
 
 # --- 부여받은 선언 밖 space (#279) --------------------------------------------------------

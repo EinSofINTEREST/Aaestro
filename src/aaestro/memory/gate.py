@@ -9,7 +9,8 @@ Memory Service 의 입구. 두 가지가 있다:
 
 어느 쪽이든 서비스에 넘기는 것은 ``AccessToken`` 이다 — 레지스트리 입구는 **허용된 space 만** 담은
 토큰으로 좁혀서 넘기므로, 서비스의 기존 검사(미선언·쓰기 불가 → ``MEM_001``)와 감사 로그가 그대로
-거부를 처리한다.
+거부를 처리한다. 레지스트리에 닿지 못해 판정하지 못한 접근도 닫히지만 사유는 ``ACC_002`` 로 갈린다
+(#1319).
 """
 
 from __future__ import annotations
@@ -33,7 +34,7 @@ from aaestro.core.manifest import (
     MemorySpaceRef,
     MemorySpec,
 )
-from aaestro.memory.service import AccessToken, MemorySpace
+from aaestro.memory.service import AccessToken, MemorySpace, access_undecided
 from aaestro.memory.tokens import issue_token
 
 if TYPE_CHECKING:
@@ -54,6 +55,8 @@ def unauthorized(reason: str) -> AaestroError:
 class Gate(Protocol):
     async def admit(self, presented: str | None, run_id: str | None = None) -> AccessToken:
         """The caller and the spaces its declarations name — ``MEM_001`` if unknown.
+
+        신원을 판정하지 못했으면 (레지스트리 도달 불가 · 캐시 없음) ``ACC_002`` 다.
 
         ``run_id`` 는 요청 헤더가 고른 run 이다 (#609) — 비밀이 아니라 선택자다. 그 run 에 닿는지는
         입구가 정한다.
@@ -104,11 +107,14 @@ class RegistryGate:
             # 레지스트리가 400 으로 거절할 길이 — 묻지 않고 모르는 신원과 같은 MEM_001 (#775)
             raise unauthorized("memory token is not recognised")
         agent, source = await self.client.identify(presented)
+        if agent is None and source is DecisionSource.UNREACHABLE:
+            raise access_undecided()
         if agent is None:
-            # 모르는 신원, 폐기된 신원, 판정 불가 모두 — 무엇이 없는지 알려주지 않는다
+            # 모르는 신원과 폐기된 신원 — 무엇이 없는지 알려주지 않는다
             raise unauthorized("memory token is not recognised")
         run_spaces: MemorySpec | None = None
         inherited: dict[str, tuple[str, str]] = {}
+        run_undecided = False
         if run_id is not None and run_id.startswith(DIRECT_RUN_PREFIX):
             # direct 태스크에는 run 이 없다 — 조회하지 않는다 (run 캐시가 태스크마다 자라지 않게)
             run_id = None
@@ -116,7 +122,8 @@ class RegistryGate:
             # 후보는 레지스트리의 run 스냅샷이다 (#468 결정 a) — 노드가 아니면 (direct- ·
             # 모르는 run · 다른 그래프의 신원 포함) run 도 후보도 없다. 출처의 run 도 이 답이
             # 정한다 (09 Entry Rules 4)
-            node, spaces, found, _ = await self.client.run_participation(presented, run_id)
+            node, spaces, found, asked = await self.client.run_participation(presented, run_id)
+            run_undecided = asked is DecisionSource.UNREACHABLE
             if node:
                 run_spaces = _run_spec(agent, spaces)
                 inherited = _inherited(agent, found)
@@ -124,7 +131,9 @@ class RegistryGate:
                 run_id = None
         # space 별 판정이 없는 접근 (미선언 별칭) 의 출처는 신원 확인의 출처다
         return replace(
-            self._declared(agent, run_id, run_spaces, inherited), decision_source=source.value
+            self._declared(agent, run_id, run_spaces, inherited),
+            decision_source=source.value,
+            run_undecided=run_undecided,
         )
 
     async def narrow(
@@ -136,8 +145,10 @@ class RegistryGate:
             space = token.resolve(alias) or _addressed_by_id(alias)
             if space is not None and not target_is_valid(space.space_id):
                 # 레지스트리가 400 으로 거절할 대상 — 묻지 않고 미선언처럼 거른다 (#812)
-                space = None
+                continue
             if space is None:
+                if token.run_undecided:
+                    refusals.append((alias, DecisionSource.UNREACHABLE.value))
                 continue  # 미선언 — 서비스가 MEM_001 로 거부하고 감사 로그를 남긴다
             # 이어받은 space 는 쓰기 요청이어도 읽기로 묻고 읽기로 담는다 (#365) — 판정이 rw 여도
             # (원본 run 의 노드이기도 한 신원) fork 가 원본에 쓰지 못하게. 쓰기는 서비스가 MEM_001

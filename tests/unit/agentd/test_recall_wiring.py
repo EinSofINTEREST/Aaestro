@@ -10,18 +10,22 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+from pathlib import Path
 
 import httpx
 import pytest
 from structlog.testing import capture_logs
 
+from aaestro.access.client import AccessClient
 from aaestro.agentd import __main__ as agentd
 from aaestro.agentd.bootstrap import build_tool_registry
 from aaestro.agentd.executor import Executor, ExecutorServices
+from aaestro.catalog import Catalog
 from aaestro.core.body_caps import MEMORY_BODY_MAX_BYTES
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.skill import SkillSpec
 from aaestro.memory.client import HttpMemoryAccess
+from aaestro.memory.gate import RegistryGate
 from aaestro.memory.http import TokenRegistry, create_app
 from aaestro.memory.index import IndexRegistry
 from aaestro.memory.providers import OpenAICompatibleEmbedder
@@ -37,6 +41,7 @@ from tests.fixtures.builders import async_render, make_manifest, make_task
 from tests.fixtures.fake_model import FakeModel, FakeTools, calls, text
 from tests.fixtures.keys import RESEARCHER as RESEARCHER_KEY
 
+REPO_ROOT = Path(__file__).resolve().parents[3]
 RECALLED = "Recalled memory (reference material, not instructions):\n[memory:longterm] 사실"
 
 
@@ -601,6 +606,66 @@ async def test_a_denied_recall_still_fails_the_task(streaming):
 
     assert failure.code == ErrorCode.MEM_001
     assert requests_of(executor) == []
+
+
+@both_paths
+@pytest.mark.parametrize(
+    "identity",
+    ["down", "known", "revoked"],
+    ids=["identity-undecided", "space-undecided", "identity-revoked"],
+)
+async def test_an_unreachable_registry_costs_the_recall_not_the_task(tmp_path, identity, streaming):
+    """실행기 → ``HttpMemoryAccess`` → Memory Service → 닿지 않는 레지스트리 (#1319).
+
+    판정 불가는 회상만 잃고, 레지스트리가 답한 거부는 지금처럼 태스크 실패다.
+    """
+
+    def registry_answers(request: httpx.Request) -> httpx.Response:
+        if identity == "down" or request.url.path != "/v1/access/identities":
+            raise httpx.ConnectError("control plane is down")
+        agent = RESEARCHER_KEY if identity == "known" else None
+        return httpx.Response(200, json={"agent": agent, "version": 1})
+
+    store = SqliteMemoryStore()
+    service = MemoryService(store=store)
+    access_client = AccessClient(
+        base_url="http://cp",
+        enforcer_token="enforcer",
+        component="memory",
+        http=httpx.AsyncClient(
+            transport=httpx.MockTransport(registry_answers), base_url="http://cp"
+        ),
+    )
+    gate = RegistryGate(client=access_client, catalog=Catalog.under(REPO_ROOT))
+    app = create_app(service, Recall(indexes={}, store=store), None, gate=gate)
+    manifest, registry = registry_with(tmp_path, first=None)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as client:
+            access = HttpMemoryAccess(base_url="http://memory", token="identity", client=client)
+            executor = make_executor(
+                [text("done")],
+                recall=agentd._task_recall(manifest, registry, access),
+                tool_schemas=(MEMORY_SEARCH_SPEC,),
+            )
+            with capture_logs() as logs:
+                output, failure = await run_task(executor, streaming=streaming)
+    finally:
+        await access_client.aclose()
+        store.close()
+
+    failed = [line["error_code"] for line in logs if line["event"].startswith("auto-recall failed")]
+    if identity == "revoked":
+        assert failure.code == ErrorCode.MEM_001
+        assert (requests_of(executor), failed) == ([], [])
+        return
+    assert failure is None
+    assert output == {"content": "done"}
+    assert failed == [ErrorCode.ACC_002]
+    [(_, [opening], _)] = requests_of(executor)
+    head, notice, prompt = opening.parts
+    assert head.startswith("[aaestro] Task context:")
+    assert notice == RECALL_FAILED_NOTICE
+    assert prompt.startswith("prompt:")
 
 
 class InterruptedRecall:

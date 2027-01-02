@@ -2367,7 +2367,7 @@ Memory Service 는 환경에 아래 둘이 **모두** 있으면 **레지스트�
   않는다. `GET /v1/spaces` 는 허용된 space 를 실제로 허용된 mode 와 함께 보여 준다.
 - **신원은 Memory Service 재시작을 넘는다.** 신원은 control plane 에 있다.
 - **신원 확인은 요청 본문을 읽기 전에 한다.** 인식되는 신원이 없으면 본문이 무엇이든 모든 라우트가
-  같은 `401` + `MEM_001` 로 답한다. 신원 없이 열린 라우트는 `GET /v1/health`(liveness 만) 뿐이고, API
+  같은 `401` + `MEM_001` 로 답한다. 예외로, 레지스트리가 판정하지 못한 신원 (닿지 않고 캐시도 없음) 은 `503` + `ACC_002` 다. 신원 없이 열린 라우트는 `GET /v1/health`(liveness 만) 뿐이고, API
   문서 경로는 열지 않는다. 없는 라우트(`404`)와 메서드(`405`)는 신원보다 먼저 답한다: `405` 는 typed 에러 모양(`VAL_002`), `404` 는 control plane · agentd 와 같이 코드 없는 기본 응답(`{"detail":"Not Found"}`)이다.
 - **요청 본문은 1 MiB 까지다** (`MEMORY_BODY_MAX_BYTES`) — 본문을 받는 모든 라우트가 같고 운영자 라우트도 포함이다. 자격 확인 뒤, 본문을 파싱하기 전에 본다. 넘는 본문은 `413` + `VAL_002` (`connection: close`) 이고 [에러](#에러) 의 방식으로 처리한다. 자격이 없는 호출자는 크기와 무관하게 `401` 이 먼저다. 신원이 확인된 에이전트의 이 거절 (깨진 UTF-8 본문 포함) 은 깨진 본문과 같이 감사 줄 · 메트릭 (`undeclared` · `failed`) 한 줄을 남긴다.
 - **요청 본문의 모르는 키는 거절한다** (`400` + `VAL_002`, 받은 값은 싣지 않는다). `spaces` · `kinds` 같은
@@ -2375,7 +2375,13 @@ Memory Service 는 환경에 아래 둘이 **모두** 있으면 **레지스트�
   먼저 (또는 같이) 올린다 — 새 agentd 가 보내는 필드를 옛 Memory Service 가 거절한다.
 - **`content` 와 검색 `query` 의 NUL 문자는 거절한다** (`400` + `VAL_002`, 받은 값은 싣지 않는다. 검색 `query` 의 거절은 space 판정 뒤에 오므로 판정에서 거부된 요청은 `MEM_001` 그대로) — PostgreSQL text 는 NUL 을 담지 못해, 거절하지 않으면 같은 입력이 SQLite 에서는 저장되고 PostgreSQL 에서는 저장 장애가 된다. 태그 · 출처 id · `supersedes` 는 출력 불가 문자라 이미 거절된다.
 - **레지스트리에 닿지 않는 동안** 이미 캐시된 판정은 계속 동작하고, 아직 판정하지 않은 것은
-  거부된다. 캐시된 판정도 `valid_until` 이 지나면 버린다.
+  거부된다. 캐시된 판정도 `valid_until` 이 지나면 버린다. 이 거부는 `MEM_001` 이 아니라 `503` + `ACC_002`
+  (`network`, retryable) 다 (#1319) — 레지스트리가 판정하지 못한 신원 · space, 그리고 요청의 run 을 조회하지
+  못했을 때 해석되지 않는 별칭이 그렇다. 별칭을 지정한 검색에 확정된 거부가 섞이면 `MEM_001` 이다. 지정하지 않은
+  검색과 `GET /v1/spaces` 는 허용된 space 로 답하고, 허용된 것이 없고 판정하지 못한 것이 있을 때만 `ACC_002` 다.
+  `source.run_id` 를 실은 append 는 요청의 run 을 조회하지 못했으면 `VAL_002` 가 아니라 `ACC_002` 이고, 싣지 않은 append 는 run 없이 저장된다. 판정하지 못한 space 의 감사 줄은
+  `denied` 이고 `decision_source` 가 `unreachable` 이다. run 조회 때문에 닫힌 미지정 검색은 `undeclared` 로 그런 줄을 남긴다. auto-recall 은 `ACC_002` 를 회상 실패로 다루고 (태스크는
+  계속된다), `memory_search` 와 skill 은 도구 호출 실패로 받는다.
 - **run scope space 는 `X-Aaestro-Run` 헤더로 고른다** (#609) — 모든 라우트 (search · append · read ·
   latest · spaces) 가 같다. 헤더는 비밀이 아니라 선택자다: 서비스는 레지스트리 (`POST /v1/access/runs`)
   에 이 신원이 그 run 의 노드인지와 run 시작 시점 스냅샷이 선언한 run scope 별칭을 묻고, 그 별칭을

@@ -455,7 +455,7 @@ caused by something else (e.g. a wrong model name) also costs up to four calls p
 refuses with any other status and for a model whose limit is below 250 characters. An unpaired surrogate in the task
 input is replaced with `?` in the auto-recall query; an explicit search that contains one is refused (`VAL_002`). A failed auto-recall does not fail the task: it continues
 without recalled memory, logs a warning, and a fixed notice right after the task context block points the model to `memory_search`.
-The exception is `MEM_001` (access denied or undeclared space), which still fails the task. Attachment location must match the
+The exception is `MEM_001` (access denied or undeclared space), which still fails the task; access the registry could not decide (`ACC_002`) is not a denial and only costs the recall. Attachment location must match the
 scope: manifest (local), graph (run), `groups/<name>.yaml` (group),
 `groups/global.yaml` (global).
 Deploy validation enforces it (`MOD_003` on a mismatch, `MOD_001` for a group or graph space that

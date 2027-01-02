@@ -45,7 +45,7 @@ from aaestro.memory.client import MEMORY_RUN_HEADER, MEMORY_TOKEN_ENV, MEMORY_UR
 from aaestro.memory.curation import preview_curation_pass
 from aaestro.memory.entry import MemoryDraft, MemoryFilter
 from aaestro.memory.gate import Gate, TokenGate, unauthorized
-from aaestro.memory.service import OP_DELETE, OP_REINDEX
+from aaestro.memory.service import OP_DELETE, OP_REINDEX, access_undecided
 from aaestro.memory.store import TombstoneOp
 from aaestro.modules.memoryset import MAX_SEARCH_K, ChunkSpec, MemoryKind
 
@@ -586,7 +586,8 @@ def create_app(
         신원은 ``AdmitFirstRoute`` 가 본문을 읽기 전에 이미 확인했다.
 
         별칭을 지정하지 않으면(검색 전체) 지금 허용된 것만 대상이다 — 회수된 space 하나가
-        검색 전체를 실패시키지 않는다. 지정했으면 거부된 별칭이 그대로 ``MEM_001`` 로 간다.
+        검색 전체를 실패시키지 않는다. 지정했으면 거부된 별칭이 그대로 ``MEM_001`` 로, 판정하지
+        못한 별칭은 ``ACC_002`` 로 간다.
         """
         declared: AccessToken = request.state.declared
         presented: str | None = request.state.presented
@@ -675,8 +676,12 @@ def create_app(
         `writers` 에서 나오고 `mode` 는 기본값 rw 로 남으므로, `mode` 를 그대로
         내보내면 쓸 수 없는 space 가 rw 로 보인다 — 에이전트가 그것을 믿고
         쓰기를 시도하면 401 을 받는다.
+
+        허용된 것이 없고 판정하지 못한 것이 있으면 검색과 같이 ``ACC_002`` 다 (#1319).
         """
         readable, aliases = await granted(http_request, None, write=False)
+        if not readable.spaces and readable.undecided:
+            raise access_undecided(agent=readable.agent)
         writable, _ = await granted(http_request, aliases, write=True)
         can_write = {s.alias for s in writable.spaces if s.may_write(writable.agent)}
         return [
