@@ -15,12 +15,17 @@ import pytest
 
 from aaestro.authoring import Author
 from aaestro.catalog import Catalog
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.orchestrator.accounts import SqliteAccountStore
 from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.login import Logins, hash_password
 from aaestro.orchestrator.owners import OPERATOR as OPERATOR_PRINCIPAL
 from aaestro.orchestrator.runstore import InMemoryRunStore
-from aaestro.runtime.deployments import DeploymentManager, InMemoryDeploymentStore
+from aaestro.runtime.deployments import (
+    DeploymentManager,
+    DeploymentStatus,
+    InMemoryDeploymentStore,
+)
 from aaestro.runtime.docker.engine import DockerEngine
 from aaestro.runtime.launcher import AgentLauncher
 from aaestro.runtime.secret_source import EnvSecretSource
@@ -36,7 +41,14 @@ from tests.unit.orchestrator.test_user_deploy_gates import (
     wired_author,
     write,
 )
-from tests.unit.runtime.test_deployments import NoSleep, Tick, TrackingDocker
+from tests.unit.runtime.test_deployments import (
+    NoSleep,
+    Tick,
+    TrackingDocker,
+    _move_control_port,
+    running,
+    with_access,
+)
 from tests.unit.runtime.test_deployments import healthy as healthy  # noqa: F401
 
 if TYPE_CHECKING:
@@ -173,6 +185,47 @@ async def test_a_user_deploys_lists_gets_and_tears_down_only_their_own(wired, ac
 
     async with session(app, accounts, "alice") as alice:
         assert (await alice.delete(f"/v1/deployments/{dep}")).is_success
+
+
+async def test_a_refused_record_refresh_does_not_stop_a_teardown_request(
+    wired, accounts, monkeypatch
+):
+    """기록 맞춤 쓰기가 계속 실패해도 소유자의 DELETE 는 끝까지 가고, 남의 것은 404 다 (#1317)."""
+    manager, app = wired
+    registry = with_access(manager)
+    await signed_up(app, accounts, "alice")
+    await signed_up(app, accounts, "bob")
+    graph = await own_graph(app, accounts, "alice")
+    docker = manager.launcher.engine.client
+    async with session(app, accounts, "alice") as alice:
+        dep = (await deploy(alice, graph)).json()["deployment_id"]
+    (agent,) = manager.store.get(dep).agents
+    assert registry.identify(agent.access_credential)
+    _move_control_port(manager)
+    refused: list[str] = []
+
+    def refuse(seen: Any, record: Any) -> bool:
+        refused.append(record.status)
+        raise AaestroError(ErrorCategory.STORAGE, ErrorCode.STOR_003, "store down", retryable=True)
+
+    monkeypatch.setattr(manager.store, "replace", refuse)
+
+    async with session(app, accounts, "bob") as bob:
+        denied = await bob.delete(f"/v1/deployments/{dep}")
+    assert (denied.status_code, denied.json()["error"]["code"]) == (404, "NF_001")
+    assert refused == []
+    assert len(running(docker)) == 1
+
+    async with session(app, accounts, "alice") as alice:
+        response = await alice.delete(f"/v1/deployments/{dep}")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == DeploymentStatus.STOPPED
+    assert manager.store.get(dep).status == DeploymentStatus.STOPPED
+    assert refused == [DeploymentStatus.READY] * 3
+    assert running(docker) == []
+    with pytest.raises(AaestroError):
+        registry.identify(agent.access_credential)
 
 
 async def test_an_operator_deployment_of_a_user_graph_belongs_to_the_operator(wired, accounts):

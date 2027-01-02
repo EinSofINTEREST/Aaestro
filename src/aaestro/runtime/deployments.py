@@ -110,7 +110,7 @@ UNWIND_WRITE_RETRY = RetryPolicy(
     max_delay_s=2.0,
     retryable_categories=(ErrorCategory.STORAGE,),
 )
-"""되감기의 FAILED · LOST, 해체의 LOST · STOPPED 쓰기 재시도.
+"""되감기의 FAILED · LOST, 해체의 기록 맞춤 · LOST · STOPPED 쓰기 재시도.
 
 일시 저장소 오류 (`STOR_003` retryable) 만 다시 시도한다."""
 
@@ -1068,7 +1068,17 @@ class DeploymentManager:
         Raises:
             AaestroError: NOT_FOUND/``NF_001`` if the deployment is unknown.
         """
-        return await self._refresh(await asyncio.to_thread(self._stored, deployment_id))
+        return await self._refresh(await self.stored(deployment_id))
+
+    async def stored(self, deployment_id: str) -> DeploymentRecord:
+        """The record as stored — `fetch` 와 달리 지금 컨테이너로 맞춰 쓰지 않는다.
+
+        해체 앞의 확인 (상태 · 소유자) 용 — 맞춤 쓰기 실패가 해체를 막지 않게 (#1317).
+
+        Raises:
+            AaestroError: NOT_FOUND/``NF_001`` if the deployment is unknown.
+        """
+        return await asyncio.to_thread(self._stored, deployment_id)
 
     async def fetch_all(self) -> Sequence[DeploymentRecord]:
         """`deployments` 와 같은 답 — 저장소 호출은 이벤트 루프 밖에서 한다 (#825)."""
@@ -1617,7 +1627,8 @@ class DeploymentManager:
         running = self._teardowns.get(deployment_id)
         # 생성 · 기동 중인 배포는 기록이 아직 없을 수 있다 — 조회는 `_teardown` 이 그 뒤에 한다
         if running is None and deployment_id not in self._starts:
-            record = await self.fetch(deployment_id)
+            # 상태만 본다 — 기록을 컨테이너에 맞추는 것은 `_teardown` 이 한다 (#1317)
+            record = await self.stored(deployment_id)
             # 조회를 기다린 사이 같은 배포의 다른 해체가 섰을 수 있다 — 그것에 합류한다
             running = self._teardowns.get(deployment_id)
             if running is None and record.status in (
@@ -1658,7 +1669,7 @@ class DeploymentManager:
                 starting.cancel()
             await asyncio.wait({starting})
         # 되감기가 적은 FAILED · LOST 를 해체의 결과가 덮는다 — 이름은 그 기록에서 읽는다
-        record = await self.fetch(deployment_id)
+        record = await self._fetch_to_stop(deployment_id)
         found: set[str] = set()
         if starting is None and record.status in (
             DeploymentStatus.STOPPED,
@@ -1695,6 +1706,25 @@ class DeploymentManager:
             self._revoke_before_halt(deployment_id)
             raise
         return await self._stop(record, list(dict.fromkeys([*known, *sorted(found)])))
+
+    async def _fetch_to_stop(self, deployment_id: str) -> DeploymentRecord:
+        """해체가 쓸 기록 — `fetch` 와 같되 맞춤 쓰기 실패가 해체를 막지 않는다 (#1317).
+
+        해체는 끝에 기록을 조건 없이 새로 쓰므로 맞춤 쓰기가 빠져도 된다. 읽기 실패는 올린다.
+        """
+        record = await self.stored(deployment_id)
+        try:
+            return await retrying(
+                UNWIND_WRITE_RETRY,
+                functools.partial(self._refresh, record),
+                sleep=self.sleep,
+                deployment_id=deployment_id,
+            )
+        except Exception as err:  # noqa: BLE001 — 저장소 실패가 신원 회수를 건너뛰지 않게
+            self._bind_log(record).warning(
+                "deployment record not refreshed; teardown continues", error_code=_code(err)
+            )
+            return self._refreshed(record) or record
 
     async def _labeled_names(self, deployment_id: str) -> set[str]:
         """이 배포의 라벨을 단 컨테이너의 에이전트 — 기록이 빠뜨린 이름을 찾는다 (#1261).

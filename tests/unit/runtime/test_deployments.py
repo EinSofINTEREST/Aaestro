@@ -2200,6 +2200,81 @@ async def test_a_stopped_write_that_keeps_failing_is_raised_and_the_next_teardow
     assert (await manager.teardown(record.deployment_id)).status == DeploymentStatus.STOPPED
 
 
+class UnrefreshableStore(InMemoryDeploymentStore):
+    """READY 위에 READY 를 쓰는 기록 맞춤을 ``times`` 번 저장소 오류로 거절한다 (#1317)."""
+
+    def __init__(self, times: int, *, retryable: bool = True) -> None:
+        super().__init__()
+        self.times, self.retryable, self.refused = times, retryable, 0
+
+    def replace(self, seen: DeploymentRecord, record: DeploymentRecord) -> bool:
+        if seen.status == record.status == DeploymentStatus.READY and self.refused < self.times:
+            self.refused += 1
+            raise AaestroError(
+                ErrorCategory.STORAGE, ErrorCode.STOR_003, "store down", retryable=self.retryable
+            )
+        return super().replace(seen, record)
+
+
+def _move_control_port(manager: DeploymentManager) -> None:
+    """재시작이 control 포트를 바꾼 것과 같다 — 다음 조회가 기록을 맞춰 쓴다."""
+    key, old = next(iter(manager.launcher.launched.items()))
+    manager.launcher.launched[key] = dataclasses.replace(
+        old, handle=dataclasses.replace(old.handle, control_port=old.handle.control_port + 1)
+    )
+
+
+NOT_REFRESHED = "deployment record not refreshed; teardown continues"
+
+
+@pytest.mark.parametrize(
+    ("times", "retryable", "attempts", "warned"),
+    [(99, True, 3, True), (99, False, 1, True), (1, True, 1, False)],
+    ids=["exhausted", "permanent", "recovers"],
+)
+async def test_a_refused_record_refresh_does_not_stop_a_teardown(
+    workspace, docker, healthy, times, retryable, attempts, warned
+):
+    """기록 맞춤 쓰기가 실패해도 신원을 회수하고 컨테이너를 지워 `stopped` 로 끝난다 (#1317)."""
+    store = UnrefreshableStore(times, retryable=retryable)
+    manager = _manager_on(workspace, docker, store)
+    registry = with_access(manager)
+    record = await manager.deploy(TWO)
+    _move_control_port(manager)
+
+    with structlog.testing.capture_logs() as logs:
+        stopped = await manager.teardown(record.deployment_id)
+
+    assert store.refused == attempts
+    assert stopped.status == store.get(record.deployment_id).status == DeploymentStatus.STOPPED
+    assert [a.control_port for a in stopped.agents] != [a.control_port for a in record.agents]
+    assert running(docker) == []
+    assert store.names_of(record.deployment_id) == []
+    for agent in record.agents:
+        with pytest.raises(AaestroError):
+            registry.identify(agent.access_credential)
+    skipped = [e for e in logs if e["event"] == NOT_REFRESHED]
+    assert [(e["log_level"], e["error_code"], e["deployment_id"]) for e in skipped] == (
+        [("warning", ErrorCode.STOR_003, record.deployment_id)] if warned else []
+    )
+
+
+async def test_a_refused_record_refresh_still_fails_a_plain_lookup(workspace, docker, healthy):
+    """해체가 아닌 조회는 재시도 없이 저장소 오류를 그대로 올린다 (#1317)."""
+    store = UnrefreshableStore(99)
+    manager = _manager_on(workspace, docker, store)
+    record = await manager.deploy(TWO)
+    _move_control_port(manager)
+
+    with pytest.raises(AaestroError, match="store down"):
+        await manager.fetch(record.deployment_id)
+    with pytest.raises(AaestroError, match="store down"):
+        await manager.fetch_all()
+
+    assert store.refused == 2
+    await manager.launcher.stop_all()
+
+
 async def test_shutdown_lets_a_teardown_in_flight_finish_before_the_lifespan_ends(
     manager, monkeypatch
 ):
