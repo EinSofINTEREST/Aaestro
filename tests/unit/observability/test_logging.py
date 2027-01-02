@@ -8,7 +8,6 @@ import re
 from pathlib import Path
 
 import pytest
-import structlog
 
 from aaestro.observability.logging import (
     REDACTED,
@@ -223,10 +222,9 @@ def test_extra_processors_run_before_masking(capsys):
 
 
 @pytest.fixture(autouse=True)
-def _reset_structlog():
-    """테스트 간 전역 설정이 새지 않도록 초기화."""
+def _remove_stdlib_bridge():
+    """conftest 의 ``_reset_structlog`` 에 더해 도는 정리 — 이름이 같으면 그쪽을 덮는다."""
     yield
-    structlog.reset_defaults()
     unbridge_stdlib()
 
 

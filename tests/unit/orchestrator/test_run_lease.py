@@ -334,7 +334,10 @@ async def test_two_resumes_of_a_dead_run_have_one_winner(path):
     )
 
     errors = [o for o in outcomes if isinstance(o, AaestroError)]
-    assert [e.code for e in errors] == [ErrorCode.GRAPH_006]
+    # claim 에서 진 거절은 status 를 싣는다 — claim 을 지나 기록 갱신에서 거절되면 graph 다
+    assert [(e.code, e.details) for e in errors] == [
+        (ErrorCode.GRAPH_006, {"run_id": "svc", "status": "running"})
+    ]
     winner = resumers[outcomes.index(next(o for o in outcomes if not isinstance(o, Exception)))]
     await asyncio.wait_for(winner.runtime.blocked.wait(), timeout=5)
     await bury(winner)
