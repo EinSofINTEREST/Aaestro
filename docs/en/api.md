@@ -2630,7 +2630,8 @@ In registry mode:
   the whole search. `GET /v1/spaces` lists what is allowed, with the mode actually permitted.
 - **The identity outlives a Memory Service restart.** It lives in the control plane.
 - **Identity is checked before the request body is read.** Without a recognised identity every
-  route answers the same `401` with `MEM_001`, whatever the body contains. The only route open
+  route answers the same `401` with `MEM_001`, whatever the body contains — except that an identity the
+  registry could not decide (unreachable, nothing cached) is `503` with `ACC_002`. The only route open
   without identity is `GET /v1/health` (liveness only); the API documentation paths are not served.
   Unknown routes (`404`) and methods (`405`) are answered before identity: `405` in the typed error shape (`VAL_002`), `404` as the plain, code-less default response (`{"detail":"Not Found"}`), the same as the control plane and agentd.
 - **Request bodies are capped at 1 MiB** (`MEMORY_BODY_MAX_BYTES`), on every route that takes one, operator routes included. The cap is checked after the credential and before the body is parsed; a larger body is `413` with `VAL_002` and `connection: close`, handled as in [Errors](#errors). A caller without a credential gets `401` first, whatever the size. For an identified agent the refusal (and an unreadable UTF-8 body) is audited and counted like any malformed body: one `undeclared` / `failed` line.
@@ -2643,9 +2644,10 @@ In registry mode:
   yet decided is denied. A cached decision is still dropped at its `valid_until`. That refusal is `503`
   with `ACC_002` (`network`, retryable), not `MEM_001` (#1319) — for an identity or a space the registry
   could not decide, and for an unresolved alias when the request's run could not be looked up. A named
-  search that also hits a confirmed denial stays `MEM_001`. An unscoped search answers from the spaces
-  that are allowed, and is `ACC_002` only when none is and some could not be decided. The audit line of an undecided space is
-  `denied` with `decision_source: unreachable`. Auto-recall treats `ACC_002` as a failed recall (the
+  search that also hits a confirmed denial stays `MEM_001`. An unscoped search and `GET /v1/spaces` answer from the spaces
+  that are allowed, and are `ACC_002` only when none is and some could not be decided. An append that claims a
+  `source.run_id` is `ACC_002`, not `VAL_002`, when the request's run could not be looked up; one without a claim is stored without a run. The audit line of an undecided space is
+  `denied` with `decision_source: unreachable`; an unscoped search closed by the run lookup leaves such a line under `undeclared`. Auto-recall treats `ACC_002` as a failed recall (the
   task continues); `memory_search` and skills get it as a failed tool call.
 - **Run scope spaces are selected by the `X-Aaestro-Run` header** (#609) — on every route
   (search, append, read, latest, spaces). The header is a selector, not a secret: the service asks

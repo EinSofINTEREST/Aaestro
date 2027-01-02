@@ -8,7 +8,7 @@ group.yaml=group, global.yaml=global. 저장소 자격증명은 이 서비스만
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Final
 
@@ -98,10 +98,14 @@ def _run_of(token: AccessToken, claimed: str | None, alias: str) -> str | None:
     가르지 않고, 값도 싣지 않는다 — run 은 다른 run 의 space 를 고르는 열쇠다.
 
     Raises:
-        AaestroError: VALIDATION/``VAL_002`` if the claim differs from the token's run.
+        AaestroError: VALIDATION/``VAL_002`` if the claim differs from the token's run,
+            NETWORK/``ACC_002`` if the run could not be looked up.
     """
     if claimed is None or claimed == token.run_id:
         return token.run_id
+    if token.run_undecided:
+        # 주장이 맞는지 모른다 — 장애를 호출자의 잘못 (비재시도) 으로 답하지 않는다
+        raise access_undecided(agent=token.agent, memory_space=alias)
     raise AaestroError(
         category=ErrorCategory.VALIDATION,
         code=ErrorCode.VAL_002,
@@ -331,8 +335,13 @@ class MemoryService:
                 the registry could not decide any of the unresolved ones.
         """
         if not aliases and token.undecided:
-            refusals = [alias for alias, _source in token.refusals]
-            self.record_search(token, refusals, op=op, status="denied")
+            if token.refusals:
+                refusals = [alias for alias, _source in token.refusals]
+                self.record_search(token, refusals, op=op, status="denied")
+            if token.run_undecided:
+                # run space 의 별칭은 모른다 — 고정값 줄이 이 호출이 닫힌 사유를 남긴다
+                unreachable = replace(token, decision_source=DecisionSource.UNREACHABLE.value)
+                self.record_search(unreachable, [], op=op, status="denied")
             raise access_undecided(agent=token.agent)
         spaces = [token.resolve(alias) for alias in aliases]
         refused = [alias for alias, space in zip(aliases, spaces, strict=True) if space is None]
@@ -419,7 +428,8 @@ class MemoryService:
                 read-only for this agent, NETWORK/``ACC_002`` if the registry could not
                 decide, MEMORY/``MEM_002`` on storage failure,
                 ``MEM_004`` if the correction target could not be looked up,
-                VALIDATION/``VAL_002`` if ``supersedes`` points outside the space.
+                VALIDATION/``VAL_002`` if ``supersedes`` points outside the space or the
+                claimed ``source.run_id`` is not the token's run.
         """
         space = self._admitted(token, alias, op="append", write=True)
         with self._failing(token, alias, op="append"):

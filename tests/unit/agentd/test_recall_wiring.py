@@ -608,12 +608,13 @@ async def test_a_denied_recall_still_fails_the_task(streaming):
     assert requests_of(executor) == []
 
 
+@both_paths
 @pytest.mark.parametrize(
     "identity",
     ["down", "known", "revoked"],
     ids=["identity-undecided", "space-undecided", "identity-revoked"],
 )
-async def test_an_unreachable_registry_costs_the_recall_not_the_task(tmp_path, identity):
+async def test_an_unreachable_registry_costs_the_recall_not_the_task(tmp_path, identity, streaming):
     """실행기 → ``HttpMemoryAccess`` → Memory Service → 닿지 않는 레지스트리 (#1319).
 
     판정 불가는 회상만 잃고, 레지스트리가 답한 거부는 지금처럼 태스크 실패다.
@@ -647,7 +648,7 @@ async def test_an_unreachable_registry_costs_the_recall_not_the_task(tmp_path, i
                 tool_schemas=(MEMORY_SEARCH_SPEC,),
             )
             with capture_logs() as logs:
-                output, failure = await run_task(executor, streaming=False)
+                output, failure = await run_task(executor, streaming=streaming)
     finally:
         await access_client.aclose()
         store.close()
