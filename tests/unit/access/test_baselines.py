@@ -270,7 +270,7 @@ def test_declarations_decide_remote_mcp_tools(tmp_path, who, target, allowed, wh
         ("http://lab.internal:9000/mcp", "lab.internal:9000"),
         ("http://lab.internal/mcp", "lab.internal:80"),
         ("https://MCP.Corp.example.:443/s", "mcp.corp.example"),
-        ("https://[2001:DB8::1]:8443/s", "2001:db8::1:8443"),
+        ("https://[2001:DB8::1]:8443/s", "[2001:db8::1]:8443"),
         # 판정은 해석 · 연결하는 이름으로 한다 (#1249)
         ("https://ｅvil.example/s", "evil.example"),
         ("https://evil。example:8443/s", "evil.example:8443"),
@@ -282,6 +282,12 @@ def test_declarations_decide_remote_mcp_tools(tmp_path, who, target, allowed, wh
         ("https://a［evil.example/s", None),
         ("https://a［］x/s", None),
         ("https://a..b/s", None),
+        ("https://a］b.example/s", None),
+        ("https://93.184.216.34./s", None),  # 해석기는 주소가 아니라 이름으로 묻는다 (#1312)
+        ("https://0x5db8d822.:8443/s", None),
+        ("https://1.2.3.4.example./s", "1.2.3.4.example"),
+        ("https://[v1.a:b]/s", None),  # IPvFuture — 해석기가 읽지 못하고 회수할 수도 없다 (#1312)
+        ("https://[fe80::1%é]/s", None),
         ("https://ev\\105l.example/s", None),  # 해석기는 evil.example 을 찾는다 (#1301)
         ("https://[broken/s", None),
         ("https://x:99999/", None),

@@ -690,6 +690,9 @@ def test_time_settings_accept_finite_positive_values(tmp_path, path):
         ("https://secret-host-name/v1", "before /v1"),
         ("https://secret-host-name/prefix/v1/", "before /v1"),
         ("https://secret-host-name/?token=x", "query or fragment"),
+        # 빈 것도 뒤에 붙인 API 경로를 삼킨다 (#1312)
+        ("https://secret-host-name?", "query or fragment"),
+        ("https://secret-host-name#", "query or fragment"),
     ],
 )
 def test_decision_base_url_port_and_path_are_checked(base_url, reason):
@@ -936,3 +939,15 @@ def test_invalid_memory_curation_settings_are_cfg_001(tmp_path, needle, replacem
     # key_env 자리에 잘못 적힌 비밀 값이 에러에 실리지 않는다
     assert "sk-not-an-env-name" not in str(exc_info.value.details)
     assert "sk-not-an-env-name" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize("url", ["https://secret-host-name?", "https://secret-host-name#"])
+def test_a_decision_base_url_with_an_empty_query_or_fragment_fails_to_load(tmp_path, url):
+    provider = f'{{kind: jev, base_url: "{url}", locales: [en]}}'
+    path = write(tmp_path, f"decision:\n  providers:\n    jev: {provider}\n")
+
+    with pytest.raises(AaestroError) as exc_info:
+        load_config("dev", config_dir=path, environ={})
+
+    assert exc_info.value.code == "CFG_001"
+    assert "secret-host-name" not in str(exc_info.value) + str(exc_info.value.details)

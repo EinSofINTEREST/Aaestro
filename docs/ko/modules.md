@@ -1250,7 +1250,7 @@ spec:
 ```
 
 provider 는 설정에 이름마다 어댑터 `kind` 와 함께 둔다 (모르는 `kind` 는 `CFG_001`). Jev 와 같은 와이어
-형식의 서버 (예: Posek) 는 `kind: jev` 에 자기 `base_url` 을 준다. `http` URL 은 `allow_plaintext: true` 가 필요하다:
+형식의 서버 (예: Posek) 는 `kind: jev` 에 자기 `base_url` 을 준다 — 쿼리 · 조각이 들면 빈 것 (`https://h?`) 도 `CFG_001` 이다. `http` URL 은 `allow_plaintext: true` 가 필요하다:
 
 ```yaml
 decision:

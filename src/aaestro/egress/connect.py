@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 import structlog
 
-from aaestro.access.baselines import egress_target
+from aaestro.access.baselines import egress_target, target_host, target_port
 from aaestro.access.client import DecisionSource
 from aaestro.access.model import (
     MAX_CREDENTIAL_CHARS,
@@ -35,7 +35,6 @@ from aaestro.access.model import (
     target_is_valid,
 )
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
-from aaestro.core.manifest import ascii_host
 
 if TYPE_CHECKING:
     from aaestro.access.client import AskOutcome, Verdict
@@ -48,6 +47,8 @@ HEADER_TIMEOUT_S = 10.0
 CONNECT_TIMEOUT_S = 10.0
 PIPE_CHUNK_BYTES = 64 * 1024
 UNKNOWN_IDENTITY = "unknown-identity"
+IPV4_INSIDE = (ipaddress.ip_network("64:ff9b::/96"), ipaddress.ip_network("::ffff:0:0/96"))
+"""끝 32비트가 실제로 닿는 IPv4 인 대역 — NAT64 (RFC 6052) 와 IPv4 매핑 (#1312)."""
 RESERVED_TLD = "invalid"
 """RFC 2606 예약 TLD — 정당한 목적지가 될 수 없다.
 
@@ -182,19 +183,9 @@ async def resolve(host: str, port: int) -> list[str]:
     return list(dict.fromkeys(str(info[4][0]) for info in infos))
 
 
-def _is_encodable(host: str) -> bool:
-    try:
-        ascii_host(host)
-    except UnicodeError:
-        return False
-    return True
-
-
 def _is_reserved(host: str) -> bool:
-    """``.invalid`` 로 끝나는 이름인가 — 해석기가 찾는 이름 (``ascii_host``) 으로 본다 (#1301).
-
-    인코딩할 수 없는 이름은 호출 전에 거절돼 있어야 한다 (``_is_encodable``)."""
-    name = ascii_host(host).rstrip(".")
+    """``.invalid`` 로 끝나는 이름인가 — ``host`` 는 해석기가 찾는 이름이다 (#1301)."""
+    name = host.rstrip(".")
     return name == RESERVED_TLD or name.endswith(f".{RESERVED_TLD}")
 
 
@@ -202,8 +193,11 @@ def is_public(address: str) -> bool:
     """전 세계에서 라우팅되는 주소인가 — 사설·루프백·링크 로컬·CGNAT·예약 대역은 아니다.
 
     ``is_private`` 만 보면 ``100.64.0.0/10``(CGNAT) 같은 대역이 빠진다 — ``is_global`` 이 기준이다.
+    NAT64 · IPv4 매핑 주소는 안쪽 IPv4 로 본다 (#1312).
     """
     ip = ipaddress.ip_address(address)
+    if any(ip in network for network in IPV4_INSIDE):
+        ip = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
     return ip.is_global and not ip.is_multicast
 
 
@@ -248,11 +242,18 @@ class ConnectProxy:
             await _respond(writer, refusal(405, ErrorCode.VAL_002, "only CONNECT is proxied"))
             return
         try:
-            host, port = _split_authority(authority)
+            written, port = _split_authority(authority)
         except ValueError:
             await _respond(writer, refusal(400, ErrorCode.VAL_002, "invalid CONNECT authority"))
             return
-        if not (target_is_valid(egress_target(host, port)) and _is_encodable(host)):
+        try:
+            # 선언 · 규칙과 같은 이름으로 판정하고 그 이름을 해석한다 (#1312)
+            host = target_host(written)
+            target = egress_target(host, port)
+        except ValueError:
+            host = target = ""
+        # 적힌 글자도 본다 — 변환이 지우는 서식 문자 (soft hyphen) 가 든 이름을 받지 않게
+        if not (target_is_valid(written) and target_is_valid(target)):
             # 레지스트리가 400 으로 거절할 대상이나 해석할 수 없는 이름 (#1249) — 묻지 않고
             # 거절한다. 값은 싣지 않는다 (#790)
             log.warning(
@@ -265,7 +266,7 @@ class ConnectProxy:
                 "egress to a reserved name refused",
                 agent="",
                 resource=ResourceKind.EGRESS.value,
-                target=egress_target(host, port),
+                target=target,
                 error_code="ACC_001",
             )
             await _respond(
@@ -279,7 +280,6 @@ class ConnectProxy:
             )
             return
 
-        target = egress_target(host, port)
         verdict = await self.access.decide(credential, ResourceKind.EGRESS, target)
         if verdict.asked and self.mode is EgressMode.ENFORCE:
             # 기록 모드는 ask 도 기록만 한다 (#1071). 보류 중에는 응답 줄을 쓰지 않는다
@@ -430,14 +430,12 @@ def _parse(head: bytes) -> tuple[str, str, dict[str, str]]:
 
 def _split_authority(authority: str) -> tuple[str, int]:
     if authority.startswith("["):
-        host, _, rest = authority[1:].partition("]")
-        port = rest.removeprefix(":")
+        host, _, port = authority[1:].rpartition("]:")
     else:
         host, _, port = authority.rpartition(":")
-    number = int(port)
-    if not host or not 0 < number < 65536:
-        raise ValueError(authority)
-    return host, number
+    if not host:
+        raise ValueError("authority has no host")
+    return host, target_port(port)
 
 
 def _credential(headers: dict[str, str]) -> str:

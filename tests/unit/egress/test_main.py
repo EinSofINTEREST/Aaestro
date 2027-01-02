@@ -237,7 +237,9 @@ def test_an_upstream_with_an_empty_query_or_fragment_refuses_to_start(where, url
     err = refused(upstream_settings(where, url))
 
     assert err.details == {"settings": [UPSTREAM_SETTING[where]]}
-    assert "query or fragment" in err.message
+    # 결정 provider 는 설정 스키마가 먼저 거절한다 (#1312)
+    expected = "not a valid providers mapping" if where == "decision" else "query or fragment"
+    assert expected in err.message
     assert "leaked" not in chain_text(err)
 
 

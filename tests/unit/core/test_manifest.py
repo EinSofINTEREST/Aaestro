@@ -809,6 +809,20 @@ def test_a_vague_egress_destination_is_refused(destination):
         RuntimeSpec(egress=(destination,))
 
 
+@pytest.mark.parametrize("destination", ["secret" * 11, "secret." * 80 + "com"])
+def test_an_egress_destination_connect_never_accepts_is_refused_without_its_value(destination):
+    """63자를 넘는 레이블 · 너무 긴 대상 — 조용히 빠지는 선언이 되지 않게 (#1312)."""
+    from pydantic import ValidationError
+
+    from aaestro.core.manifest import RuntimeSpec
+
+    with pytest.raises(ValidationError) as caught:
+        RuntimeSpec(egress=("api.example.com", destination))
+
+    problems = str(field_problems(caught.value))
+    assert "egress" in problems and "secret" not in problems
+
+
 @pytest.mark.parametrize(
     "destination", ["api.example.com:0", "api.example.com:65536", "api.example.com:99999"]
 )

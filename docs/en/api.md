@@ -2156,7 +2156,8 @@ Step 2 counts only for a resource kind whose enforcement point is in place — t
 the caller is **currently deployed in**; a graph on disk that is not deployed grants nothing. For
 `egress` it is the manifest's `runtime.egress` and any external MCP server's host — by the ASCII name that is
 resolved and connected to, so `https://한글.example` is decided as `xn--bj0bj06e.example` and a full-width
-`https://ｅvil.example` as `evil.example` (#1249). For `model` (the
+`https://ｅvil.example` as `evil.example` (#1249); a host the resolver reads as an address is decided by its
+standard form, `https://1572395042` as `93.184.216.34` (#1312). For `model` (the
 provider name — `anthropic`, `openai-compat`) it is the providers in the manifest's `spec.model`,
 fallbacks included; `runtime.egress` never declares one (#399). For `decision` (the decision provider
 name from the configuration's `decision.providers` — `jev`) it is the manifest's
@@ -2488,9 +2489,21 @@ Everything the operator needs to narrow one agent's permissions, in one answer �
 without it the revocation lasts until lifted.
 
 An `egress` target is stored under the name decisions use: `:443` and an empty port (`host:`) are dropped and a
-non-ASCII host becomes its ASCII (`xn--…`) form; the same goes for asks and grants. A rule recorded with a non-ASCII host before #1249
-is not rewritten and no longer matches a declared MCP server — record it again. An expansion ceiling's
-`egress` entries are compared as written, so write the ASCII form there, without `:443` or a trailing colon.
+non-ASCII host becomes its ASCII (`xn--…`) form; the same goes for asks and grants. A host the resolver reads as an
+address becomes its standard form (`1572395042` and `0x5db8d822` → `93.184.216.34`, `2001:db8:0:0::1` → `2001:db8::1`);
+an IPv4-mapped address becomes the IPv4 one (`::ffff:93.184.216.34` → `93.184.216.34`) and a zone is dropped unless the
+address is link-local. A target that does not read as `host[:port]` (`evil.example::`, `evil.example:https`, `evil.example/path`),
+or is a numeric address with a trailing dot (`93.184.216.34.` — the resolver would look it up as a name), is `400`
+(`VAL_002`, without the value) and nothing is recorded — it could never match a decision (#1312). An IPv6 address with a port is
+stored and shown in brackets (`[2001:db8::1]:8443`; without brackets on 443), and the port takes ASCII digits only. A target
+shown in `declared` or a log can be sent back as it is.
+
+Rules recorded before these changes are not rewritten. A rule with a non-ASCII host from before #1249, and one from before
+#1312 that spells an address in a non-standard numeric form (`1572395042`), as an uncompressed IPv6, as an IPv4-mapped
+address, with a zone, or as an IPv6 address with a port (`2001:db8::1:8443`) no longer matches — **an old revocation like
+that stops blocking, so record it again**. An expansion ceiling's
+`egress` entries are compared as written, so write the ASCII form there — an address in its standard
+form, an IPv6 address with a port as `[2001:db8::1]:8443` — without `:443` or a trailing colon.
 
 ### `POST /v1/access/asks` — operator
 
@@ -3058,7 +3071,7 @@ The proxy process takes:
 | `AAESTRO_EGRESS_ALLOW_PLAINTEXT_UPSTREAM` | `true` to accept plain `http` to a destination **also listed** in `AAESTRO_EGRESS_PRIVATE_DESTINATIONS` — for a test double on a private network. Each request resolves the name and connects only to a private address; a listed name that resolves publicly is refused (`502`). A public address is never reached over plain `http`, whatever the settings |
 | `AAESTRO_EGRESS_PORT`, `AAESTRO_EGRESS_PROVIDER_PORT` | the CONNECT and provider listeners (default `8080`, `8081`) |
 | `AAESTRO_EGRESS_MODE` | `enforce` (default) or `record` |
-| `AAESTRO_EGRESS_PRIVATE_DESTINATIONS` | comma-separated targets allowed to resolve to private addresses. The private-destination rule applies only to plain `http` upstreams — an `https` upstream the operator configured gets no address check. Entries are compared as written — give a non-ASCII host in its ASCII (`xn--…`) form |
+| `AAESTRO_EGRESS_PRIVATE_DESTINATIONS` | comma-separated targets allowed to resolve to private addresses. The private-destination rule applies only to plain `http` upstreams — an `https` upstream the operator configured gets no address check. Entries are compared as written — give a non-ASCII host in its ASCII (`xn--…`) form and an address in its standard form (`93.184.216.34`, `2001:db8::1`, with a port `[2001:db8::1]:8443`) |
 
 Responses: a denied destination is `403` (`ACC_001`); no decision while the registry is unreachable
 and nothing is cached is `503` (`ACC_002`); a malformed CONNECT authority or destination (`400`, `VAL_002`, without asking the registry) is refused before the identity is checked; a missing or unknown identity is `407` on CONNECT and
@@ -3073,7 +3086,9 @@ starts and fails each request with `502`. An upstream URL with a query or fragme
 (`https://h?`, `https://h#`) included — refuses to start as well. In the declared URL of a remote MCP server, which is read
 per request, an unencodable name is `502` (`NET_001`). Other non-ASCII names in provider upstreams and MCP
 URLs work and go out in their ASCII (`xn--…`) form. CONNECT is different: the request line is read as
-latin-1, so a non-ASCII name sent as UTF-8 is refused or decided as another name — send the `xn--…` form. A destination whose ASCII form is a
+latin-1, so a non-ASCII name sent as UTF-8 is refused or decided as another name — send the `xn--…` form. A numeric address with a trailing dot
+(`93.184.216.34.`) is a malformed destination too (`400`). The ASCII form is what CONNECT decides, logs and
+resolves; an address is decided and logged by its standard form (#1312). A destination whose ASCII form is a
 reserved `.invalid` name (`x.invªlid`) is `403` (`ACC_001`). A malformed setting refuses to start (`CFG_001`), and so does the proxy
 when its registry feed or either listener ends — run it under a restart policy.
 
@@ -3085,7 +3100,7 @@ gets the same `401` on allowed and blocked endpoints.
 
 **Private addresses.** The proxy sits on the external network, so it can reach what agents cannot —
 cloud metadata addresses, services on the host. A destination that resolves to a private, loopback,
-link-local or shared (CGNAT) address is refused unless it is listed in
+link-local or shared (CGNAT) address — an IPv4 one inside a NAT64 (`64:ff9b::/96`) address included — is refused unless it is listed in
 `AAESTRO_EGRESS_PRIVATE_DESTINATIONS`, and the proxy connects to the address it checked, so a name
 cannot be re-pointed between the decision and the connection.
 

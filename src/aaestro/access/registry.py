@@ -51,7 +51,7 @@ from aaestro.access.model import (
 )
 from aaestro.access.store import Identity, Ticket, VerifiedTicket
 from aaestro.core.agent import CONTROL_OVERHEAD_S, DEFAULT_TASK_TIMEOUT_S
-from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, raise_detached
 from aaestro.core.manifest import RESERVED_GLOBAL_GROUP, AccessCeiling
 
 if TYPE_CHECKING:
@@ -617,6 +617,10 @@ class AccessRegistry:
         """Narrow an agent's permission — declared ones included (operator only).
 
         ``mode=rw`` 로 memory 를 회수하면 쓰기만 막고 읽기는 남긴다 (rw → ro 강등).
+
+        Raises:
+            AaestroError: VALIDATION/``VAL_002`` if the mode does not fit the kind, or an egress
+                target does not read as ``host[:port]``.
         """
         _check_mode(kind, mode, memory_needs_mode=False)
         self.catalog.agent(agent)  # 없는 에이전트에 대한 기록은 만들지 않는다
@@ -650,7 +654,8 @@ class AccessRegistry:
         효과가 없다 (판정은 여전히 거부).
 
         Raises:
-            AaestroError: VALIDATION/``VAL_002`` if the kind cannot be asked.
+            AaestroError: VALIDATION/``VAL_002`` if the kind cannot be asked, or an egress target
+                does not read as ``host[:port]``.
         """
         if kind not in ASKABLE_KINDS:
             raise AaestroError(
@@ -1024,6 +1029,7 @@ class AccessRegistry:
             AaestroError: FORBIDDEN/``ACC_001`` unknown credential,
                 FORBIDDEN/``ACC_003`` the caller is not a permission agent, grants to itself,
                 exceeds the ceiling or its TTL, or the permission is revoked by an operator,
+                VALIDATION/``VAL_002`` an egress target that does not read as ``host[:port]``,
                 NOT_FOUND/``NF_001`` unknown agent.
         """
         steward = self.identify(steward_credential)
@@ -1381,13 +1387,25 @@ def _legacy_revocation(rule: Rule, kind: ResourceKind, target: str) -> bool:
 
 
 def _rule_target(kind: ResourceKind, target: str) -> str:
-    """규칙의 egress 대상을 판정과 같은 이름으로 — ``host:443`` 이 ``host`` 에 걸리게 (#1071)."""
+    """규칙의 egress 대상을 판정과 같은 이름으로 — ``host:443`` 이 ``host`` 에 걸리게 (#1071).
+
+    Raises:
+        AaestroError: VALIDATION/``VAL_002`` if the target does not read as ``host[:port]`` —
+            기록하면 어떤 판정과도 맞지 않는 규칙이 된다 (#1312).
+    """
     if kind is not ResourceKind.EGRESS:
         return target
     try:
         return declared_egress_target(target)
     except ValueError:
-        return target  # 포트가 수가 아닌 대상은 어떤 판정과도 맞지 않는다 — 그대로 둔다
+        raise_detached(  # 예외의 글에 받은 값이 들 수 있다
+            AaestroError(
+                category=ErrorCategory.VALIDATION,
+                code=ErrorCode.VAL_002,
+                message="egress target must be host or host:port",
+                details={"resource": kind.value, "field": "target"},
+            )
+        )
 
 
 def _ceiling_covers(
