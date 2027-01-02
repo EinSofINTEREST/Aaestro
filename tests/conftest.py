@@ -46,6 +46,8 @@ def _reset_structlog() -> Iterator[None]:
     """
     yield
     structlog.reset_defaults()
+    # 진입점은 표시 이름을 로그 컨텍스트에 싣는다 — 남으면 뒤 테스트의 로그 줄에 섞인다
+    structlog.contextvars.clear_contextvars()
     # 설정을 켠 테스트 안에서 처음 쓰인 모듈 로거는 프록시의 bind 가 굳어 reset 으로 풀리지 않는다 —
     # 굳은 bind 를 지워 다음 테스트의 capture_logs 가 보게 한다
     for module in list(sys.modules.values()):

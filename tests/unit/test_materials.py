@@ -183,7 +183,7 @@ def test_separate_processes_creating_the_same_version_only_one_wins(tmp_path):
                 proc.terminate()
                 proc.join(timeout=5)
 
-    assert all(proc.exitcode == 0 for proc in procs)
+    assert [proc.exitcode for proc in procs] == [0] * PROCESSES
     assert sorted(results.get(timeout=5) for _ in procs) == [False] * (PROCESSES - 1) + [True]
 
 

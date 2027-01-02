@@ -1084,7 +1084,7 @@ def test_processes_saving_the_same_version_with_different_content_only_one_wins(
                 proc.terminate()
                 proc.join(timeout=5)
 
-    assert all(proc.exitcode == 0 for proc in procs)
+    assert [proc.exitcode for proc in procs] == [0] * RACERS
     outcomes = sorted(results.get(timeout=5) for _ in procs)
     assert outcomes == ["MOD_002"] * (RACERS - 1) + ["written"]
     saved = Catalog.under(workspace).graph(PIPELINE)
@@ -1177,7 +1177,7 @@ def test_a_second_process_waits_for_the_first_and_judges_its_result(author, work
                 proc.terminate()
                 proc.join(5)
 
-    assert a.exitcode == 0 and b.exitcode == 0
+    assert [a.exitcode, b.exitcode] == [0, 0]
     outcomes = dict(results.get(timeout=5) for _ in range(2))
     assert outcomes == {"A": "written", "B": "MOD_002"}
     assert Catalog.under(workspace).graph(PIPELINE).spec.goal == "from A"
