@@ -144,7 +144,7 @@ def ask(request: dict[str, Any], task: str) -> str:
 
 
 def append_org() -> int:
-    return int(run_in(agent_container(WRITER), CALL, "append", "org", ORG))
+    return int(run_in(agent_container(WRITER), CALL, "append", "global::org", ORG))
 
 
 def refusals() -> float:

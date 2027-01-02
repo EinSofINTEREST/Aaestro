@@ -415,6 +415,7 @@ async def _standard_executor(
             # 09 Context Assembly — 태스크 진입 시 1회 회상해 프롬프트에 붙인다.
             # 이것이 없으면 memoryset 의 recall 선언이 아무 일도 하지 않는다
             recall=_task_recall(manifest, registry, binding.tools.memory, metrics=metrics),
+            memory_spaces=_task_spaces(binding.tools.memory),
             output_keys=binding.output_keys,
             # 그래프가 해석한 태스크의 모델 선언(#358) — 없으면 노드·배포 override 가 무시된다
             chains=chains.for_config,
@@ -754,6 +755,19 @@ def _task_recall(
         return context
 
     return recall
+
+
+def _task_spaces(memory: Any) -> Callable[[TaskRequest], Awaitable[Sequence[str]]] | None:
+    """태스크의 run 으로 본 space 참조 목록 — fork 가 이어받은 space 도 여기 실린다 (#1324)."""
+    if memory is None:
+        return None
+
+    async def spaces(task: TaskRequest) -> list[str]:
+        # mode 는 쓰지 않는다 — 물으면 쓸 수 없는 space 마다 태스크 수만큼 거부가 남는다
+        listed = await memory.spaces(run_id=task.memory_run_id, modes=False)
+        return [found["space"] for found in listed]
+
+    return spaces
 
 
 def _memory_access(agent: str) -> Any:

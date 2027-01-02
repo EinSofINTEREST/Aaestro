@@ -700,9 +700,9 @@ async def test_fork_inheriting_run_memory_exposes_the_source_spaces_read_only(se
     await settle(runs)
 
     assert response.status_code == 202
-    assert response.json()["inherited_memory"] == {"origin.scratch": "run:src:scratch"}
+    assert response.json()["inherited_memory"] == ["run:src:scratch"]
     [row] = runs.store.inherited("fork-1")
-    assert (row.alias, row.origin_run, row.origin_alias) == ("origin.scratch", "src", "scratch")
+    assert (row.origin_run, row.origin_alias) == ("src", "scratch")
     # 조회 표면은 그대로다 — 상속은 fork 응답에만
     assert "inherited_memory" not in (await api.get("/v1/runs/fork-1")).json()
 
@@ -717,42 +717,19 @@ async def test_a_fork_of_a_fork_flattens_inheritance_to_the_first_source(served_
     await runs.fork("fork-1", again, {}, new_run_id="fork-2", inherit_run_memory=True)
     await settle(runs)
 
-    rows = {
-        r.alias: (r.origin_run, r.origin_alias, r.space_id) for r in runs.store.inherited("fork-2")
-    }
-    assert rows == {
-        "origin.scratch": ("fork-1", "scratch", "run:fork-1:scratch"),
-        "origin.origin.scratch": ("src", "scratch", "run:src:scratch"),
-    }
+    assert [(r.origin_run, r.origin_alias, r.space_id) for r in runs.store.inherited("fork-2")] == [
+        ("fork-1", "scratch", "run:fork-1:scratch"),
+        ("src", "scratch", "run:src:scratch"),
+    ]
     assert sorted(runs.store.inheritors("run:src:scratch")) == ["fork-1", "fork-2"]
 
 
-@pytest.mark.parametrize("served_spaces", [("scratch", "origin.scratch")], indirect=True)
-async def test_an_inherited_alias_colliding_with_the_fork_own_space_is_400(served_spaces):
+async def test_an_inherited_space_id_past_the_length_rule_is_400(served_spaces, monkeypatch):
+    """판정할 수 없는 space 를 잇지 않는다 — 기록은 남지 않는다."""
     runs, api = served_spaces
     checkpoint = await checkpoint_before(runs, "researcher")
-
-    response = await api.post(
-        "/v1/runs/src/fork",
-        json={"checkpoint": checkpoint, "inherit_run_memory": True, "run_id": "fork-1"},
-    )
-
-    assert response.status_code == 400
-    error = response.json()["error"]
-    assert error["code"] == ErrorCode.VAL_002
-    assert error["details"] == {"field": "inherit_run_memory", "reason": "alias_conflict"}
-    assert runs.store.get("fork-1") is None
-    assert "fork-1" not in runs.drivers
-
-
-async def test_an_inherited_alias_past_the_length_rule_is_400(served_spaces, monkeypatch):
-    """평탄화로 길어진 노출 별칭은 space id 가 유효해도 거절한다 — 기록은 남지 않는다."""
-    runs, api = served_spaces
-    checkpoint = await checkpoint_before(runs, "researcher")
-    origin_alias = "a" * (MAX_TARGET_CHARS - len("origin.origin.") + 1)
-    old = InheritedSpace(
-        "src", f"origin.{origin_alias}", "old", origin_alias, f"run:old:{origin_alias}"
-    )
+    alias = "a" * MAX_TARGET_CHARS
+    old = InheritedSpace("src", "old", alias, f"run:old:{alias}")
     original = runs.store.inherited
     monkeypatch.setattr(
         runs.store, "inherited", lambda run_id: (old,) if run_id == "src" else original(run_id)
@@ -782,7 +759,7 @@ async def test_inheriting_from_a_run_without_run_spaces_inherits_nothing(served_
     )
 
     assert response.status_code == 202
-    assert response.json()["inherited_memory"] == {}
+    assert response.json()["inherited_memory"] == []
     assert runs.store.inherited("fork-1") == ()
 
 
@@ -793,7 +770,7 @@ async def test_a_fork_without_inheritance_records_no_rows(served_spaces):
     response = await api.post("/v1/runs/src/fork", json={"checkpoint": checkpoint, "run_id": "f"})
 
     assert response.status_code == 202
-    assert response.json()["inherited_memory"] == {}
+    assert response.json()["inherited_memory"] == []
     assert runs.store.inherited("f") == ()
     assert runs.store.inheritors("run:src:scratch") == ()
 

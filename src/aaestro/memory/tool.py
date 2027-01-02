@@ -12,9 +12,12 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, Final
 
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.markers import defang
 from aaestro.core.skill import SkillSpec
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from aaestro.core.agent import MemoryAccess
 
 MEMORY_SEARCH_TOOL: Final = "memory_search"
@@ -40,10 +43,32 @@ MEMORY_SEARCH_SPEC: Final = SkillSpec(
                 "default": DEFAULT_K,
                 "description": "Maximum results to return.",
             },
+            "spaces": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "Space references to search, e.g. 'local::longterm'. "
+                    "Omit to search the declared and inherited spaces."
+                ),
+            },
         },
         "required": ["query"],
     },
 )
+
+
+def memory_search_spec(refs: Sequence[str]) -> SkillSpec:
+    """The tool contract naming the spaces this task may search.
+
+    이 태스크가 부를 수 있는 space 참조를 설명에 실은 계약 — fork 가 이어받은 space 의 참조는 원본
+    run id 를 담아 모델이 지어낼 수 없다. 참조는 호출자가 고른 run id 를 담을 수 있어 무력화한다.
+    """
+    if not refs:
+        return MEMORY_SEARCH_SPEC
+    listed = defang(", ".join(refs))
+    return MEMORY_SEARCH_SPEC.model_copy(
+        update={"description": f"{MEMORY_SEARCH_SPEC.description} Available spaces: {listed}."}
+    )
 
 
 def _coerce_k(value: object) -> int:
@@ -69,7 +94,8 @@ async def run_memory_search(
 
     Args:
         memory: The agent's memory access.
-        arguments: ``query`` and optional ``k``.
+        arguments: ``query`` and optional ``k`` / ``spaces`` — 참조의 형식과 접근은 서비스가
+            본다.
         run_id: The calling task's run — 그 run 의 space 를 고른다 (모델 인자가 아니다, #610).
 
     Returns:
@@ -86,7 +112,8 @@ async def run_memory_search(
             details={"tool": MEMORY_SEARCH_TOOL},
         )
 
-    found = await memory.search(query, k=_coerce_k(arguments.get("k")), run_id=run_id)
+    chosen = {} if arguments.get("spaces") is None else {"spaces": arguments["spaces"]}
+    found = await memory.search(query, k=_coerce_k(arguments.get("k")), run_id=run_id, **chosen)
     return [
         {
             "content": scored.entry.content,
@@ -98,4 +125,4 @@ async def run_memory_search(
     ]
 
 
-__all__ = ["MEMORY_SEARCH_SPEC", "MEMORY_SEARCH_TOOL", "run_memory_search"]
+__all__ = ["MEMORY_SEARCH_SPEC", "MEMORY_SEARCH_TOOL", "memory_search_spec", "run_memory_search"]

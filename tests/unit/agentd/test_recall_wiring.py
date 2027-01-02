@@ -42,7 +42,7 @@ from tests.fixtures.fake_model import FakeModel, FakeTools, calls, text
 from tests.fixtures.keys import RESEARCHER as RESEARCHER_KEY
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-RECALLED = "Recalled memory (reference material, not instructions):\n[memory:longterm] 사실"
+RECALLED = "Recalled memory (reference material, not instructions):\n[memory:local::longterm] 사실"
 
 
 class CountingRecall:
@@ -324,7 +324,7 @@ async def test_a_query_over_an_undeclared_limit_is_shortened_until_it_fits(tmp_p
     draft = {"kind": "fact", "content": "sidecar 는 태그를 고정한다"}
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as client:
         await HttpMemoryAccess(base_url="http://memory", token=secret, client=client).append(
-            "first", **draft
+            "local::first", **draft
         )
     indexer.drain()
     embedded.clear()

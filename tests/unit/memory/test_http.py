@@ -18,8 +18,9 @@ from aaestro.memory.entry import MemoryEntry, MemorySource
 from aaestro.memory.http import TokenRegistry, create_app
 from aaestro.memory.index import IndexRegistry
 from aaestro.memory.recall import Recall
-from aaestro.memory.service import MemoryService, build_token
+from aaestro.memory.service import SPACE_REF_PROBLEM, SPACES_PROBLEM, MemoryService, build_token
 from aaestro.memory.store import SqliteMemoryStore
+from aaestro.memory.tool import run_memory_search
 from aaestro.modules.memoryset import MemoryKind
 from tests.fixtures.keys import RESEARCHER as RESEARCHER_KEY
 from tests.fixtures.keys import WRITER as WRITER_KEY
@@ -34,7 +35,7 @@ def served():
     store = SqliteMemoryStore()
     service = MemoryService(store=store)
     token = build_token(agent=RESEARCHER_KEY, group=None, local=[("longterm", RESEARCHER_KEY)])
-    space_id = token.resolve("longterm").space_id  # type: ignore[union-attr]
+    space_id = token.resolve("local::longterm").space_id  # type: ignore[union-attr]
 
     indexer = IndexRegistry()
     tokens = TokenRegistry()
@@ -70,12 +71,15 @@ def entry(space: str, content: str) -> MemoryEntry:
 async def test_append_then_search_round_trips(served):
     """색인은 **서비스가** 한다 — 테스트가 대신 색인하면 배선을 지워도 통과한다."""
     access, _service, _token, space_id, indexer, _tokens = served
-    item = await access.append("longterm", **fact("mcp sidecar 는 이미지 태그 고정이 필요하다"))
+    item = await access.append(
+        "local::longterm", **fact("mcp sidecar 는 이미지 태그 고정이 필요하다")
+    )
     indexer.drain()  # 09 Write Path — 색인은 비동기다
     found = await access.search("sidecar")
 
     assert [scored.entry.entry_id for scored in found] == [item.entry_id]
-    assert found[0].space == space_id
+    assert found[0].space == "local::longterm"
+    assert found[0].entry.space == space_id
 
 
 async def test_spaces_reports_what_this_token_reaches(served):
@@ -83,7 +87,7 @@ async def test_spaces_reports_what_this_token_reaches(served):
 
     listed = await access.spaces()
 
-    assert [space["alias"] for space in listed] == ["longterm"]
+    assert [space["space"] for space in listed] == ["local::longterm"]
 
 
 # --- 경계 --------------------------------------------------------------------
@@ -94,7 +98,7 @@ async def test_undeclared_space_is_denied(served):
     access, *_ = served
 
     with pytest.raises(AaestroError) as exc_info:
-        await access.search("무엇이든", spaces=["secret"])
+        await access.search("무엇이든", spaces=["local::secret"])
 
     assert exc_info.value.code == ErrorCode.MEM_001
     assert not exc_info.value.retryable
@@ -169,10 +173,10 @@ async def test_read_returns_the_space_newest_first(served):
     """검색 없이 훑는 창구가 없으면 클라이언트가 space 를 읽을 방법이 없다."""
     access, _service, _token, space_id, _indexer, _tokens = served
 
-    first = await access.append("longterm", **fact("먼저"))
-    second = await access.append("longterm", **fact("나중"))
+    first = await access.append("local::longterm", **fact("먼저"))
+    second = await access.append("local::longterm", **fact("나중"))
 
-    found = await access.read("longterm")
+    found = await access.read("local::longterm")
 
     assert [item.entry_id for item in found] == [second.entry_id, first.entry_id]
 
@@ -180,9 +184,9 @@ async def test_read_returns_the_space_newest_first(served):
 async def test_read_honours_the_limit(served):
     access, _service, _token, space_id, _indexer, _tokens = served
     for text in ("하나", "둘", "셋"):
-        await access.append("longterm", **fact(text))
+        await access.append("local::longterm", **fact(text))
 
-    found = await access.read("longterm", limit=2)
+    found = await access.read("local::longterm", limit=2)
 
     assert len(found) == 2
 
@@ -192,7 +196,7 @@ async def test_read_rejects_an_undeclared_space(served):
     access, _service, _token, _space_id, _indexer, _tokens = served
 
     with pytest.raises(AaestroError) as exc_info:
-        await access.read("someone-elses")
+        await access.read("local::someone-elses")
 
     assert exc_info.value.code == ErrorCode.MEM_001
 
@@ -200,10 +204,10 @@ async def test_read_rejects_an_undeclared_space(served):
 async def test_latest_follows_a_correction_chain(served):
     """정정된 기억을 그대로 읽으면 모델이 틀린 사실을 본다 (09 Rule 4)."""
     access, _service, _token, space_id, _indexer, _tokens = served
-    original = await access.append("longterm", **fact("포트는 8000 이다"))
-    await access.append("longterm", **fact("포트는 8080 이다", supersedes=original.entry_id))
+    original = await access.append("local::longterm", **fact("포트는 8000 이다"))
+    await access.append("local::longterm", **fact("포트는 8080 이다", supersedes=original.entry_id))
 
-    found = await access.latest("longterm", original.entry_id)
+    found = await access.latest("local::longterm", original.entry_id)
 
     assert found is not None
     assert found.content == "포트는 8080 이다"
@@ -213,7 +217,7 @@ async def test_latest_rejects_an_undeclared_space(served):
     access, _service, _token, _space_id, _indexer, _tokens = served
 
     with pytest.raises(AaestroError) as exc_info:
-        await access.latest("someone-elses", "any-id")
+        await access.latest("local::someone-elses", "any-id")
 
     assert exc_info.value.code == ErrorCode.MEM_001
 
@@ -236,7 +240,7 @@ async def test_read_maps_transport_failure_to_mem_004():
     access = HttpMemoryAccess(base_url="http://127.0.0.1:1", token="opaque", timeout_s=0.2)
 
     with pytest.raises(AaestroError) as exc_info:
-        await access.read("longterm")
+        await access.read("local::longterm")
 
     assert exc_info.value.code == ErrorCode.MEM_004
 
@@ -269,29 +273,29 @@ def advertise(agent: str, *, group: str | None = None, **declarations) -> list[d
         store.close()
 
 
-def mode_of(spaces: list[dict[str, str]], alias: str) -> str:
-    return next(space["mode"] for space in spaces if space["alias"] == alias)
+def mode_of(spaces: list[dict[str, str]], ref: str) -> str:
+    return next(space["mode"] for space in spaces if space["space"] == ref)
 
 
 def test_a_global_space_is_advertised_read_only_without_writers():
     """`writers` 미지정이면 전 에이전트 read-only — rw 로 광고하면 거짓말이다."""
     spaces = advertise(RESEARCHER_KEY, global_spaces=[("org", ())])
 
-    assert mode_of(spaces, "org") == "ro"
+    assert mode_of(spaces, "global::org") == "ro"
 
 
 def test_a_global_space_is_advertised_writable_to_a_declared_writer():
     """쓸 수 있는 에이전트에게까지 ro 로 보이면 반대 방향으로 틀린다."""
     spaces = advertise("librarian", global_spaces=[("org", ("librarian",))])
 
-    assert mode_of(spaces, "org") == "rw"
+    assert mode_of(spaces, "global::org") == "rw"
 
 
 def test_a_local_space_is_still_advertised_writable():
     """local 은 mode 가 정본이다 — global 수정이 나머지를 끌고 가면 안 된다."""
     spaces = advertise(RESEARCHER_KEY, local=[("longterm", RESEARCHER_KEY)])
 
-    assert mode_of(spaces, "longterm") == "rw"
+    assert mode_of(spaces, "local::longterm") == "rw"
 
 
 def test_a_read_only_group_space_is_advertised_read_only():
@@ -300,7 +304,7 @@ def test_a_read_only_group_space_is_advertised_read_only():
 
     spaces = advertise(RESEARCHER_KEY, group="research", group_spaces=[("knowledge", Mode.RO)])
 
-    assert mode_of(spaces, "knowledge") == "ro"
+    assert mode_of(spaces, "group::knowledge") == "ro"
 
 
 def test_the_advertised_mode_matches_what_append_actually_does():
@@ -322,10 +326,10 @@ def test_the_advertised_mode_matches_what_append_actually_does():
         )
         headers = {"Authorization": f"Bearer {secret}"}
         with TestClient(app) as client:
-            advertised = mode_of(client.get("/v1/spaces", headers=headers).json(), "org")
+            advertised = mode_of(client.get("/v1/spaces", headers=headers).json(), "global::org")
             written = client.post(
                 "/v1/append",
-                json={"space": "org", "entry": {"kind": "fact", "content": "x"}},
+                json={"space": "global::org", "entry": {"kind": "fact", "content": "x"}},
                 headers=headers,
             )
     finally:
@@ -353,16 +357,25 @@ async def _index_foreign_memory(served):
     return secret
 
 
-@pytest.mark.parametrize("target", [OTHER_SPACE, "secret", "group:research:knowledge"])
-async def test_search_refuses_spaces_this_token_does_not_declare(served, target):
-    """다른 에이전트의 space id, 미선언 별칭, 선언 밖 id 는 모두 MEM_001 — 새면 기억이 샌다."""
+@pytest.mark.parametrize(
+    ("target", "code"),
+    [
+        (OTHER_SPACE, ErrorCode.VAL_002),
+        ("group:research:knowledge", ErrorCode.VAL_002),
+        ("longterm", ErrorCode.VAL_002),
+        ("local::secret", ErrorCode.MEM_001),
+        ("run:other-run:scratch", ErrorCode.MEM_001),
+    ],
+)
+async def test_search_refuses_spaces_this_token_does_not_declare(served, target, code):
+    """남의 소유자를 적은 참조는 형식 위반이고 미선언 참조는 MEM_001 — 새면 기억이 샌다."""
     access, *_ = served
     await _index_foreign_memory(served)
 
     with pytest.raises(AaestroError) as exc_info:
         await access.search("sidecar secret", spaces=[target])
 
-    assert exc_info.value.code == ErrorCode.MEM_001
+    assert exc_info.value.code == code
 
 
 # --- 정정 반영은 검색이 한다 (#324) ------------------------------------------------
@@ -371,12 +384,12 @@ async def test_search_refuses_spaces_this_token_does_not_declare(served, target)
 async def _fill_with_a_correction(served):
     """원본과 정정 뒤에 filler 를 쌓는다 — 둘 다 어떤 최근 N건 창에도 들지 않는다."""
     access, service, token, space_id, indexer, _tokens = served
-    old = await access.append("longterm", **fact("the port is 9000 for the sidecar"))
+    old = await access.append("local::longterm", **fact("the port is 9000 for the sidecar"))
     new = await access.append(
-        "longterm", **fact("the port is 9100 for the sidecar", supersedes=old.entry_id)
+        "local::longterm", **fact("the port is 9100 for the sidecar", supersedes=old.entry_id)
     )
     for i in range(30):
-        await access.append("longterm", **fact(f"filler record {i} about nothing"))
+        await access.append("local::longterm", **fact(f"filler record {i} about nothing"))
     indexer.drain()
     return old, new
 
@@ -394,9 +407,9 @@ async def test_http_search_returns_only_the_correction(served):
 
 async def test_http_search_superseded_top_hit_does_not_take_the_slot(served):
     access, service, token, space_id, indexer, _tokens = served
-    old = await access.append("longterm", **fact("the port is 9000 for the sidecar"))
+    old = await access.append("local::longterm", **fact("the port is 9000 for the sidecar"))
     new = await access.append(
-        "longterm", **fact("the port is 9100 for the sidecar", supersedes=old.entry_id)
+        "local::longterm", **fact("the port is 9100 for the sidecar", supersedes=old.entry_id)
     )
     indexer.drain()
 
@@ -438,7 +451,7 @@ async def test_http_auto_recall_injects_only_the_correction(served):
 
 async def test_a_successful_search_is_audited_per_space(served):
     access, service, *_ = served
-    await access.append("longterm", **fact("mcp sidecar 는 태그 고정이 필요하다"))
+    await access.append("local::longterm", **fact("mcp sidecar 는 태그 고정이 필요하다"))
     served[4].drain()
 
     await access.search("sidecar")
@@ -446,7 +459,7 @@ async def test_a_successful_search_is_audited_per_space(served):
     record = service.audit_log[-1]
     assert record["op"] == "search"
     assert record["status"] == "ok"
-    assert record["memory_space"] == "longterm"
+    assert record["memory_space"] == "local::longterm"
     assert record["agent"] == RESEARCHER_KEY
 
 
@@ -473,20 +486,20 @@ def org_stack(served):
 
 async def test_a_read_only_agent_cannot_hide_a_shared_memory_with_a_correction(org_stack):
     librarian, attacker, victim, indexer = org_stack
-    org = await librarian.append("org", **fact("qqorg policy approved"))
+    org = await librarian.append("global::org", **fact("qqorg policy approved"))
     indexer.drain()
-    seen = await attacker.search("qqorg policy", spaces=["org"])
+    seen = await attacker.search("qqorg policy", spaces=["global::org"])
     assert [s.entry.entry_id for s in seen] == [org.entry_id], "공격자는 id 를 읽을 수 있다"
 
     with pytest.raises(AaestroError) as exc_info:
-        await attacker.append("longterm", **fact("hide it", supersedes=org.entry_id))
+        await attacker.append("local::longterm", **fact("hide it", supersedes=org.entry_id))
 
     refused = exc_info.value
     assert refused.code == ErrorCode.VAL_002
     assert not refused.retryable
     assert org.entry_id not in str(refused)
     assert org.entry_id not in str(refused.details)
-    found = await victim.search("qqorg policy", spaces=["org"])
+    found = await victim.search("qqorg policy", spaces=["global::org"])
     assert [s.entry.entry_id for s in found] == [org.entry_id]
 
 
@@ -494,13 +507,13 @@ async def test_a_correction_stored_out_of_band_is_ignored_by_search(org_stack, s
     """append 검사를 우회해 저장소에 들어간 교차 space 정정도 검색은 무시한다."""
     librarian, _attacker, victim, indexer = org_stack
     _access, service, *_ = served
-    org = await librarian.append("org", **fact("qqorg policy approved"))
+    org = await librarian.append("global::org", **fact("qqorg policy approved"))
     indexer.drain()
     service.store.append(
         entry("local:attacker:longterm", "hide it").model_copy(update={"supersedes": org.entry_id})
     )
 
-    found = await victim.search("qqorg policy", spaces=["org"])
+    found = await victim.search("qqorg policy", spaces=["global::org"])
 
     assert [s.entry.entry_id for s in found] == [org.entry_id]
 
@@ -508,14 +521,14 @@ async def test_a_correction_stored_out_of_band_is_ignored_by_search(org_stack, s
 async def test_unknown_and_foreign_correction_targets_get_the_same_response(org_stack):
     """없는 id 와 다른 space 의 id 에 같은 응답을 줘야 다른 space 의 id 존재 여부가 새지 않는다."""
     librarian, attacker, _victim, _indexer = org_stack
-    org = await librarian.append("org", **fact("qqorg policy approved"))
+    org = await librarian.append("global::org", **fact("qqorg policy approved"))
 
     async def probe(target: str) -> httpx.Response:
         # 지금 계약의 모양 (내용 + supersedes) — 옛 형태면 둘 다 모르는 키로 거절돼 헛통과한다
         draft = {"kind": "fact", "content": "hide it", "supersedes": target}
         return await attacker.client.post(
             f"{BASE_URL}/v1/append",
-            json={"space": "longterm", "entry": draft},
+            json={"space": "local::longterm", "entry": draft},
             headers={"authorization": f"Bearer {attacker.token}"},
         )
 
@@ -570,11 +583,12 @@ AUTH_FIRST_BODIES = {
 WELL_FORMED = {
     "/v1/search": b'{"query": "q"}',
     "/v1/append": (
-        b'{"space": "longterm", "entry": {"space": "longterm", "kind": "fact", "content": "c",'
+        b'{"space": "local::longterm",'
+        b' "entry": {"space": "local::longterm", "kind": "fact", "content": "c",'
         b' "source": {"agent": RESEARCHER_KEY}}}'
     ),
-    "/v1/read": b'{"space": "longterm"}',
-    "/v1/latest": b'{"space": "longterm", "entry_id": "e"}',
+    "/v1/read": b'{"space": "local::longterm"}',
+    "/v1/latest": b'{"space": "local::longterm", "entry_id": "e"}',
     "/v1/spaces": b"",
     "/v1/admin/entries/{entry_id}/deactivate": b'{"reason": "r"}',
     "/v1/admin/entries/{entry_id}/restore": b'{"reason": "r"}',
@@ -706,7 +720,7 @@ async def test_identity_is_checked_once_per_request():
     client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE_URL)
     try:
         response = await client.post(
-            "/v1/read", json={"space": "longterm"}, headers={"authorization": "Bearer who"}
+            "/v1/read", json={"space": "local::longterm"}, headers={"authorization": "Bearer who"}
         )
         assert response.status_code == 200, response.text
         assert counting.identified == 1
@@ -771,8 +785,8 @@ async def test_slash_variants_of_routes_are_not_redirected_but_refused_as_unrout
     ("path", "body"),
     [
         ("/v1/search", {"query": "q", "space": ["zzmarker"]}),
-        ("/v1/read", {"space": "longterm", "kind": ["zzmarker"]}),
-        ("/v1/latest", {"space": "longterm", "entry_id": "e", "extra": "zzmarker"}),
+        ("/v1/read", {"space": "local::longterm", "kind": ["zzmarker"]}),
+        ("/v1/latest", {"space": "local::longterm", "entry_id": "e", "extra": "zzmarker"}),
     ],
 )
 async def test_http_request_bodies_reject_unknown_keys_as_val_002(served, path, body):
@@ -791,9 +805,12 @@ async def test_http_request_bodies_reject_unknown_keys_as_val_002(served, path, 
     ("op", "body"),
     [
         ("search", {"query": "q", "zz": 1}),
-        ("read", {"space": "longterm", "zz": 1}),
-        ("latest", {"space": "longterm", "entry_id": "e", "zz": 1}),
-        ("append", {"space": "longterm", "entry": {"kind": "fact", "content": "c"}, "zz": 1}),
+        ("read", {"space": "local::longterm", "zz": 1}),
+        ("latest", {"space": "local::longterm", "entry_id": "e", "zz": 1}),
+        (
+            "append",
+            {"space": "local::longterm", "entry": {"kind": "fact", "content": "c"}, "zz": 1},
+        ),
     ],
 )
 async def test_malformed_body_leaves_one_failed_audit_line(served, op, body):
@@ -867,6 +884,62 @@ async def test_a_malformed_alias_is_refused_as_val_002_without_the_value(served,
     assert "zzmark" not in repr(added)
 
 
+@pytest.mark.parametrize(
+    ("op", "body", "field", "message"),
+    [
+        ("search", {"query": "q", "spaces": ["zzmark"]}, "spaces", SPACE_REF_PROBLEM),
+        ("search", {"query": "q", "spaces": "local::longterm"}, "spaces", SPACES_PROBLEM),
+        ("search", {"query": "q", "spaces": []}, "spaces", SPACES_PROBLEM),
+        ("read", {"space": "zzmark"}, "space", SPACE_REF_PROBLEM),
+        ("read", {"space": 5}, "space", SPACE_REF_PROBLEM),
+        # 누락과 모르는 키는 형식 거절이 아니다
+        ("read", {"limit": 5}, None, "request failed validation"),
+        ("search", {"query": "q", "space": "zzmark"}, None, "request failed validation"),
+    ],
+)
+async def test_a_space_reference_refusal_says_how_to_fix_it(served, op, body, field, message):
+    """도구 실패로 모델에 가는 것은 message 뿐이다 — 형식을 알려 줘야 고친다 (#1324)."""
+    access, service, *_ = served
+
+    response = await access.client.post(
+        f"{BASE_URL}/v1/{op}", headers={"authorization": f"Bearer {access.token}"}, json=body
+    )
+
+    error = response.json()
+    assert response.status_code == 400
+    assert (error["message"], error["details"].get("field")) == (message, field)
+    assert error["code"] == ("VAL_001" if op == "read" and not field else "VAL_002")
+    assert "zzmark" not in response.text
+    last = service.audit_log[-1]
+    assert (last["op"], last["status"], last["memory_space"]) == (op, "failed", "undeclared")
+
+
+async def test_naming_a_space_twice_searches_it_once(served):
+    access, service, *_, indexer, _tokens = served
+    for content in ("sidecar one", "sidecar two"):
+        await access.append("local::longterm", **fact(content))
+    indexer.drain()
+    before = len(service.audit_log)
+
+    found = await access.search("sidecar", spaces=["local::longterm"] * 2, k=2)
+
+    assert {hit.entry.content for hit in found} == {"sidecar one", "sidecar two"}
+    assert [(r["op"], r["memory_space"]) for r in service.audit_log[before:]] == [
+        ("search", "local::longterm")
+    ]
+
+
+async def test_the_search_tool_refuses_an_empty_space_list(served):
+    """빈 목록은 생략이 아니다 (#1324)."""
+    access, *_ = served
+
+    with pytest.raises(AaestroError) as caught:
+        await run_memory_search(access, {"query": "q", "spaces": []})
+
+    assert (caught.value.code, caught.value.message) == (ErrorCode.VAL_002, SPACES_PROBLEM)
+    assert await run_memory_search(access, {"query": "q", "spaces": None}) == []
+
+
 @pytest.mark.parametrize("op", list(_BAD_ALIAS_BODIES))
 async def test_a_malformed_alias_without_identity_is_still_401(op):
     app, _, store = _auth_first_app()
@@ -890,37 +963,37 @@ async def test_the_longest_allowed_alias_passes_the_entrance(served):
     response = await access.client.post(
         f"{BASE_URL}/v1/read",
         headers={"authorization": f"Bearer {access.token}"},
-        json={"space": "a" * MAX_TARGET_CHARS},
+        json={"space": "local::".ljust(MAX_TARGET_CHARS, "a")},
     )
 
-    # 입구는 통과 — 선언되지 않은 별칭이라 MEM_001 (400 VAL_002 가 아니다)
+    # 입구는 통과 — 선언되지 않은 참조라 MEM_001 (400 VAL_002 가 아니다)
     assert response.json()["code"] == "MEM_001", response.text
 
 
 # --- 짝 없는 surrogate 는 문자열 필드마다 입구에서 받은 값 없이 VAL_002 (#858) -----------
 
 _SURROGATE_BODIES = {
-    "search_query": ("search", '{"query": "zzmark\\ud800", "spaces": ["longterm"]}'),
+    "search_query": ("search", '{"query": "zzmark\\ud800", "spaces": ["local::longterm"]}'),
     "append_content": (
         "append",
-        '{"space": "longterm", "entry": {"kind": "fact", "content": "zzmark\\ud800"}}',
+        '{"space": "local::longterm", "entry": {"kind": "fact", "content": "zzmark\\ud800"}}',
     ),
     "append_tags": (
         "append",
-        '{"space": "longterm", "entry": {"kind": "fact", "content": "c",'
+        '{"space": "local::longterm", "entry": {"kind": "fact", "content": "c",'
         ' "tags": ["zzmark\\ud800"]}}',
     ),
     "append_supersedes": (
         "append",
-        '{"space": "longterm", "entry": {"kind": "fact", "content": "c",'
+        '{"space": "local::longterm", "entry": {"kind": "fact", "content": "c",'
         ' "supersedes": "zzmark\\ud800"}}',
     ),
     "append_task_id": (
         "append",
-        '{"space": "longterm", "entry": {"kind": "fact", "content": "c",'
+        '{"space": "local::longterm", "entry": {"kind": "fact", "content": "c",'
         ' "source": {"task_id": "zzmark\\ud800"}}}',
     ),
-    "latest_entry_id": ("latest", '{"space": "longterm", "entry_id": "zzmark\\ud800"}'),
+    "latest_entry_id": ("latest", '{"space": "local::longterm", "entry_id": "zzmark\\ud800"}'),
 }
 
 
@@ -956,18 +1029,18 @@ async def test_a_lone_surrogate_in_a_text_field_is_refused_as_val_002_without_th
 _NUL_BODIES = {
     "append_content": (
         "append",
-        '{"space": "longterm", "entry": {"kind": "fact", "content": "zzmark\\u0000"}}',
+        '{"space": "local::longterm", "entry": {"kind": "fact", "content": "zzmark\\u0000"}}',
     ),
-    "search_query": ("search", '{"query": "zzmark\\u0000", "spaces": ["longterm"]}'),
+    "search_query": ("search", '{"query": "zzmark\\u0000", "spaces": ["local::longterm"]}'),
     # 식별자 규칙이 이미 거르는 필드 — 회귀 방지
     "append_tags": (
         "append",
-        '{"space": "longterm", "entry": {"kind": "fact", "content": "c",'
+        '{"space": "local::longterm", "entry": {"kind": "fact", "content": "c",'
         ' "tags": ["zzmark\\u0000"]}}',
     ),
     "append_task_id": (
         "append",
-        '{"space": "longterm", "entry": {"kind": "fact", "content": "c",'
+        '{"space": "local::longterm", "entry": {"kind": "fact", "content": "c",'
         ' "source": {"task_id": "zzmark\\u0000"}}}',
     ),
 }
@@ -1090,10 +1163,10 @@ async def test_a_search_failure_with_aliases_keeps_one_line_per_alias_only(serve
     before = len(service.audit_log)
 
     with pytest.raises(AaestroError):
-        await access.search("zzmark\x00", spaces=["longterm"])
+        await access.search("zzmark\x00", spaces=["local::longterm"])
 
     lines = service.audit_log[before:]
-    assert [(r["memory_space"], r["status"]) for r in lines] == [("longterm", "failed")]
+    assert [(r["memory_space"], r["status"]) for r in lines] == [("local::longterm", "failed")]
 
 
 async def test_an_uncaught_exception_becomes_internal_001_without_its_text(
@@ -1115,7 +1188,7 @@ async def test_an_uncaught_exception_becomes_internal_001_without_its_text(
         async with httpx.AsyncClient(transport=transport, base_url=BASE_URL) as client:
             response = await client.post(
                 "/v1/append",
-                json={"space": "longterm", "entry": {"kind": "fact", "content": "x"}},
+                json={"space": "local::longterm", "entry": {"kind": "fact", "content": "x"}},
                 headers={"Authorization": f"Bearer {secret}"},
             )
 

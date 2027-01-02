@@ -305,8 +305,8 @@ class HttpMemoryAccess:
 
         Args:
             query: The search text.
-            **kwargs: ``spaces`` / ``k`` / ``filters`` (``MemoryFilter``, 선택 전에 적용) /
-                ``run_id`` — 그 밖의 키는 ``VAL_002`` 다.
+            **kwargs: ``spaces`` (참조 목록) / ``k`` / ``filters`` (``MemoryFilter``, 선택 전에
+                적용) / ``run_id`` — 그 밖의 키는 ``VAL_002`` 다.
                 ``run_id`` 는 이 검색이 속한 태스크의 run 이다. 한 클라이언트를 동시 태스크가
                 함께 쓰므로 인스턴스가 아니라 호출이 싣는다 (#610).
 
@@ -388,7 +388,7 @@ class HttpMemoryAccess:
         rw 권한이 있는 space 에만 추가합니다 — 아니면 ``MEM_001``.
 
         Args:
-            space: The space alias to write to.
+            space: The space reference to write to — ``<scope>::<alias>``.
             **kwargs: ``MemoryDraft`` 의 필드 — ``kind`` · ``content`` · ``tags`` ·
                 ``importance`` · ``supersedes`` · ``source`` (run · task · node) — 와
                 ``run_id`` (요청 헤더로 실을 태스크의 run).
@@ -413,7 +413,7 @@ class HttpMemoryAccess:
         선언된 space 를 최신순으로 읽습니다 — 검색 없이 훑는 창구입니다.
 
         Args:
-            space: The space alias to read.
+            space: The space reference to read.
             **kwargs: ``limit`` / ``kinds`` / ``run_id``.
 
         Returns:
@@ -436,9 +436,16 @@ class HttpMemoryAccess:
         )
         return MemoryEntry.model_validate(found) if found is not None else None
 
-    async def spaces(self, *, run_id: str | None = None) -> Sequence[dict[str, str]]:
-        """이 에이전트가 닿을 수 있는 space — 자기 범위를 확인하는 창구."""
-        listed: list[dict[str, str]] = await self._request("GET", "/v1/spaces", run_id=run_id)
+    async def spaces(
+        self, *, run_id: str | None = None, modes: bool = True
+    ) -> Sequence[dict[str, str]]:
+        """이 에이전트가 닿을 수 있는 space 의 참조 (``space``) · 스코프 · mode.
+
+        fork run 이면 이어받은 space 도 ``run:<원본 run id>:<별칭>`` 으로 실린다.
+        ``modes=False`` 는 mode 를 묻지 않는다 — 서비스가 쓰기 판정을 하지 않는다.
+        """
+        path = "/v1/spaces" if modes else "/v1/spaces?modes=false"
+        listed: list[dict[str, str]] = await self._request("GET", path, run_id=run_id)
         return listed
 
 

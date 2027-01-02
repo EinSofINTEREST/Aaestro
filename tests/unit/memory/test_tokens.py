@@ -45,14 +45,14 @@ GROUP_SPACES = [{"ref": "memorysets/domain-knowledge@0.2.0", "as": "knowledge", 
 def test_local_spaces_come_from_the_manifest():
     token = issue_token(manifest(**LOCAL))
 
-    assert token.resolve("longterm") is not None
+    assert token.resolve("local::longterm") is not None
 
 
 def test_undeclared_space_is_absent_from_the_token():
     """선언되지 않은 space 는 존재조차 알려주지 않는다."""
     token = issue_token(manifest(**LOCAL))
 
-    assert token.resolve("secret") is None
+    assert token.resolve("local::secret") is None
 
 
 def test_group_spaces_reach_members():
@@ -60,7 +60,7 @@ def test_group_spaces_reach_members():
         manifest(group_name="research", **LOCAL), group=group("research", GROUP_SPACES)
     )
 
-    assert token.resolve("knowledge") is not None
+    assert token.resolve("group::knowledge") is not None
 
 
 def test_direct_tasks_get_no_run_scope():
@@ -71,7 +71,7 @@ def test_direct_tasks_get_no_run_scope():
 
     token = issue_token(manifest(**LOCAL), run_id=None, run_spaces=run_spaces)
 
-    assert token.resolve("scratch") is None
+    assert token.resolve("run::scratch") is None
 
 
 def test_graph_tasks_get_the_run_scope():
@@ -81,22 +81,22 @@ def test_graph_tasks_get_the_run_scope():
 
     token = issue_token(manifest(**LOCAL), run_id="run-1", run_spaces=run_spaces)
 
-    space = token.resolve("scratch")
+    space = token.resolve("run::scratch")
     assert space is not None
     assert "run-1" in space.space_id
 
 
-def test_local_alias_wins_over_group():
-    """별칭이 겹치면 가까운 스코프가 이긴다 (local > group > global)."""
+def test_a_shared_alias_keeps_both_scopes_reachable():
+    """별칭이 겹쳐도 참조의 스코프가 가른다 — 한쪽이 다른 쪽을 가리지 않는다."""
     collide = {"spaces": [{"ref": "memorysets/agent-longterm@0.2.0", "as": "knowledge"}]}
 
     token = issue_token(
         manifest(group_name="research", **collide), group=group("research", GROUP_SPACES)
     )
 
-    space = token.resolve("knowledge")
-    assert space is not None
-    assert space.space_id.startswith("local:")
+    for ref in ("local::knowledge", "group::knowledge"):
+        space = token.resolve(ref)
+        assert space is not None and space.scope == ref.partition(":")[0]
 
 
 def test_mismatched_group_declaration_is_rejected():
@@ -125,7 +125,7 @@ def test_a_local_space_declared_read_only_is_not_writable():
         manifest(spaces=[{"ref": "memorysets/agent-longterm@0.2.0", "as": "notes", "mode": "ro"}])
     )
 
-    notes = token.resolve("notes")
+    notes = token.resolve("local::notes")
     assert notes is not None and not notes.may_write("test-agent")
-    default = issue_token(manifest(**LOCAL)).resolve("longterm")
+    default = issue_token(manifest(**LOCAL)).resolve("local::longterm")
     assert default is not None and default.may_write("test-agent"), "mode 미선언 local 은 rw 기본"

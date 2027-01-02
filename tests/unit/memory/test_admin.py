@@ -62,7 +62,7 @@ def stack():
 
 
 async def _remember(access, indexer, content: str, **extra):
-    stored = await access.append("longterm", kind=MemoryKind.FACT, content=content, **extra)
+    stored = await access.append("local::longterm", kind=MemoryKind.FACT, content=content, **extra)
     indexer.drain()
     return stored
 
@@ -81,8 +81,8 @@ async def _visible(access, entry_id: str) -> dict[str, bool]:
     recalled = await access.recall_for_task(
         "sidecar port", policy=RecallSpec(auto=True, k=10, min_score=0.0)
     )
-    listed = await access.read("longterm")
-    latest = await access.latest("longterm", entry_id)
+    listed = await access.read("local::longterm")
+    latest = await access.latest("local::longterm", entry_id)
     return {
         "search": entry_id in {s.entry.entry_id for s in found},
         "memory_search": any("port is 9100" in r["content"] for r in tool),
@@ -124,14 +124,14 @@ async def test_a_deactivated_correction_still_hides_the_original(stack):
 
     ids = {s.entry.entry_id for s in await access.search("sidecar port", k=10)}
     assert ids.isdisjoint({old.entry_id, new.entry_id})
-    assert await access.latest("longterm", old.entry_id) is None
+    assert await access.latest("local::longterm", old.entry_id) is None
 
     await _operate(access, "restore", new.entry_id, headers=OPERATOR)
 
     ids = {s.entry.entry_id for s in await access.search("sidecar port", k=10)}
     assert new.entry_id in ids
     assert old.entry_id not in ids
-    restored = await access.latest("longterm", old.entry_id)
+    restored = await access.latest("local::longterm", old.entry_id)
     assert restored is not None
     assert restored.entry_id == new.entry_id
 
@@ -145,7 +145,7 @@ async def test_a_deactivated_original_does_not_change_the_correction_chain(stack
     await _operate(access, "deactivate", old.entry_id, headers=OPERATOR)
     await _operate(access, "restore", old.entry_id, headers=OPERATOR)
 
-    latest = await access.latest("longterm", old.entry_id)
+    latest = await access.latest("local::longterm", old.entry_id)
     assert latest is not None
     assert latest.entry_id == new.entry_id
     assert old.entry_id not in {s.entry.entry_id for s in await access.search("sidecar port")}
@@ -170,7 +170,9 @@ async def test_delete_removes_the_entry_from_the_store_and_the_index(stack):
 async def test_delete_drops_an_entry_still_waiting_in_the_index_queue(stack):
     """색인 전에 지운 항목이 나중에 색인돼 hit 으로 돌아오지 않는다."""
     access, store, indexer = stack
-    entry = await access.append("longterm", kind=MemoryKind.FACT, content="pending sidecar note")
+    entry = await access.append(
+        "local::longterm", kind=MemoryKind.FACT, content="pending sidecar note"
+    )
 
     await _operate(access, "delete", entry.entry_id, headers=OPERATOR)
     indexer.drain()
@@ -413,7 +415,7 @@ async def test_delete_refuses_an_entry_that_still_replaces_a_stored_one(stack, w
     # 거절 뒤에도 옛 내용은 가려져 있다
     ids = {s.entry.entry_id for s in await access.search("sidecar port", k=10)}
     assert ids == {c.entry_id}
-    latest = await access.latest("longterm", a.entry_id)
+    latest = await access.latest("local::longterm", a.entry_id)
     assert latest is not None
     assert latest.entry_id == c.entry_id
 
@@ -505,8 +507,8 @@ async def test_delete_without_an_indexer_clears_the_recall_index():
     client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE_URL)
     access = HttpMemoryAccess(base_url=BASE_URL, token=secret, client=client)
     try:
-        first = await access.append("longterm", kind=MemoryKind.FACT, content="same words")
-        second = await access.append("longterm", kind=MemoryKind.FACT, content="same words")
+        first = await access.append("local::longterm", kind=MemoryKind.FACT, content="same words")
+        second = await access.append("local::longterm", kind=MemoryKind.FACT, content="same words")
         index = indexes.index_for(f"local:{RESEARCHER_KEY}:longterm")
         for stored in (first, second):
             index.add(stored, ChunkSpec())
@@ -598,7 +600,7 @@ async def test_a_failing_embedder_is_mem_003_and_keeps_the_old_index(stack):
 async def test_reindex_does_not_index_a_queued_entry_twice(stack):
     access, _store, indexer = stack
     queued = await access.append(
-        "longterm", kind=MemoryKind.FACT, content="the port is 9100 for the sidecar"
+        "local::longterm", kind=MemoryKind.FACT, content="the port is 9100 for the sidecar"
     )
     assert indexer.queue.lag == 1
 
@@ -837,7 +839,7 @@ async def test_reindex_without_an_indexer_is_mem_003_whether_or_not_the_space_ex
     access, store, _recall = _split_stack(indexer=None)
     try:
         if seeded:
-            await access.append("longterm", kind=MemoryKind.FACT, content="seeded")
+            await access.append("local::longterm", kind=MemoryKind.FACT, content="seeded")
         with capture_logs() as logs:
             response = await _reindex(access)
 
@@ -853,7 +855,7 @@ async def test_reindex_swaps_the_recall_index_when_it_is_a_separate_dict():
     access, store, recall_indexes = _split_stack(indexer=indexer)
     try:
         entry = await access.append(
-            "longterm", kind=MemoryKind.FACT, content="the port is 9100 for the sidecar"
+            "local::longterm", kind=MemoryKind.FACT, content="the port is 9100 for the sidecar"
         )
         indexer.drain()
         # 검색은 recall 쪽 dict 를 본다 — 아직 그 space 의 인덱스가 없다

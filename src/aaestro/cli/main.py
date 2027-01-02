@@ -2001,7 +2001,7 @@ def build_parser() -> argparse.ArgumentParser:
                 "--inherit-run-memory",
                 action="store_true",
                 dest="inherit_run_memory",
-                help="read the source run's run-scope memory as origin.<alias> (read-only)",
+                help="read the source run's run-scope memory as run:<run id>:<alias> (read-only)",
             )
         command.add_argument(
             "--control-url",

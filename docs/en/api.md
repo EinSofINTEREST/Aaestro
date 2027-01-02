@@ -1438,7 +1438,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 | `state_patch` | An object merged **shallowly** into the checkpoint's state — each key replaces that channel's value whole. The value stored is the one the state schema produced (a boolean field given `"no"` holds `false`). Defaults to `{}`. |
 | `run_id` | The new run's id. Omit it for a ULID. The same rules as run submission: a well-formed identifier, no `direct-` prefix (`VAL_002`), and a run id that already has a record is `409` (`GRAPH_006`). |
 | `iteration` | Service runs only: the iteration whose checkpoints to search (an integer ≥ 0). Given for a mission run it is `400` (`VAL_002`). Optional. |
-| `inherit_run_memory` | `true` lets the fork run read the original run's run-scope spaces **read-only**, as `origin.<original alias>` (see below). Defaults to `false`: no inheritance. |
+| `inherit_run_memory` | `true` lets the fork run read the original run's run-scope spaces **read-only**, as `run:<original run id>:<alias>` (see below). Defaults to `false`: no inheritance. |
 
 An unknown key in the body is `400` (`VAL_002`). The answer is `202` and the run view of the
 **new** run, plus `forked_from`:
@@ -1446,21 +1446,25 @@ An unknown key in the body is `400` (`VAL_002`). The answer is `202` and the run
 ```json
 {"run_id": "01jfz7c0n4t6w1ke8gjr5mhzxa", "status": "running", "…": "…",
  "forked_from": {"run_id": "01jfz6m2h5x8a4b9pe3dq7ysvr", "checkpoint": "1ef4…"},
- "inherited_memory": {"origin.scratch": "run:01jfz6m2h5x8a4b9pe3dq7ysvr:scratch"}}
+ "inherited_memory": ["run:01jfz6m2h5x8a4b9pe3dq7ysvr:scratch"]}
 ```
 
-`inherited_memory` maps each exposed alias to the original space id, and is `{}` when the fork
-did not inherit. Only the fork answer carries it.
+`inherited_memory` lists the [references](#memory-space-references) of the inherited spaces, and is
+`[]` when the fork did not inherit. Only the fork answer carries it.
 
 With `inherit_run_memory: true` the fork run's nodes see the original run's run space as
-`origin.<alias>`, read-only. The grant comes from rows the run store writes in the same
+`run:<original run id>:<alias>`, read-only. The grant comes from rows the run store writes in the same
 transaction as the fork's record and never changes; decisions read only that run's rows, not the
-`forked_from` lineage. Forks flatten: a fork of a fork lists the original's inherited spaces with
-one more `origin.` (A → B → C: C sees B's space as `origin.<b alias>` and A's as
-`origin.origin.<a alias>`). An exposed alias equal to one of the fork run's own run aliases is
-`400` (`VAL_002`, `details.field: inherit_run_memory`, `reason: alias_conflict`) before any record
-is made, and an alias or space id that breaks the format rules is `reason: alias_invalid`; an
-alias equal to a local one loses to the local space as usual.
+`forked_from` lineage. Forks flatten: a fork of a fork also lists the spaces the original inherited
+(A → B → C: C sees B's space as `run:<B>:<b alias>` and A's as `run:<A>:<a alias>`). The fork run's
+own space stays `run::<alias>`, so equal aliases do not clash. A space id that breaks the format
+rules is `400` (`VAL_002`, `details.field: inherit_run_memory`, `reason: alias_invalid`) before any
+record is made.
+
+**Forks made before #1324 lose their inherited spaces.** The rows are kept in a new table
+(`inherited_run_spaces`) and the old ones (`inherited_spaces`) are not carried over, so such a fork — and a
+later fork of it — no longer sees the original run's spaces. The entries themselves are untouched. To read them
+again, fork the original run again with `inherit_run_memory: true`.
 
 `GET /v1/runs/{run_id}` carries the same `forked_from` on a forked run, and `null` on any other.
 
@@ -1487,7 +1491,7 @@ Refusals:
 
 | Status | Code | When |
 |---|---|---|
-| `400` | `VAL_002` | The body is malformed or has an unknown key; `inherit_run_memory` cannot be honoured (`details.reason`: `alias_conflict` — an inherited alias equals one of the fork run's own run aliases; `alias_invalid` — an alias or space id breaks the format rules); `checkpoint` is not a well-formed identifier (the value is not echoed); `state_patch` is not an object; a patch key starts with `_` (reserved channel) or is outside the state schema; the patched state breaks the schema; forking a service run, that iteration's input with the patch laid over it no longer satisfies the current state schema; `iteration` is given for a mission run or is not an integer ≥ 0; or the checkpoint has no node left to run (a finished one). The patch values are never echoed, and no record is left. |
+| `400` | `VAL_002` | The body is malformed or has an unknown key; `inherit_run_memory` cannot be honoured (`details.reason`: `alias_invalid` — an inherited space id breaks the format rules); `checkpoint` is not a well-formed identifier (the value is not echoed); `state_patch` is not an object; a patch key starts with `_` (reserved channel) or is outside the state schema; the patched state breaks the schema; forking a service run, that iteration's input with the patch laid over it no longer satisfies the current state schema; `iteration` is given for a mission run or is not an integer ≥ 0; or the checkpoint has no node left to run (a finished one). The patch values are never echoed, and no record is left. |
 | `404` | `NF_001` | The run is unknown, or the checkpoint is not one of **this run's** (another run's id included) within the searched iterations. |
 | `409` | `GRAPH_006` | The new `run_id` already has a record. |
 | `500` | `STOR_001` / `STOR_002` | The checkpoint copy failed. The copy happens **before** the answer, so this is the response rather than a `202`, and the new run's record is left `failed`. |
@@ -1503,11 +1507,11 @@ did stays done:
 - **External effects** — messages sent, tools with side effects, artifacts written — remain.
 - **The fork run starts with an empty run space of its own.** Run-scope memory is keyed by run
   id, so without `inherit_run_memory` the fork cannot see what the original run put in its run
-  space. With it, the fork reads that space read-only as `origin.<alias>` — a window onto the
+  space. With it, the fork reads that space read-only as `run:<original run id>:<alias>` — a window onto the
   original space, **not a copy taken at the fork point**: what the original run writes after the
   fork point (or is writing right now) is visible too, so a node that runs again can recall what
   it left there the first time. Writes, and the `source.run_id` of an entry, are the fork run's own;
-  a write to an inherited alias is `MEM_001`.
+  a write to an inherited space is `MEM_001`.
 - **The nodes after the fork point run again, in the fork run**, so their external effects happen
   a second time, on top of the original run's. Node task ids differ between runs, so an agent's
   idempotency cache does not merge the two.
@@ -2240,8 +2244,11 @@ agent as the target; for a user agent see [below](#grants-to-a-user-agent-wait-f
 A refusal is `403` with `ACC_003`, and it is logged and counted
 (`aaestro_access_grants_total{op="refuse"}`). It is refused when the caller is not listed in
 `access_stewards`, grants to itself, names a memory permission without a mode, exceeds the
-ceiling or its `max_ttl_s`, or asks for something an operator revoked — only an operator
-undoes a revocation. A caller with no credential of an audience that reaches this route
+ceiling or its `max_ttl_s`, asks for something an operator revoked — only an operator
+undoes a revocation — or names a memory space the target agent cannot call: anything but its own
+(`local:<agent>:…`), its group's (`group:<group>:…`) or a global (`global:global:…`) space is refused
+even when a ceiling lists it, because the agent has no [reference](#memory-space-references) for it.
+Revocations accept any memory target. A caller with no credential of an audience that reaches this route
 (unknown, revoked, or the enforcer token) is refused before routing with the `401` of
 [Authentication](#authentication); an unknown agent is `404`. A caller that is not a permission agent is refused **before the body is read**, so it
 is `ACC_003` whatever it sends, and the refusal is still logged and counted — with
@@ -2309,9 +2316,12 @@ Repeating a task id returns the first answer instead of recording a second grant
 answer is not remembered, so a retry asks again. Stopping the permission agent stops new grants
 only — existing grants run to their expiry and operator revocations keep working.
 
-**Addressing a granted memory space.** A space the agent did not declare has no alias for it. Name
-it by space id instead — `{"space": "global:global:org"}` in a Memory Service request — and the
-Memory Service decides it like any other space.
+**Addressing a granted memory space.** The grant names a space id; the agent calls the space with a
+[reference](#memory-space-references), like a declared one — a grant on `global:global:org` is
+`{"space": "global::org"}` in a Memory Service request, and the Memory Service decides it like any
+other space. The owner comes from the identity, so only the agent's own, its group's and the global
+spaces can be called: a grant on another group's or another agent's space is refused when it is
+requested (`ACC_003`).
 
 ### `POST /v1/access/decisions` — enforcement point
 
@@ -2396,7 +2406,7 @@ point can cache the refusal like any other answer.
 ```
 
 An enforcement point that must resolve a name before it can ask for a decision — the Memory
-Service turns an alias into a space id through the agent's declarations — first learns who is
+Service turns a space reference into a space id through the agent's identity — first learns who is
 asking. An unknown or revoked identity is `200` with `"agent": null` and `"deployment_id": null`,
 cacheable like a denial.
 
@@ -2418,7 +2428,7 @@ control plane (the registry) first**, then the proxy, and do not create or redep
 
 ```json
 {"agent": "planner", "node": true, "spaces": {"scratch": "memorysets/run-scratch@0.2.0"},
- "inherited": {"origin.scratch": {"run_id": "run-0", "alias": "scratch"}}, "version": 42}
+ "inherited": [{"run_id": "run-0", "alias": "scratch"}], "version": 42}
 ```
 
 Whether this identity is a node of the run, and the run-scope spaces of that run's snapshot taken
@@ -2426,13 +2436,13 @@ at run start (#608) — the Memory Service builds its run-space candidates from 
 not a permission: each space is still decided by `POST /v1/access/decisions`, so a revoked run
 space stays refused. An unknown run, a `direct-` run, an agent that is not a node, an identity
 deployed for another graph and an unknown or revoked identity are all `200` with `"node": false`
-and empty `spaces` (and `"inherited": {}`), cacheable like a denial. `run_id` follows the
+and empty `spaces` (and `"inherited": []`), cacheable like a denial. `run_id` follows the
 identifier rule (`VAL_002`).
 
-`inherited` is only for a node of a forked run that used `inherit_run_memory`: each exposed alias
-(`origin.<alias>`) maps to the original run and alias, and the Memory Service offers it as
-`run:<original run>:<alias>` — decided like any space but read-only (a write request is asked as
-`ro`, and a write is `MEM_001`). It is `{}` otherwise.
+`inherited` is only for a node of a forked run that used `inherit_run_memory`: one entry per inherited
+space, the original run and alias. The Memory Service offers it as `run:<original run>:<alias>` —
+decided like any space but read-only (a write request is asked as `ro`, and a write is `MEM_001`).
+It is `[]` otherwise.
 
 ### `GET /v1/access/changes?after=<version>&wait_s=<seconds>` — enforcement point or agent
 
@@ -2617,8 +2627,8 @@ decision on a call already decided or expired — is `409` (`ACC_004`). An unkno
 
 Approves a pending grant (#1183, see [above](#grants-to-a-user-agent-wait-for-approval)); no body. `201` with
 the new allow record (rule shape; `decided_by: "operator"`, the requester and reason are kept,
-`expires_at` is the approval time plus the requested TTL). The ceiling, the TTL and operator revocations
-are checked again at approval time — a failure is `ACC_003` and nothing is granted; it is not counted in
+`expires_at` is the approval time plus the requested TTL). The ceiling, the TTL, operator revocations
+and whether the agent can call the memory space are checked again at approval time — a failure is `ACC_003` and nothing is granted; it is not counted in
 `aaestro_access_grants_total{op="refuse"}` and only logs the WARN `access grant refused` (`decided_by: operator`). An unknown id is `404`
 (`NF_001`, `details.missing: "rule"`); a pending grant whose agent has since been deleted is also `404` (`NF_001`,
 `details.missing: "agent"` with `agent`). A record that is not a live pending one (closed, expired, not a pending record, or lost the race)
@@ -2650,13 +2660,13 @@ In registry mode:
 - **No memory tokens are issued.** An agent presents the identity its deployment injected;
   the control plane passes it as `AAESTRO_MEMORY_TOKEN` when a registry is configured, and never
   falls back to a static token.
-- **Every request is decided.** The service resolves the alias through the agent's current
-  declarations, then asks for `ro` (read, search, latest) or `rw` (append) on that space id.
+- **Every request is decided.** The service resolves the [reference](#memory-space-references) through
+  the agent's identity and current declarations, then asks for `ro` (read, search, latest) or `rw` (append) on that space id.
   A denial is the usual `401` with `MEM_001`, and the audit log records it.
 - **A revocation applies to the next request** of a running agent, and so does a `rw`→`ro`
   demotion — reads keep working, writes stop. Nothing restarts.
 - **Searching without naming spaces skips spaces that are not allowed now**, rather than failing
-  the whole search. `GET /v1/spaces` lists what is allowed, with the mode actually permitted.
+  the whole search. `GET /v1/spaces` lists the declared and inherited spaces allowed now, with the mode actually permitted.
 - **The identity outlives a Memory Service restart.** It lives in the control plane.
 - **Identity is checked before the request body is read.** Without a recognised identity every
   route answers the same `401` with `MEM_001`, whatever the body contains — except that an identity the
@@ -2665,14 +2675,15 @@ In registry mode:
   Unknown routes (`404`) and methods (`405`) are answered before identity: `405` in the typed error shape (`VAL_002`), `404` as the plain, code-less default response (`{"detail":"Not Found"}`), the same as the control plane and agentd.
 - **Request bodies are capped at 1 MiB** (`MEMORY_BODY_MAX_BYTES`), on every route that takes one, operator routes included. The cap is checked after the credential and before the body is parsed; a larger body is `413` with `VAL_002` and `connection: close`, handled as in [Errors](#errors). A caller without a credential gets `401` first, whatever the size. For an identified agent the refusal (and an unreadable UTF-8 body) is audited and counted like any malformed body: one `undeclared` / `failed` line.
 - **Request bodies reject unknown keys** (`400` with `VAL_002`; the received value is not echoed). A typo in a
-  narrowing field such as `spaces` or `kinds` is refused, not silently widened. **Deploy order:** start the
-  Memory Service before (or together with) the agents — a newer agentd may send a field an older Memory
-  Service refuses.
+  narrowing field such as `spaces` or `kinds` is refused, not silently widened. **Deploy order:** a newer agentd
+  may send a field an older Memory Service refuses, so never start the agents before the Memory Service. The
+  upgrade to scoped references (#1324) cannot be staged at all — see
+  [below](#upgrading-to-scoped-references-1324).
 - **A NUL character in `content` or in a search `query` is refused** (`400` with `VAL_002`, the value is not echoed; the check comes after the space decision, so a request denied there stays `MEM_001`) — PostgreSQL text cannot hold it, so the same input would otherwise store on SQLite and fail as a storage error on PostgreSQL. Tags, source ids and `supersedes` already refuse it as unprintable.
 - **While the registry is unreachable**, decisions already cached keep working and anything not
   yet decided is denied. A cached decision is still dropped at its `valid_until`. That refusal is `503`
   with `ACC_002` (`network`, retryable), not `MEM_001` (#1319) — for an identity or a space the registry
-  could not decide, and for an unresolved alias when the request's run could not be looked up. A named
+  could not decide, and for an unresolved `run:` reference when the request's run could not be looked up. A named
   search that also hits a confirmed denial stays `MEM_001`. An unscoped search and `GET /v1/spaces` answer from the spaces
   that are allowed, and are `ACC_002` only when none is and some could not be decided. An append that claims a
   `source.run_id` is `ACC_002`, not `VAL_002`, when the request's run could not be looked up; one without a claim is stored without a run. The audit line of an undecided space is
@@ -2706,7 +2717,7 @@ In registry mode:
   (`POST /v1/access/a2a/runs`) before running it, and only then sets `task.caller_in_run`, so
   `memory_run_id` is the run (#765). Otherwise the `TaskMemory` reads and writes, the
   `memory_search` tool and auto-recall all go without the run (run spaces are not searched; naming a
-  run space alias is `MEM_001`); token mode never asks, so its delegations always go without it.
+  `run:` reference is `MEM_001`); token mode never asks, so its delegations always go without it.
   A run left unconfirmed stays closed down the chain: when such a task delegates again (`ask_peer`),
   the body carries `"run_unconfirmed": true`, and the next callee then neither asks nor carries the
   run, even if it would confirm the delegating agent (A→B→C, where only B and C are nodes). The
@@ -2737,6 +2748,57 @@ deployment validation (after PR #471).
 tokens; a Memory Service still in token mode does not know them and refuses every agent. The
 reverse — a registry-mode Memory Service with a control plane that has no registry — refuses
 every agent too, because nothing issues identities.
+
+#### Memory space references
+
+Every place that names a space — `/v1/append`, `/v1/read`, `/v1/latest`, the `spaces` of `/v1/search`,
+`SkillContext.memory`, `TaskMemory` and the `memory_search` tool — takes one form,
+`<scope>:<owner>:<alias>`, with the owner left empty for the agent's own (#1324). `alias` is the `as`
+name of the declaration.
+
+| Reference | Space |
+|---|---|
+| `local::longterm` | the agent's own |
+| `group::knowledge` | its group's |
+| `global::org` | the global one |
+| `run::scratch` | the run of the request (`X-Aaestro-Run`) |
+| `run:<original run id>:scratch` | the original run's space a fork inherited, read-only |
+
+- A reference never reaches a space of another scope: if that scope has no such space the answer is
+  `MEM_001`, even when another scope uses the same alias. While the request's run cannot be looked up, a
+  `run:` reference is `ACC_002`.
+- A bare alias, an unknown scope, an empty alias and an owner on a scope other than `run` are `400` with
+  `VAL_002`; the message states the form, `details.field` names the field, and the value is not echoed.
+  Writing one's own run id (`run:<own run id>:scratch`) is `MEM_001`.
+- A search that omits `spaces` covers the agent's **declared and inherited** spaces it may read now. A space granted
+  without a declaration is searched only when its reference is named. An empty list or a value that is not a list is
+  `VAL_002`; a reference named twice is searched once.
+- `GET /v1/spaces` answers `[{"space": "local::longterm", "scope": "local", "mode": "rw"}, …]`, inherited
+  spaces included. Search results, the provenance of a recalled memory (`[memory:local::longterm 2026-08-01]`)
+  and the audit log's `memory_space` carry the same form. A stored entry's own `space`, permission targets,
+  metric labels and the operator routes use the space id.
+- `GET /v1/spaces?modes=false` leaves `mode` out and asks the registry for read decisions only. agentd uses it, so a
+  space the agent cannot write does not leave a write denial per task.
+- The list — `GET /v1/spaces` and the `memory_search` description — holds declared and inherited spaces only. A space
+  [granted](#post-v1accessgrants--permission-agent) without a declaration can be called but is not listed.
+- agentd lists the references a task may use in the `memory_search` description, asking `GET /v1/spaces`
+  once per task. If that fails or takes more than five seconds it logs a warning and the description
+  has no list.
+
+##### Upgrading to scoped references (#1324)
+
+Switch the control plane, the Memory Service and the agent images **together**: stop the old ones, then start the
+new ones. A restarted control plane takes running agent containers back as they are, so redeploy the agents too.
+A staged upgrade breaks in two places:
+
+- An older agent, skill or custom executor sends bare aliases, which the new Memory Service refuses (`VAL_002`).
+  An older Memory Service does not know the new references.
+- The control plane's answer about a run changed shape (`inherited` is now a list). With only one of the two
+  upgraded, the Memory Service reads every such answer as malformed — even for a run that inherited nothing — and
+  treats the run as undecided: a `run:` reference is `ACC_002` and run spaces drop out of searches.
+
+Before the switch, rewrite the space names in skills and custom executors to references (`longterm` →
+`local::longterm`, `scratch` → `run::scratch`) and rebuild custom images on the new base.
 
 ### Operator actions on memory entries
 

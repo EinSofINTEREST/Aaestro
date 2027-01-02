@@ -53,7 +53,7 @@ tests/
 | orchestrator | config → StateGraph 빌드, 라우팅, state 병합, mission/service 모드 규칙 |
 | protocols | `AaestroError` 변환, A2A allowlist, tool 네임스페이싱 |
 | modules | ref 파싱, 스키마 스냅샷(스킬셋), 렌더 골든(프롬프트셋) |
-| memory | space ACL, 별칭 해석 (local > group > global), 하이브리드 검색 병합, recall 예산 |
+| memory | space ACL, space 참조 (`<스코프>:<소유자>:<별칭>`, 스코프를 넘지 않음), 하이브리드 검색 병합, recall 예산 |
 | agentd | tool loop 상한, cancellation 정리, direct 태스크 처리 |
 | runtime | 컨테이너 lifecycle, quota 거부 (`RT_006`), drain 시맨틱 |
 

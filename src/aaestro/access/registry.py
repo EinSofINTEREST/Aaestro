@@ -126,8 +126,8 @@ class RunView:
     version: int
     valid_until: float | None = None
     """이 답을 쓸 수 있는 마지막 시각 (epoch 초) — 표에 기댄 답 (``caller_in_run``) 만 채운다."""
-    inherited: dict[str, tuple[str, str]] = field(default_factory=dict)
-    """fork 가 이어받은 run space — 노출 별칭 → (원본 run, 원본 별칭) (#365).
+    inherited: tuple[tuple[str, str], ...] = ()
+    """fork 가 이어받은 run space — ``(원본 run, 별칭)`` (#365).
 
     노드가 아니면 비어 있다."""
 
@@ -413,10 +413,10 @@ class AccessRegistry:
         if record is None:
             return RunView(identity.agent, node=False, spaces={}, version=version)
         runs = baseline.runs if isinstance(baseline, MemoryBaseline) else None
-        inherited = {
-            row.alias: (row.origin_run, row.origin_alias)
+        inherited = tuple(
+            (row.origin_run, row.origin_alias)
             for row in (runs.inherited(run_id) if runs is not None else ())
-        }
+        )
         return RunView(
             identity.agent,
             node=True,
@@ -1028,7 +1028,8 @@ class AccessRegistry:
         Raises:
             AaestroError: FORBIDDEN/``ACC_001`` unknown credential,
                 FORBIDDEN/``ACC_003`` the caller is not a permission agent, grants to itself,
-                exceeds the ceiling or its TTL, or the permission is revoked by an operator,
+                exceeds the ceiling or its TTL, the permission is revoked by an operator, or the
+                agent has no reference for the memory space (not its own, its group's or global),
                 VALIDATION/``VAL_002`` an egress target that does not read as ``host[:port]``,
                 NOT_FOUND/``NF_001`` unknown agent.
         """
@@ -1092,7 +1093,15 @@ class AccessRegistry:
             raise _refused("only a permission agent may grant", caller=steward)
         if steward == agent:
             raise _refused("a permission agent may not grant to itself", agent=agent)
-        self.catalog.agent(agent)
+        group = self.catalog.agent(agent).metadata.group
+        # 상한보다 먼저 — 상한이 이런 space 를 적어 두었어도 에이전트가 부를 참조가 없다 (#1324)
+        if kind is ResourceKind.MEMORY and not _callable_space(agent, group, target):
+            raise _refused(
+                "memory grant must be the agent's own, its group's or a global space",
+                agent=agent,
+                resource=kind.value,
+                target=target,
+            )
         ceilings = self._ceilings_for(agent, kind, target, mode)
         if not ceilings:
             raise _refused(
@@ -1406,6 +1415,14 @@ def _rule_target(kind: ResourceKind, target: str) -> str:
                 details={"resource": kind.value, "field": "target"},
             )
         )
+
+
+def _callable_space(agent: str, group: str | None, target: str) -> bool:
+    """참조로 부를 수 있는 영구 space 인가 — 자기 · 소속 그룹 · 전역 (09 Space References)."""
+    owned = {f"local:{agent}", f"global:{RESERVED_GLOBAL_GROUP}"}
+    if group:
+        owned.add(f"group:{group}")
+    return target.rpartition(":")[0] in owned
 
 
 def _ceiling_covers(

@@ -1281,25 +1281,29 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 | `state_patch` | checkpoint 의 state 에 **얕게** 병합되는 객체 — 각 키가 그 채널의 값을 통째로 바꾼다. 저장되는 값은 state schema 가 변환한 값이다 (불리언 필드에 `"no"` 를 주면 `false` 가 저장된다). 기본 `{}`. |
 | `run_id` | 새 run 의 id. 생략하면 ULID. run 제출과 같은 규칙이다: 올바른 식별자, `direct-` 접두사 금지 (`VAL_002`), 이미 기록이 있는 run id 는 `409` (`GRAPH_006`). |
 | `iteration` | service run 전용: checkpoint 를 찾을 iteration (정수 ≥ 0). mission run 에 주면 `400` (`VAL_002`). 선택. |
-| `inherit_run_memory` | `true` 면 fork run 이 원본 run 의 run scope space 를 `origin.<원본 별칭>` 으로 **읽기 전용** 으로 읽는다 (아래). 기본 `false`: 상속 없음. |
+| `inherit_run_memory` | `true` 면 fork run 이 원본 run 의 run scope space 를 `run:<원본 run id>:<별칭>` 으로 **읽기 전용** 으로 읽는다 (아래). 기본 `false`: 상속 없음. |
 
 본문의 모르는 키는 `400` (`VAL_002`) 이다. 답은 `202` 와 **새** run 의 run view 에 `forked_from` 을 더한 것이다:
 
 ```json
 {"run_id": "01jfz7c0n4t6w1ke8gjr5mhzxa", "status": "running", "…": "…",
  "forked_from": {"run_id": "01jfz6m2h5x8a4b9pe3dq7ysvr", "checkpoint": "1ef4…"},
- "inherited_memory": {"origin.scratch": "run:01jfz6m2h5x8a4b9pe3dq7ysvr:scratch"}}
+ "inherited_memory": ["run:01jfz6m2h5x8a4b9pe3dq7ysvr:scratch"]}
 ```
 
-`inherited_memory` 는 노출 별칭 → 원본 space id 이고, 상속하지 않았으면 `{}` 다. fork 답에만 실린다.
+`inherited_memory` 는 이어받은 space 의 [참조](#메모리-space-참조) 목록이고, 상속하지 않았으면 `[]` 다. fork 답에만
+실린다.
 
-`inherit_run_memory: true` 면 fork run 의 노드는 원본 run 의 run space 를 `origin.<별칭>` 으로, 읽기 전용으로
-본다. 권한의 근거는 run 저장소가 fork 기록과 한 트랜잭션에서 쓰는 행이고 바뀌지 않는다 — 판정은 그 run 의
+`inherit_run_memory: true` 면 fork run 의 노드는 원본 run 의 run space 를 `run:<원본 run id>:<별칭>` 으로, 읽기
+전용으로 본다. 권한의 근거는 run 저장소가 fork 기록과 한 트랜잭션에서 쓰는 행이고 바뀌지 않는다 — 판정은 그 run 의
 행만 읽고 `forked_from` 계보를 따라가지 않는다. 다단 fork 는 평탄화한다: fork 의 fork 는 원본이 이어받은
-space 를 `origin.` 하나를 더 붙여 싣는다 (A → B → C: C 는 B 의 space 를 `origin.<b 별칭>`, A 의 space 를
-`origin.origin.<a 별칭>` 으로 본다). 노출 별칭이 fork run 자신의 run 별칭과 같으면 기록을 만들기 전에 `400`
-(`VAL_002`, `details.field: inherit_run_memory`, `reason: alias_conflict`), 별칭 · space id 가 형식 규칙을
-넘으면 `reason: alias_invalid` 다. local 별칭과 같으면 평소처럼 local 이 이긴다.
+space 도 싣는다 (A → B → C: C 는 B 의 space 를 `run:<B>:<b 별칭>`, A 의 space 를 `run:<A>:<a 별칭>` 으로 본다).
+fork run 자신의 space 는 `run::<별칭>` 그대로라 별칭이 같아도 겹치지 않는다. space id 가 형식 규칙을 넘으면 기록을
+만들기 전에 `400` (`VAL_002`, `details.field: inherit_run_memory`, `reason: alias_invalid`) 다.
+
+**#1324 이전에 만든 fork 는 이어받은 space 를 잃는다.** 행은 새 표 (`inherited_run_spaces`) 에 두고 옛 표
+(`inherited_spaces`) 의 행은 옮기지 않으므로, 그런 fork 와 그 fork 를 다시 fork 한 run 은 원본 run 의 space 를 더
+보지 못한다. 기억 자체는 그대로다. 다시 읽으려면 원본 run 을 `inherit_run_memory: true` 로 새로 fork 한다.
 
 `GET /v1/runs/{run_id}` 도 fork 된 run 에는 같은 `forked_from` 을, 그 밖의 run 에는 `null` 을 싣는다.
 
@@ -1320,7 +1324,7 @@ service run 의 checkpoint 는 목록이 보여 주는 것과 같은 iteration �
 
 | 상태 | 코드 | 언제 |
 |---|---|---|
-| `400` | `VAL_002` | 본문 형식이 틀렸거나 모르는 키가 있다. `inherit_run_memory` 를 지킬 수 없다 (`details.reason`: `alias_conflict` — 상속 별칭이 fork run 자신의 run 별칭과 같다, `alias_invalid` — 별칭 · space id 가 형식 규칙을 넘는다). `checkpoint` 가 올바른 식별자가 아니다 (값은 싣지 않는다). `state_patch` 가 객체가 아니다. patch 키가 `_` 로 시작 (예약 채널) 하거나 state schema 밖이다. patch 한 state 가 schema 를 어긴다. service run 을 fork 할 때 그 iteration 의 입력에 patch 를 얹은 값이 현재 state schema 를 어긴다. `iteration` 을 mission run 에 줬거나 0 이상의 정수가 아니다. checkpoint 에 실행할 노드가 남지 않았다 (끝난 checkpoint). patch 값은 응답에 싣지 않고, 기록은 남지 않는다. |
+| `400` | `VAL_002` | 본문 형식이 틀렸거나 모르는 키가 있다. `inherit_run_memory` 를 지킬 수 없다 (`details.reason`: `alias_invalid` — 이어받을 space id 가 형식 규칙을 넘는다). `checkpoint` 가 올바른 식별자가 아니다 (값은 싣지 않는다). `state_patch` 가 객체가 아니다. patch 키가 `_` 로 시작 (예약 채널) 하거나 state schema 밖이다. patch 한 state 가 schema 를 어긴다. service run 을 fork 할 때 그 iteration 의 입력에 patch 를 얹은 값이 현재 state schema 를 어긴다. `iteration` 을 mission run 에 줬거나 0 이상의 정수가 아니다. checkpoint 에 실행할 노드가 남지 않았다 (끝난 checkpoint). patch 값은 응답에 싣지 않고, 기록은 남지 않는다. |
 | `404` | `NF_001` | 모르는 run 이거나, 찾는 iteration 안에서 checkpoint 가 **이 run 의 것이** 아니다 (다른 run 의 id 포함). |
 | `409` | `GRAPH_006` | 새 `run_id` 에 이미 기록이 있다. |
 | `500` | `STOR_001` / `STOR_002` | checkpoint 복사가 실패했다. 복사는 응답 **전에** 일어나므로 `202` 가 아니라 이 응답이 나가고, 새 run 의 기록은 `failed` 로 남는다. |
@@ -1336,9 +1340,9 @@ fork 는 **graph state** 만 되돌리고 그 밖에는 아무것도 되돌리�
 - **외부 효과** — 보낸 메시지, 부수효과가 있는 도구, 쓴 artifact — 도 남는다.
 - **fork run 은 자기만의 빈 run space 로 시작한다.** run scope 메모리는 run id 로 구분되므로
   `inherit_run_memory` 가 없으면 fork 는 원본 run 이 자기 run space 에 넣은 것을 보지 못한다. 있으면 그 space 를
-  `origin.<별칭>` 으로 읽기 전용으로 읽는다 — 원본 space 를 보는 창이지 **분기 시점의 사본이 아니다**: 원본이
+  `run:<원본 run id>:<별칭>` 으로 읽기 전용으로 읽는다 — 원본 space 를 보는 창이지 **분기 시점의 사본이 아니다**: 원본이
   분기 뒤에 쓴 (지금 쓰고 있는) 기억도 보이므로, 다시 도는 노드는 자기가 처음에 남긴 기억을 회상할 수 있다.
-  쓰기와 항목의 `source.run_id` 는 fork run 자신의 것이고, 상속 별칭에 쓰면 `MEM_001` 이다.
+  쓰기와 항목의 `source.run_id` 는 fork run 자신의 것이고, 이어받은 space 에 쓰면 `MEM_001` 이다.
 - **fork 지점 뒤의 노드는 fork run 에서 다시 실행된다.** 그래서 그 외부 효과는 원본 run 의 것 위에 **두 번**
   일어난다. 노드 태스크 id 는 run 마다 달라 에이전트의 멱등 캐시가 둘을 합치지 않는다.
 - 원본 run 은 그대로 남는다 — fork 는 원본을 멈추거나 지우지 않는다.
@@ -1998,8 +2002,10 @@ curl -X POST -H "Authorization: Bearer $AAESTRO_ACCESS_CREDENTIAL" \
 
 거절은 `403` + `ACC_003` 이며 로그와 계측(`aaestro_access_grants_total{op="refuse"}`)에 남는다.
 호출자가 `access_stewards` 에 없을 때, 자기 자신에게 부여할 때, 메모리 권한에 mode 를 빠뜨렸을
-때, 상한이나 `max_ttl_s` 를 넘을 때, 운영자가 회수한 것을 요청할 때 거절한다 — 회수를 되돌리는
-것은 운영자뿐이다. 이 라우트에 닿는 청중의 자격이 없는 호출자 (모르거나 폐기된 신원, enforcer 토큰) 는
+때, 상한이나 `max_ttl_s` 를 넘을 때, 운영자가 회수한 것을 요청할 때 (회수를 되돌리는
+것은 운영자뿐이다), 대상 에이전트가 부를 수 없는 메모리 space 를 적었을 때 거절한다 — 자기 것
+(`local:<에이전트>:…`) · 소속 그룹 (`group:<그룹>:…`) · 전역 (`global:global:…`) 밖의 space 는 부를
+[참조](#메모리-space-참조) 가 없으므로 상한에 적혀 있어도 거절한다. 회수는 어떤 메모리 대상이든 받는다. 이 라우트에 닿는 청중의 자격이 없는 호출자 (모르거나 폐기된 신원, enforcer 토큰) 는
 라우팅 전에 [인증](#인증) 의 `401` 로 거절하고, 없는 에이전트는 `404` 다. 권한
 에이전트가 아닌 호출자는 **본문을 읽기 전에** 거절하므로 무엇을 보내든 `ACC_003` 이고, 거절은
 여전히 로그와 계측에 남는다 — 자원 종류를 적은 본문을 읽지 않으므로 `resource="unknown"` 이다.
@@ -2062,9 +2068,11 @@ curl -X POST -H "Authorization: Bearer $AAESTRO_ACCESS_CREDENTIAL" \
 않으므로 재시도는 다시 묻는다. 권한 에이전트를 멈추면 새 부여만 멈춘다 — 이미 준 부여는 만료까지
 유효하고, 운영자 회수도 그대로 동작한다.
 
-**부여받은 메모리 space 부르기.** 선언하지 않은 space 에는 별칭이 없다. 대신 space id 로 부른다 —
-Memory Service 요청에 `{"space": "global:global:org"}` — Memory Service 는 다른 space 와 똑같이
-판정한다.
+**부여받은 메모리 space 부르기.** 부여는 space id 를 대상으로 하고, 에이전트는 선언한 space 와 같이
+[참조](#메모리-space-참조) 로 부른다 — `global:global:org` 를 부여받았으면 Memory Service 요청에
+`{"space": "global::org"}` 이고, Memory Service 는 다른 space 와 똑같이 판정한다. 소유자는 신원이 정하므로
+자기 · 소속 그룹 · 전역의 space 만 부를 수 있다: 다른 그룹 · 다른 에이전트의 space 부여는
+요청할 때 거절한다 (`ACC_003`).
 
 ### `POST /v1/access/decisions` — 강제 지점
 
@@ -2137,7 +2145,7 @@ run scope 대상 (`run:<run_id>:<alias>`, #608) 은 선언 파일이 아니라 r
 ```
 
 판정을 묻기 전에 이름을 해석해야 하는 강제 지점이 먼저 누가 묻는지 알아낸다 — Memory Service 는
-에이전트의 선언으로 별칭을 space id 로 바꾼다. 모르거나 폐기된 신원은 `200` 에 `"agent": null`, `"deployment_id": null` 이며,
+에이전트의 신원으로 space 참조를 space id 로 바꾼다. 모르거나 폐기된 신원은 `200` 에 `"agent": null`, `"deployment_id": null` 이며,
 거부와 똑같이 캐시할 수 있다.
 
 `deployment_id` 는 그 신원을 발급한 배포이고, `sidecars` 는 그 에이전트의 MCP 서버마다 사이드카 호스트를
@@ -2157,19 +2165,19 @@ plane (레지스트리) 을 먼저 업그레이드하고** 프록시를 그 뒤�
 
 ```json
 {"agent": "planner", "node": true, "spaces": {"scratch": "memorysets/run-scratch@0.2.0"},
- "inherited": {"origin.scratch": {"run_id": "run-0", "alias": "scratch"}}, "version": 42}
+ "inherited": [{"run_id": "run-0", "alias": "scratch"}], "version": 42}
 ```
 
 이 신원이 그 run 의 노드인지와, run 시작 때 남긴 스냅샷 (#608) 의 run scope space 를 답한다 — Memory
 Service 가 이것으로 run space 후보를 만든다 (#609). 권한이 아니다: space 마다 여전히
 `POST /v1/access/decisions` 로 판정하므로 회수된 run space 는 계속 거부된다. 모르는 run · `direct-` run ·
 노드가 아닌 에이전트 · 다른 그래프로 배포된 신원 · 모르거나 폐기된 신원은 모두 `200` 에 `"node": false`
-와 빈 `spaces` (`"inherited": {}` 포함) 이며, 거부와 똑같이 캐시할 수 있다. `run_id` 는 식별자 규칙을 따른다
+와 빈 `spaces` (`"inherited": []` 포함) 이며, 거부와 똑같이 캐시할 수 있다. `run_id` 는 식별자 규칙을 따른다
 (`VAL_002`).
 
-`inherited` 는 `inherit_run_memory` 로 만든 fork run 의 노드에게만 실린다: 노출 별칭 (`origin.<별칭>`) → 원본
-run · 별칭이고, Memory Service 가 이것을 `run:<원본 run>:<별칭>` 으로 후보에 올린다 — 다른 space 처럼 판정하되
-읽기 전용이다 (쓰기 요청도 `ro` 로 묻고, 쓰면 `MEM_001`). 그 밖에는 `{}` 다.
+`inherited` 는 `inherit_run_memory` 로 만든 fork run 의 노드에게만 실린다: 이어받은 space 마다 원본 run 과 별칭
+한 항목이고, Memory Service 가 이것을 `run:<원본 run>:<별칭>` 으로 후보에 올린다 — 다른 space 처럼 판정하되
+읽기 전용이다 (쓰기 요청도 `ro` 로 묻고, 쓰면 `MEM_001`). 그 밖에는 `[]` 다.
 
 ### `GET /v1/access/changes?after=<version>&wait_s=<seconds>` — 강제 지점 또는 에이전트
 
@@ -2339,7 +2347,7 @@ id 는 `404` (`NF_001`). 결말마다 `aaestro_access_asks_total{resource, outco
 
 대기 중인 부여를 승인한다 (#1183, [위](#사용자-에이전트에-주는-부여는-승인을-기다린다) 참조). 본문 없음. `201` 로
 새 허용 기록을 돌려준다 (rule 모양, `decided_by: "operator"`, 요청자 · 사유는 유지, `expires_at` 은 승인
-시각 + 요청 TTL). 승인 시점에 상한 · TTL · 운영자 회수를 다시 검사하며, 실패하면 `ACC_003` 이고 아무것도
+시각 + 요청 TTL). 승인 시점에 상한 · TTL · 운영자 회수 · 메모리 space 를 부를 수 있는지를 다시 검사하며, 실패하면 `ACC_003` 이고 아무것도
 부여하지 않는다 — `aaestro_access_grants_total{op="refuse"}` 에는 세지 않고 WARN `access grant refused`
 (`decided_by: operator`) 만 남긴다. 없는 id 는 `404` (`NF_001`, `details.missing: "rule"`), 대기 뒤 대상 에이전트가 삭제됐으면 역시 `404` (`NF_001`,
 `details.missing: "agent"` 와 `agent`). 살아 있는 대기가 아니면 (닫힘 · 만료 · 대기 기록이 아님 · 경쟁에서
@@ -2369,26 +2377,27 @@ Memory Service 는 환경에 아래 둘이 **모두** 있으면 **레지스트�
 
 - **메모리 토큰을 발급하지 않는다.** 에이전트는 배포가 주입한 신원을 내민다. 레지스트리가 설정된
   control plane 은 그 신원을 `AAESTRO_MEMORY_TOKEN` 으로 넣으며, 정적 토큰으로 되돌아가지 않는다.
-- **모든 요청을 판정한다.** 서비스는 에이전트의 현재 선언으로 별칭을 해석한 뒤 그 space id 에 대해
+- **모든 요청을 판정한다.** 서비스는 에이전트의 신원과 현재 선언으로 [참조](#메모리-space-참조) 를 해석한 뒤 그 space id 에 대해
   `ro`(읽기·검색·latest) 또는 `rw`(append) 를 묻는다. 거부는 기존과 같은 `401` + `MEM_001` 이고
   감사 로그에 남는다.
 - **회수는 떠 있는 에이전트의 다음 요청부터 적용된다.** `rw`→`ro` 강등도 같다 — 읽기는 계속되고
   쓰기는 멈춘다. 아무것도 재시작하지 않는다.
 - **space 를 지정하지 않은 검색은 지금 허용되지 않은 space 를 건너뛴다** — 검색 전체를 실패시키지
-  않는다. `GET /v1/spaces` 는 허용된 space 를 실제로 허용된 mode 와 함께 보여 준다.
+  않는다. `GET /v1/spaces` 는 선언 · 상속 space 중 지금 허용된 것을 실제로 허용된 mode 와 함께 보여 준다.
 - **신원은 Memory Service 재시작을 넘는다.** 신원은 control plane 에 있다.
 - **신원 확인은 요청 본문을 읽기 전에 한다.** 인식되는 신원이 없으면 본문이 무엇이든 모든 라우트가
   같은 `401` + `MEM_001` 로 답한다. 예외로, 레지스트리가 판정하지 못한 신원 (닿지 않고 캐시도 없음) 은 `503` + `ACC_002` 다. 신원 없이 열린 라우트는 `GET /v1/health`(liveness 만) 뿐이고, API
   문서 경로는 열지 않는다. 없는 라우트(`404`)와 메서드(`405`)는 신원보다 먼저 답한다: `405` 는 typed 에러 모양(`VAL_002`), `404` 는 control plane · agentd 와 같이 코드 없는 기본 응답(`{"detail":"Not Found"}`)이다.
 - **요청 본문은 1 MiB 까지다** (`MEMORY_BODY_MAX_BYTES`) — 본문을 받는 모든 라우트가 같고 운영자 라우트도 포함이다. 자격 확인 뒤, 본문을 파싱하기 전에 본다. 넘는 본문은 `413` + `VAL_002` (`connection: close`) 이고 [에러](#에러) 의 방식으로 처리한다. 자격이 없는 호출자는 크기와 무관하게 `401` 이 먼저다. 신원이 확인된 에이전트의 이 거절 (깨진 UTF-8 본문 포함) 은 깨진 본문과 같이 감사 줄 · 메트릭 (`undeclared` · `failed`) 한 줄을 남긴다.
 - **요청 본문의 모르는 키는 거절한다** (`400` + `VAL_002`, 받은 값은 싣지 않는다). `spaces` · `kinds` 같은
-  좁히는 필드의 오타가 조용히 빠져 더 넓게 읽는 일이 없다. **배포 순서:** Memory Service 를 에이전트보다
-  먼저 (또는 같이) 올린다 — 새 agentd 가 보내는 필드를 옛 Memory Service 가 거절한다.
+  좁히는 필드의 오타가 조용히 빠져 더 넓게 읽는 일이 없다. **배포 순서:** 새 agentd 가 보내는 필드를 옛
+  Memory Service 가 거절할 수 있으므로 에이전트를 Memory Service 보다 먼저 올리지 않는다. 스코프 붙인 참조로의 업그레이드
+  (#1324) 는 단계적으로 할 수 없다 — [아래](#스코프-붙인-참조로-업그레이드-1324) 참조.
 - **`content` 와 검색 `query` 의 NUL 문자는 거절한다** (`400` + `VAL_002`, 받은 값은 싣지 않는다. 검색 `query` 의 거절은 space 판정 뒤에 오므로 판정에서 거부된 요청은 `MEM_001` 그대로) — PostgreSQL text 는 NUL 을 담지 못해, 거절하지 않으면 같은 입력이 SQLite 에서는 저장되고 PostgreSQL 에서는 저장 장애가 된다. 태그 · 출처 id · `supersedes` 는 출력 불가 문자라 이미 거절된다.
 - **레지스트리에 닿지 않는 동안** 이미 캐시된 판정은 계속 동작하고, 아직 판정하지 않은 것은
   거부된다. 캐시된 판정도 `valid_until` 이 지나면 버린다. 이 거부는 `MEM_001` 이 아니라 `503` + `ACC_002`
   (`network`, retryable) 다 (#1319) — 레지스트리가 판정하지 못한 신원 · space, 그리고 요청의 run 을 조회하지
-  못했을 때 해석되지 않는 별칭이 그렇다. 별칭을 지정한 검색에 확정된 거부가 섞이면 `MEM_001` 이다. 지정하지 않은
+  못했을 때 해석되지 않는 `run:` 참조가 그렇다. 참조를 지정한 검색에 확정된 거부가 섞이면 `MEM_001` 이다. 지정하지 않은
   검색과 `GET /v1/spaces` 는 허용된 space 로 답하고, 허용된 것이 없고 판정하지 못한 것이 있을 때만 `ACC_002` 다.
   `source.run_id` 를 실은 append 는 요청의 run 을 조회하지 못했으면 `VAL_002` 가 아니라 `ACC_002` 이고, 싣지 않은 append 는 run 없이 저장된다. 판정하지 못한 space 의 감사 줄은
   `denied` 이고 `decision_source` 가 `unreachable` 이다. run 조회 때문에 닫힌 미지정 검색은 `undeclared` 로 그런 줄을 남긴다. auto-recall 은 `ACC_002` 를 회상 실패로 다루고 (태스크는
@@ -2416,8 +2425,8 @@ Memory Service 는 환경에 아래 둘이 **모두** 있으면 **레지스트�
   감싼다. A2A 로 받은 태스크 (`task.caller` 있음) 의 run id 는 peer 가 고른 값이다: 레지스트리 모드의
   피호출자는 실행 전에 호출자가 그 run 의 노드인지 레지스트리에 묻고 (`POST /v1/access/a2a/runs`), 참일
   때만 `task.caller_in_run` 을 켜 `memory_run_id` 가 그 run 이 된다 (#765). 아니면 `TaskMemory` 의 읽기 ·
-  쓰기, `memory_search` 도구, auto-recall 모두 run 을 싣지 않는다 (run space 는 검색되지 않고, run space
-  별칭을 지정하면 `MEM_001`). 토큰 모드는 묻지 않으므로 늘 run 없이 간다. 확인되지 않은 run 은 체인을 따라
+  쓰기, `memory_search` 도구, auto-recall 모두 run 을 싣지 않는다 (run space 는 검색되지 않고, `run:`
+  참조를 지정하면 `MEM_001`). 토큰 모드는 묻지 않으므로 늘 run 없이 간다. 확인되지 않은 run 은 체인을 따라
   닫힌 채 간다: 그런 태스크가 다시 위임하면 (`ask_peer`) 본문에 `"run_unconfirmed": true` 가 실리고, 다음
   피호출자는 위임한 에이전트를 확인할 수 있더라도 묻지도 싣지도 않는다 (A→B→C 에서 B · C 만 노드인 경우).
   표식은 좁히기만 하므로 피호출자가 본문에서 읽는다 — 긍정 주장은 읽지 않는다. `run_id` 자체는 로그 · trace
@@ -2443,6 +2452,51 @@ Memory Service 는 그 space 를 조용히 뺀 채 뜨지 않고 기동에서 �
 **양쪽을 함께 켠다.** `access_store` 를 켠 control plane 은 신원을 메모리 토큰으로 넣는데, 토큰 모드로
 남은 Memory Service 는 그 신원을 몰라 모든 에이전트를 거부한다. 반대로 레지스트리 모드 Memory Service
 와 레지스트리 없는 control plane 도 신원을 발급하는 곳이 없어 모든 에이전트를 거부한다.
+
+#### 메모리 space 참조
+
+space 를 지목하는 모든 자리 — `/v1/append` · `/v1/read` · `/v1/latest`, `/v1/search` 의 `spaces`,
+`SkillContext.memory`, `TaskMemory`, `memory_search` 도구 — 는 한 형식만 받는다: `<스코프>:<소유자>:<별칭>`.
+자기 것은 소유자를 비운다 (#1324). 별칭은 선언의 `as` 이름이다.
+
+| 참조 | space |
+|---|---|
+| `local::longterm` | 에이전트 자신의 것 |
+| `group::knowledge` | 소속 그룹의 것 |
+| `global::org` | 전역의 것 |
+| `run::scratch` | 요청의 run (`X-Aaestro-Run`) 의 것 |
+| `run:<원본 run id>:scratch` | fork 가 이어받은 원본 run 의 것, 읽기 전용 |
+
+- 참조는 다른 스코프의 space 에 닿지 않는다: 그 스코프에 그 space 가 없으면, 다른 스코프가 같은 별칭을 써도
+  `MEM_001` 이다. 요청의 run 을 조회하지 못하는 동안 `run:` 참조는 `ACC_002` 다.
+- 맨 별칭 · 모르는 스코프 · 빈 별칭 · `run` 이 아닌 스코프의 소유자는 `400` + `VAL_002` 다. message 가 형식을 알려 주고
+  `details.field` 가 필드를 가리키며 값은 싣지 않는다. 자기 run id 를 적으면 (`run:<자기 run id>:scratch`) `MEM_001` 이다.
+- `spaces` 를 생략한 검색은 **선언한 space 와 이어받은 space** 중 지금 읽을 수 있는 것을 본다. 선언 없이 부여받은
+  space 는 참조를 적어야 검색된다. 빈 목록이나 목록이 아닌 값은 `VAL_002` 이고, 같은 참조를 두 번 적으면 한 번만
+  검색한다.
+- `GET /v1/spaces` 는 `[{"space": "local::longterm", "scope": "local", "mode": "rw"}, …]` 로 답하고 이어받은 space 도
+  싣는다. 검색 결과, 회상 기억의 출처 표시 (`[memory:local::longterm 2026-08-01]`), 감사 로그의 `memory_space` 도 같은
+  형식이다. 저장된 항목 자신의 `space`, 권한 대상, 메트릭 라벨, 운영자 라우트는 space id 를 쓴다.
+- `GET /v1/spaces?modes=false` 는 `mode` 를 빼고 레지스트리에 읽기 판정만 묻는다. agentd 가 이것을 쓰므로 쓸 수 없는
+  space 의 쓰기 거부가 태스크마다 남지 않는다.
+- 목록 (`GET /v1/spaces`, `memory_search` 설명) 은 선언한 space 와 이어받은 space 만 싣는다. 선언 없이
+  [부여받은](#post-v1accessgrants--권한-에이전트) space 는 부를 수 있지만 목록에 나오지 않는다.
+- agentd 는 태스크가 부를 수 있는 참조를 `memory_search` 설명에 싣는다 — 태스크마다 `GET /v1/spaces` 를 한 번 묻는다.
+  실패하거나 5초를 넘으면 경고를 남기고 목록 없는 설명으로 간다.
+
+##### 스코프 붙인 참조로 업그레이드 (#1324)
+
+control plane · Memory Service · 에이전트 이미지를 **함께** 전환한다: 옛 것을 모두 멈춘 뒤 새 것을 띄운다. 재시작한
+control plane 은 떠 있는 에이전트 컨테이너를 그대로 넘겨받으므로 에이전트도 다시 배포한다. 단계적으로 올리면 두 곳이 깨진다:
+
+- 옛 에이전트 · skill · 커스텀 실행기는 맨 별칭을 보내고, 새 Memory Service 는 그것을 거절한다 (`VAL_002`). 옛 Memory
+  Service 는 새 참조를 모른다.
+- run 에 대한 control plane 의 답 모양이 바뀌었다 (`inherited` 가 목록이다). 둘 중 하나만 올리면 Memory Service 는 그런
+  답을 모두 — 이어받은 것이 없는 run 도 — 형식이 틀린 것으로 읽고 run 을 판정하지 못한 것으로 다룬다: `run:` 참조는
+  `ACC_002` 이고 run space 는 검색에서 빠진다.
+
+전환 전에 skill 과 커스텀 실행기의 space 이름을 참조로 고치고 (`longterm` → `local::longterm`, `scratch` →
+`run::scratch`) 커스텀 이미지는 새 base 로 다시 굽는다.
 
 ### 메모리 항목의 운영자 조작
 

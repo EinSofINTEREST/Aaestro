@@ -368,7 +368,7 @@ def test_sqlite_database_from_before_sessions_reads_an_empty_session_id(tmp_path
 
 
 def inherited_row(run_id: str = "run-1", alias: str = "scratch") -> InheritedSpace:
-    return InheritedSpace(run_id, f"origin.{alias}", "run-src", alias, f"run:run-src:{alias}")
+    return InheritedSpace(run_id, "run-src", alias, f"run:run-src:{alias}")
 
 
 def test_create_stores_the_record_with_its_inherited_rows(store):
@@ -407,7 +407,7 @@ def test_a_read_only_store_over_a_database_without_the_table_inherits_nothing(tm
     path = tmp_path / "runs.db"
     SqliteRunStore(path=path).close()
     with sqlite3.connect(path) as old:
-        old.execute("DROP TABLE inherited_spaces")
+        old.execute("DROP TABLE inherited_run_spaces")
 
     store = SqliteRunStore(path=path, read_only=True)
     try:
@@ -420,7 +420,7 @@ def test_a_read_only_store_over_a_database_without_the_table_inherits_nothing(tm
 @pytest.mark.parametrize(
     ("read", "column"),
     [
-        *[("inherited", c) for c in ("alias", "origin_run", "origin_alias", "space_id")],
+        *[("inherited", c) for c in ("origin_run", "origin_alias", "space_id")],
         # inheritors 는 run_id 만 읽는다
         ("inheritors", "run_id"),
     ],
@@ -430,7 +430,7 @@ def test_a_malformed_inherited_row_reads_as_permanent_stor_003(tmp_path, read, c
     try:
         store.create(record(), inherited=[inherited_row()])
         store._conn.execute(  # noqa: SLF001
-            f"UPDATE inherited_spaces SET {column} = ?",  # noqa: S608
+            f"UPDATE inherited_run_spaces SET {column} = ?",  # noqa: S608
             (b"x",),
         )
 
@@ -449,7 +449,7 @@ def test_a_malformed_inherited_row_reads_as_permanent_stor_003(tmp_path, read, c
 def test_a_failed_inherited_row_insert_rolls_back_the_record(tmp_path):
     store = SqliteRunStore(path=tmp_path / "runs.db")
     try:
-        # 같은 (run, alias) 두 행 — 두 번째 INSERT 가 기본 키로 실패한다
+        # 같은 (run, space id) 두 행 — 두 번째 INSERT 가 기본 키로 실패한다
         with pytest.raises(AaestroError) as caught:
             store.create(record(), inherited=[inherited_row(), inherited_row()])
 
@@ -910,7 +910,7 @@ def test_sqlite_methods_on_a_broken_schema_raise_permanent_stor_003(tmp_path):
 
     path = tmp_path / "runs.db"
     store = SqliteRunStore(path=path)
-    drop_tables(path, ("runs", "inherited_spaces"))
+    drop_tables(path, ("runs", "inherited_run_spaces"))
     try:
         check_broken_is_permanent(store, _RUN_STORE_CALLS)
     finally:

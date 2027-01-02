@@ -580,7 +580,7 @@ def test_isolated_agents_have_no_way_out_but_the_proxy(plane):
 
     # --- Memory Service 와 A2A peer 호출은 격리 뒤에도 동작한다
     longterm = f"local:{RESEARCHER}:longterm"
-    assert run_in(researcher, MEMORY_CALL, "append", "longterm", longterm) == "200"
+    assert run_in(researcher, MEMORY_CALL, "append", "local::longterm", longterm) == "200"
     until(lambda: run_in(researcher, PEER_CALL, "iso") == "OK", what="A2A peer call", timeout_s=60)
 
     # --- 재부착: control plane 을 다시 띄워도 격리된 에이전트에 다시 붙어 부른다

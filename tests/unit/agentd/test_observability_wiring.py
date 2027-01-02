@@ -162,6 +162,7 @@ async def test_the_assembly_fills_every_declared_collaborator(monkeypatch, tmp_p
     assert services.telemetry is not None, "telemetry 미배선 — 집계가 조용히 멈춘다"
     assert services.artifacts is not None, "artifacts 미배선 — 산출물 참조 전달이 죽는다"
     assert services.recall is not None, "recall 미배선 — memoryset 의 회상 선언이 무동작이다"
+    assert services.memory_spaces is not None, "memory_spaces 미배선 — 이어받은 space 를 모른다"
     assert callable(services.output_keys), "output_keys 미배선 — output 계약이 사라진다"
 
 

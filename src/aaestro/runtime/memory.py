@@ -4,9 +4,8 @@
 ``MemoryAccess`` 어댑터를 만든다.
 
 토큰은 **runtime 이 발급한다** — 에이전트 컨테이너에 저장소 자격증명을 주지
-않기 위해서다 (09 Access Enforcement). 별칭 해석은 토큰이 담당하므로
-어댑터는 그것을 다시 구현하지 않는다 — 순서는 ``SCOPE_PRECEDENCE``
-(local > run > group > global) 가 정본이다.
+않기 위해서다 (09 Access Enforcement). 참조 (``<스코프>:<소유자>:<별칭>``) 의 검증과
+해석은 서비스와 토큰이 담당하므로 어댑터는 그것을 다시 구현하지 않는다.
 """
 
 from __future__ import annotations
@@ -17,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.memory.entry import draft_from, search_filter_from
 from aaestro.memory.recall import AutoRecall, render_context
+from aaestro.memory.service import SPACES_PROBLEM
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -77,7 +77,8 @@ class ServiceMemoryAccess:
             raise
         requested: Sequence[str] | None = kwargs.get("spaces")
         if requested is not None and (
-            not isinstance(requested, (list, tuple))
+            not requested
+            or not isinstance(requested, (list, tuple))
             or not all(isinstance(a, str) for a in requested)
         ):
             # 받은 값은 싣지 않는다 — 형태가 틀린 인자도 본문 검증 거절과 같은 기록
@@ -85,16 +86,16 @@ class ServiceMemoryAccess:
             raise AaestroError(
                 category=ErrorCategory.VALIDATION,
                 code=ErrorCode.VAL_002,
-                message="memory search spaces must be a list of strings",
+                message=SPACES_PROBLEM,
                 agent=self.token.agent,
                 details={"field": "spaces"},
             )
         if requested is None:
-            requested = [space.alias for space in self.token.spaces]
-        # 같은 별칭을 두 번 넘겨도 한 번만 본다 — 중복 검색은 비용만 늘린다
+            requested = [space.ref for space in self.token.spaces]
+        # 같은 참조를 두 번 넘겨도 한 번만 본다 — 중복 검색은 비용만 늘린다
         requested = list(dict.fromkeys(requested))
 
-        # 별칭 해석이 곧 경계 검사다 — 선언되지 않은 별칭은 여기서 MEM_001 (감사 줄 포함)
+        # 참조 해석이 곧 경계 검사다 — 선언되지 않은 참조는 여기서 MEM_001 (감사 줄 포함)
         resolved = self.service.searchable(self.token, requested)
         try:
             found = list(
@@ -110,7 +111,7 @@ class ServiceMemoryAccess:
             self.service.record_search(self.token, requested, status="failed")
             raise
         self.service.record_search(self.token, requested)
-        return found
+        return self.token.named(found)
 
     async def recall_for_task(
         self, query: str, *, policy: RecallSpec, run_id: str | None = None
@@ -135,23 +136,21 @@ class ServiceMemoryAccess:
             # 정책이 껐는데 검색하면 아무 것도 쓰지 않을 데이터를 읽는다
             return ""
 
-        # 같은 별칭이 여러 스코프에 있을 수 있다 — dedup 하지 않으면 중복 읽기와
-        # 중복 히트로 예산이 낭비된다 (해석은 토큰이 하므로 결과는 같다)
-        aliases = list(dict.fromkeys(space.alias for space in self.token.spaces))
-        if not aliases:
+        refs = [space.ref for space in self.token.spaces]
+        if not refs:
             # space 가 없어도 회상 시도는 감사에 한 줄 남긴다 (#1048)
-            self.service.record_search(self.token, aliases, op="recall")
+            self.service.record_search(self.token, refs, op="recall")
             return ""
 
         auto = AutoRecall(recall=self.recall, policy=policy)
-        resolved = self.service.searchable(self.token, aliases, op="recall")
+        resolved = self.service.searchable(self.token, refs, op="recall")
         try:
             selected = auto.for_task(query, spaces=resolved)
         except AaestroError:
-            self.service.record_search(self.token, aliases, op="recall", status="failed")
+            self.service.record_search(self.token, refs, op="recall", status="failed")
             raise
-        self.service.record_search(self.token, aliases, op="recall")
-        return render_context(selected)
+        self.service.record_search(self.token, refs, op="recall")
+        return render_context(self.token.named(selected))
 
     async def append(self, space: str, **kwargs: Any) -> MemoryEntry:
         """Append one entry to a writable space — the service issues the id and provenance.

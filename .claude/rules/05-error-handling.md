@@ -307,7 +307,7 @@ ACC_001: 권한 판정 거부 — 이그레스 목적지·원격 MCP 도구·모
 ACC_002: 권한 판정 불가 — 레지스트리 도달 불가 + 캐시 없음 → 거부 (category: network, retryable, HTTP 503).
          Memory Service 의 신원 · space 판정 불가도 이 코드다 (#1319, 09 Access Enforcement 5)
 ACC_003: 부여 거절 — 확장 상한 초과, 권한 에이전트의 자기 부여·자기 상한 변경, 작업 에이전트의
-         부여 API 호출 (category: forbidden, HTTP 403)
+         부여 API 호출, 대상 에이전트가 참조로 부를 수 없는 memory space 부여 (#1324) (category: forbidden, HTTP 403)
 ACC_004: 보류 (pending ask, #1072) 나 승인을 기다리는 부여 (#1183) 의 승인이 결정할 수 있는 상태가 아님 —
          이미 결정됨 · 마감이 지나 만료됨 · 동시 결정에서 짐 (category: forbidden, 상태 충돌 HTTP 409)
 
@@ -477,7 +477,7 @@ log.info(f"task {task_id} done in {elapsed}ms")
 | `skillset`      | str    | 스킬셋 ref |
 | `promptset`     | str    | 프롬프트셋 ref |
 | `module_ref`    | str    | 모듈 참조 문자열 (`type/name@version`) |
-| `memory_space`  | str    | 메모리 space 별칭/이름 |
+| `memory_space`  | str    | 메모리 space 참조 (`<스코프>:<소유자>:<별칭>`, 09 Space References) — 모르면 `undeclared` |
 | `model`         | str    | 모델 이름 |
 | `provider`      | str    | 모델 provider |
 | `container_id`  | str    | Docker 컨테이너 id (short) |

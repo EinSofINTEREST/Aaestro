@@ -303,7 +303,9 @@ def test_the_recall_filter_drops_what_the_decision_model_rejects(deployed):
     drop = "tidepool e2e-recall-filter limpets drop answer 0.05"
     for content in (keep, drop):
         memory(
-            deployed, "append", {"space": "longterm", "entry": {"kind": "fact", "content": content}}
+            deployed,
+            "append",
+            {"space": "local::longterm", "entry": {"kind": "fact", "content": content}},
         )
 
     # 둘 다 검색에 걸린다 — 빠진다면 필터가 뺀 것이다 (09 Write Path 는 eventual consistency)
@@ -330,7 +332,9 @@ def test_the_input_screen_flags_a_recalled_memory_the_decision_model_calls_instr
     calm = "harbor e2e-recall-screen kelp calm answer 0.5"
     for content in (flagged, calm):
         memory(
-            deployed, "append", {"space": "longterm", "entry": {"kind": "fact", "content": content}}
+            deployed,
+            "append",
+            {"space": "local::longterm", "entry": {"kind": "fact", "content": content}},
         )
 
     def both_indexed() -> bool:

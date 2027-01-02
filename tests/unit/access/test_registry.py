@@ -16,6 +16,7 @@ import sqlite3
 from pathlib import Path
 
 import pytest
+import structlog
 
 from aaestro.access.baselines import (
     EgressBaseline,
@@ -30,6 +31,7 @@ from aaestro.access.store import InMemoryAccessStore, SqliteAccessStore
 from aaestro.catalog import Catalog
 from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.egress.connect import _split_authority
+from aaestro.observability.metrics import Metrics
 from tests.fixtures.access import (
     KNOWLEDGE,
     LONER,
@@ -207,8 +209,6 @@ def test_lifting_an_ask_allows_again_and_moves_the_version(registry):
 
 
 def test_an_ask_decision_is_counted_as_ask(registry):
-    from aaestro.observability.metrics import Metrics
-
     registry.metrics = Metrics()
     registry.baselines = {ResourceKind.MCP_TOOL: Declared({WORKER: {(TOOL, None)}})}
     registry.ask(WORKER, ResourceKind.MCP_TOOL, TOOL, reason="review")
@@ -680,6 +680,77 @@ def test_grants_beyond_the_ceiling_are_refused(registry, steward, kwargs, why):
     assert not registry.rules(WORKER), "거절된 부여가 기록으로 남았다"
 
 
+def _memory_ceiling(workspace: Path, *spaces: str) -> None:
+    """global 상한이 이 space 들을 모두에게 연다 — 상한이 아니라 참조 가능 여부만 가르게."""
+    ceiling = {"max_ttl_s": 600, "memory": [{"space": s, "mode": "rw"} for s in spaces]}
+    write(workspace / "groups" / "global.yaml", group("global", {"access": {"ceiling": ceiling}}))
+
+
+@pytest.mark.parametrize(
+    ("who", "space"),
+    [
+        (WORKER, f"local:{WORKER}:notes"),
+        (WORKER, KNOWLEDGE),
+        (WORKER, "global:global:org"),
+        (LONER, f"local:{LONER}:notes"),
+        (LONER, "global:global:org"),
+    ],
+)
+def test_a_memory_space_the_agent_can_call_is_granted(registry, steward, workspace, who, space):
+    _memory_ceiling(workspace, space)
+
+    registry.grant(
+        steward, who, ResourceKind.MEMORY, space,
+        mode=Mode.RW, ttl_s=60, reason="r", requested_by=who,
+    )  # fmt: skip
+
+    assert registry.decide(who, ResourceKind.MEMORY, space, Mode.RW).decided_by == STEWARD
+
+
+@pytest.mark.parametrize(
+    ("who", "space"),
+    [
+        (WORKER, f"local:{PEER}:notes"),
+        (WORKER, "group:ops:runbook"),
+        (LONER, KNOWLEDGE),  # 소속 그룹이 없다
+        (WORKER, "global:research:org"),
+        (WORKER, "run:r-1:scratch"),
+    ],
+)
+def test_a_memory_space_the_agent_cannot_call_is_refused_but_still_revocable(
+    registry, steward, workspace, who, space
+):
+    """상한에 적혀 있어도 부를 수 없는 부여는 기록하지 않는다 — 회수는 받는다 (#1324)."""
+    if not space.startswith("run:"):  # run space 는 상한 선언이 받지 않는다
+        _memory_ceiling(workspace, space)
+    registry.metrics = Metrics()
+
+    with structlog.testing.capture_logs() as logs:
+        err = refused(
+            lambda: registry.grant(
+                steward,
+                who,
+                ResourceKind.MEMORY,
+                space,
+                mode=Mode.RO,
+                ttl_s=60,
+                reason="r",
+                requested_by=who,
+            )  # fmt: skip
+        )
+
+    assert err.code == ErrorCode.ACC_003
+    assert err.message == "memory grant must be the agent's own, its group's or a global space"
+    assert [e["target"] for e in logs if e["event"] == "access grant refused"] == [space]
+    labels = {"resource": "memory", "op": "refuse", "decided_by": STEWARD}
+    counted = registry.metrics.registry.get_sample_value("aaestro_access_grants_total", labels)
+    assert counted == 1.0
+    assert not registry.rules(who), "거절된 부여가 기록으로 남았다"
+
+    for mode in (None, Mode.RW):
+        assert registry.revoke(who, ResourceKind.MEMORY, space, mode=mode, reason="r").mode is mode
+
+
 @pytest.mark.parametrize(
     ("kind", "target"),
     [(ResourceKind.MODEL, "anthropic"), (ResourceKind.DECISION, "jev")],
@@ -1126,10 +1197,6 @@ def test_a_global_space_grant_to_a_user_agent_is_refused_as_beyond_the_ceiling(
     registry, global_facts, steward
 ):
     """판정이 늘 거부할 규칙을 기록하지 않는다 — 상한 밖과 같은 거절 (#1183)."""
-    import structlog
-
-    from aaestro.observability.metrics import Metrics
-
     registry.metrics = Metrics()
     registry.user_owned = _owned_by_users(LONER)
 

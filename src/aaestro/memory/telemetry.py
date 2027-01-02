@@ -22,7 +22,7 @@ STATUS_FAILED: Final = "failed"
 UNDECLARED_SPACE_LABEL: Final = "undeclared"
 """space 로 해석되지 않은 접근의 메트릭 ``space`` 라벨.
 
-호출자가 고른 별칭을 라벨로 쓰면 시계열 수를 호출자가 정한다 — 해석되지 않은 것은 한 값으로 센다."""
+호출자가 고른 참조를 라벨로 쓰면 시계열 수를 호출자가 정한다 — 해석되지 않은 것은 한 값으로 센다."""
 
 
 # 별칭은 마지막 조각이다 — run id 는 ``:`` 를 품을 수 있다.

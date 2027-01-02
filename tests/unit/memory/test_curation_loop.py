@@ -256,7 +256,9 @@ async def test_purge_also_drops_the_entry_from_the_index():
     indexer = IndexRegistry(embedder=HashEmbedder())
     app, access, _ = _app(store, indexer)
     worker = app.state.memory_worker
-    stored = await access.append("longterm", kind=MemoryKind.OBSERVATION, content="stale fact")
+    stored = await access.append(
+        "local::longterm", kind=MemoryKind.OBSERVATION, content="stale fact"
+    )
     await on_worker(worker, indexer.drain)
     assert stored.entry_id in indexer.indexes[SPACE_LOCAL].entry_ids
     _deactivate(store, stored.entry_id, by=f"{DECIDED_BY_PREFIX}{REF}", at=NOW - timedelta(days=9))
@@ -339,7 +341,9 @@ async def test_routes_answer_while_a_pass_waits_on_the_decision_model():
         await asyncio.wait_for(held.entered.wait(), WAIT_S)
 
         assert (await access.client.get("/v1/health")).status_code == 200
-        stored = await access.append("longterm", kind=MemoryKind.FACT, content="written mid pass")
+        stored = await access.append(
+            "local::longterm", kind=MemoryKind.FACT, content="written mid pass"
+        )
         await on_worker(worker, indexer.drain)
         found = await access.search("written mid pass")
 

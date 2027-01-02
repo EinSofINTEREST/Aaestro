@@ -60,6 +60,6 @@ def test_render_context_defangs_notation_with_format_chars():
             source=MemorySource(agent="writer"),
         ),
         score=0.9,
-        space="longterm",
+        space="local::longterm",
     )
     _assert_defanged(render_context([scored]))

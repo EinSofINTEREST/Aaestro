@@ -93,9 +93,12 @@ def _hit(content: str, score: float) -> dict:
     from aaestro.memory.entry import MemoryEntry, MemoryKind, MemorySource
 
     entry = MemoryEntry(
-        space="longterm", kind=MemoryKind.FACT, content=content, source=MemorySource(agent="a")
+        space="local::longterm",
+        kind=MemoryKind.FACT,
+        content=content,
+        source=MemorySource(agent="a"),
     )
-    return {"entry": entry.model_dump(mode="json"), "score": score, "space": "longterm"}
+    return {"entry": entry.model_dump(mode="json"), "score": score, "space": "local::longterm"}
 
 
 HITS = [_hit("above one", 0.9), _hit("below", 0.1), _hit("above two", 0.8)]

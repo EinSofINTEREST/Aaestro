@@ -68,11 +68,11 @@ def test_an_agent_sees_exactly_its_declared_spaces(deployment):
     with TestClient(deployment.app) as client:
         spaces = client.get("/v1/spaces", headers={"Authorization": f"Bearer {token}"}).json()
 
-    scopes = {entry["alias"]: entry["scope"] for entry in spaces}
+    scopes = {entry["space"]: entry["scope"] for entry in spaces}
     # manifest 의 local, 소속 그룹의 group, groups/global.yaml 의 global
-    assert scopes["longterm"] == "local"
-    assert scopes["knowledge"] == "group"
-    assert scopes["org"] == "global"
+    assert scopes["local::longterm"] == "local"
+    assert scopes["group::knowledge"] == "group"
+    assert scopes["global::org"] == "global"
 
 
 def test_a_non_member_does_not_see_the_group_space(deployment):
@@ -82,14 +82,14 @@ def test_a_non_member_does_not_see_the_group_space(deployment):
     with TestClient(deployment.app) as client:
         spaces = client.get("/v1/spaces", headers={"Authorization": f"Bearer {token}"}).json()
 
-    assert "knowledge" not in {entry["alias"] for entry in spaces}
+    assert "group::knowledge" not in {entry["space"] for entry in spaces}
 
 
 def test_a_global_space_rejects_a_write_from_a_non_writer(deployment):
     """`writers` 미지정이면 전 에이전트 read-only — 전사 지식은 아무나 쓰면 오염된다."""
     token = deployment.tokens[RESEARCHER]
     payload = {
-        "space": "org",
+        "space": "global::org",
         "entry": {"kind": "fact", "content": "오염 시도"},
     }
 
@@ -184,7 +184,7 @@ async def test_a_restarted_service_finds_what_was_stored_before(tmp_path, token_
         stored = await client.post(
             "/v1/append",
             headers=_as_researcher(first),
-            json={"space": "longterm", "entry": fact.model_dump(mode="json")},
+            json={"space": "local::longterm", "entry": fact.model_dump(mode="json")},
         )
         assert stored.status_code == 200, stored.text
 
@@ -195,7 +195,7 @@ async def test_a_restarted_service_finds_what_was_stored_before(tmp_path, token_
         response = await client.post(
             "/v1/search",
             headers=_as_researcher(restarted),
-            json={"query": "sidecar 이미지 태그", "spaces": ["longterm"]},
+            json={"query": "sidecar 이미지 태그", "spaces": ["local::longterm"]},
         )
 
     assert [hit["entry"]["content"] for hit in response.json()] == [fact.content]

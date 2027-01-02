@@ -62,7 +62,11 @@ async def test_a_skill_appends_to_its_runs_space_and_local_space_with_the_tasks_
         # agentd 의 클라이언트는 run 을 쥐지 않는다 — 태스크가 싣는다
         shared = stack.agent(PLANNER, run_id=None).access
         model = FakeModel(
-            [remember_call("scratch", "c0"), remember_call("longterm", "c1"), text("done")]
+            [
+                remember_call("run::scratch", "c0"),
+                remember_call("local::longterm", "c1"),
+                text("done"),
+            ]
         )
         stored: list = []
 
@@ -93,7 +97,7 @@ async def test_a_custom_executor_appends_through_its_agent_context_with_the_task
 
         executor = await agentd_main.build_executor(manifest, memory=shared)
         stored = await executor.execute(
-            make_task(run_id=run, input={"spaces": ["scratch", "longterm"]})
+            make_task(run_id=run, input={"spaces": ["run::scratch", "local::longterm"]})
         )
 
         assert executor.ctx.agent == PLANNER
@@ -163,7 +167,7 @@ async def test_task_memory_refuses_a_caller_chosen_run():
     memory = TaskMemory(access, "run-1")
 
     for call in (
-        memory.append("scratch", kind="fact", content="x", run_id="run-2"),
+        memory.append("run::scratch", kind="fact", content="x", run_id="run-2"),
         memory.search("x", run_id="run-2"),
     ):
         with pytest.raises(AaestroError) as exc_info:
@@ -226,7 +230,7 @@ async def test_concurrent_tasks_sharing_one_registry_each_append_with_their_own_
         *(
             registry.call(
                 "remember",
-                {"space": "scratch"},
+                {"space": "run::scratch"},
                 SkillContext(agent=PLANNER, task_id=t, run_id=r, memory_run_id=r),
             )
             for t, r in (("task-a", "run-a"), ("task-b", "run-b"))
@@ -243,7 +247,7 @@ async def test_a_skills_search_sees_its_tasks_run_space():
     async with watched() as stack:
         run = stack.start()
         await stack.settled()
-        await stack.agent(PLANNER, run_id=run).append("scratch", **fact("run 안의 관찰 하나"))
+        await stack.agent(PLANNER, run_id=run).append("run::scratch", **fact("run 안의 관찰 하나"))
         indexed(stack)
         found: list = []
 
@@ -255,7 +259,7 @@ async def test_a_skills_search_sees_its_tasks_run_space():
         shared = stack.agent(PLANNER, run_id=None).access
         executor = Executor(
             agent=PLANNER,
-            model=FakeModel([remember_call("scratch", "c0"), text("done")]),
+            model=FakeModel([remember_call("run::scratch", "c0"), text("done")]),
             tools=AgentToolRegistry(
                 agent=PLANNER,
                 skillsets=[Skillset(LoadedSkill(REMEMBER, recall))],
@@ -268,7 +272,7 @@ async def test_a_skills_search_sees_its_tasks_run_space():
 
         assert result.status.value == "completed"
         assert any(
-            hit.space == f"run:{run}:scratch" and hit.entry.content == "run 안의 관찰 하나"
+            hit.entry.space == f"run:{run}:scratch" and hit.entry.content == "run 안의 관찰 하나"
             for hit in found
         ), found
 
@@ -290,7 +294,11 @@ async def test_an_a2a_tasks_skill_writes_without_the_run_the_peer_chose():
 
         shared = stack.agent(PLANNER, run_id=None).access
         model = FakeModel(
-            [remember_call("longterm", "c0"), remember_call("scratch", "c1"), text("done")]
+            [
+                remember_call("local::longterm", "c0"),
+                remember_call("run::scratch", "c1"),
+                text("done"),
+            ]
         )
         executor = Executor(
             agent=PLANNER,
@@ -306,10 +314,10 @@ async def test_an_a2a_tasks_skill_writes_without_the_run_the_peer_chose():
         result = await executor.execute(make_task(run_id=run, caller=RESEARCHER))
 
         assert result.status.value == "completed"
-        local = outcomes["longterm"]
+        local = outcomes["local::longterm"]
         assert local.space == f"local:{PLANNER}:longterm"
         assert local.source.run_id is None
-        refused = outcomes["scratch"]
+        refused = outcomes["run::scratch"]
         assert isinstance(refused, AaestroError), refused
         assert refused.code == ErrorCode.MEM_001
 
@@ -333,7 +341,7 @@ async def test_a_skill_and_memory_search_carry_the_run_only_when_it_is_trusted(
 
     model = FakeModel(
         [
-            remember_call("scratch", "c0"),
+            remember_call("run::scratch", "c0"),
             ModelResponse(
                 tool_calls=(ToolCall(id="c1", name="memory_search", arguments={"query": "x"}),)
             ),
@@ -373,7 +381,7 @@ async def test_an_unbound_task_memory_reads_and_writes_without_the_run():
     memory = TaskMemory(access, "run-1", binds_run=False)
 
     await memory.search("x")
-    await memory.append("scratch", kind="fact", content="x")
+    await memory.append("run::scratch", kind="fact", content="x")
 
     assert [call["run_id"] for call in access.calls] == [None, None]
 
@@ -386,11 +394,11 @@ async def test_a_custom_executor_writes_an_a2a_task_without_the_peers_run():
         executor = await agentd_main.build_executor(custom_manifest("MemoryWriter"), memory=shared)
 
         [local] = await executor.execute(
-            make_task(run_id=run, caller=RESEARCHER, input={"spaces": ["longterm"]})
+            make_task(run_id=run, caller=RESEARCHER, input={"spaces": ["local::longterm"]})
         )
         with pytest.raises(AaestroError) as exc_info:
             await executor.execute(
-                make_task(run_id=run, caller=RESEARCHER, input={"spaces": ["scratch"]})
+                make_task(run_id=run, caller=RESEARCHER, input={"spaces": ["run::scratch"]})
             )
 
         assert local.space == f"local:{PLANNER}:longterm"
@@ -407,8 +415,8 @@ async def test_an_a2a_tasks_skill_search_does_not_see_the_peers_run_space():
         run = stack.start()
         await stack.settled()
         writer = stack.agent(PLANNER, run_id=run)
-        await writer.append("scratch", **fact("run 안의 관찰 하나"))
-        await writer.append("longterm", **fact("local 의 관찰 하나"))
+        await writer.append("run::scratch", **fact("run 안의 관찰 하나"))
+        await writer.append("local::longterm", **fact("local 의 관찰 하나"))
         indexed(stack)
         seen: dict = {}
 
@@ -426,9 +434,9 @@ async def test_an_a2a_tasks_skill_search_does_not_see_the_peers_run_space():
             agent=PLANNER,
             model=FakeModel(
                 [
-                    remember_call("scratch", "c0"),
+                    remember_call("run::scratch", "c0"),
                     text("done"),
-                    remember_call("scratch", "c1"),
+                    remember_call("run::scratch", "c1"),
                     text("done"),
                 ]
             ),
@@ -443,14 +451,14 @@ async def test_an_a2a_tasks_skill_search_does_not_see_the_peers_run_space():
         await executor.execute(make_task(task_id="graph-task", run_id=run))
         await executor.execute(make_task(task_id="peer-task", run_id=run, caller=RESEARCHER))
 
-        run_hit = (f"run:{run}:scratch", "run 안의 관찰 하나")
-        local_hit = (f"local:{PLANNER}:longterm", "local 의 관찰 하나")
+        run_hit = ("run::scratch", "run 안의 관찰 하나")
+        local_hit = ("local::longterm", "local 의 관찰 하나")
         graph_hits, graph_scoped = seen["graph-task"]
         peer_hits, peer_scoped = seen["peer-task"]
         assert {run_hit, local_hit} <= graph_hits, graph_hits
-        assert [hit.space for hit in graph_scoped] == [f"run:{run}:scratch"]
+        assert [hit.space for hit in graph_scoped] == ["run::scratch"]
         assert local_hit in peer_hits, peer_hits
-        assert all(space != f"run:{run}:scratch" for space, _ in peer_hits), peer_hits
-        # run 없는 요청에서 run space 별칭은 선언되지 않은 별칭이다 — 서비스가 거부한다
+        assert run_hit[1] not in {content for _, content in peer_hits}, peer_hits
+        # run 없는 요청에서 run 참조는 닿는 space 가 없다 — 서비스가 거부한다
         assert isinstance(peer_scoped, AaestroError), peer_scoped
         assert peer_scoped.code == ErrorCode.MEM_001

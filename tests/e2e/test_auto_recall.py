@@ -69,7 +69,7 @@ def remember(content: str) -> None:
     call(
         "/v1/append",
         {
-            "space": "longterm",
+            "space": "local::longterm",
             # id · 시각 · 출처는 서비스가 발급한다 (#456) — 요청은 내용만 싣는다
             "entry": {"kind": "fact", "content": content},
         },
@@ -109,7 +109,7 @@ def test_the_memory_service_is_reachable_over_http(deployed):
     """09 Access Enforcement — 에이전트는 HTTP 로만 메모리에 닿는다."""
     spaces = call("/v1/spaces", token=memory_token(), port=MEMORY_PORT)
 
-    assert {entry["alias"] for entry in spaces} >= {"longterm"}
+    assert {entry["space"] for entry in spaces} >= {"local::longterm"}
 
 
 @requires_docker

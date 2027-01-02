@@ -45,7 +45,14 @@ from aaestro.memory.client import MEMORY_RUN_HEADER, MEMORY_TOKEN_ENV, MEMORY_UR
 from aaestro.memory.curation import preview_curation_pass
 from aaestro.memory.entry import MemoryDraft, MemoryFilter
 from aaestro.memory.gate import Gate, TokenGate, unauthorized
-from aaestro.memory.service import OP_DELETE, OP_REINDEX, access_undecided
+from aaestro.memory.service import (
+    OP_DELETE,
+    OP_REINDEX,
+    SPACE_REF_PROBLEM,
+    SPACES_PROBLEM,
+    access_undecided,
+    parse_space_ref,
+)
 from aaestro.memory.store import TombstoneOp
 from aaestro.modules.memoryset import MAX_SEARCH_K, ChunkSpec, MemoryKind
 
@@ -107,18 +114,32 @@ class TokenRegistry:
         self._tokens.pop(secret, None)
 
 
-def _alias_shape(value: str) -> str:
-    """별칭 · space id 가 규칙 (#790 ``target_is_valid``) 안인지 — 받은 값은 에러에 싣지 않는다.
-
-    규칙 밖 (짝 없는 surrogate · 제어 문자 · 길이 초과) 이 응답 렌더 500 이나 레지스트리 400 이
-    되지 않게 입구에서 거른다 (#812).
-    """
-    if not target_is_valid(value):
-        raise ValueError("space alias is not a valid identifier")
+def _space_ref(value: str) -> str:
+    """space 참조의 형식 — 받은 값은 에러에 싣지 않는다 (09 Space References)."""
+    try:
+        parse_space_ref(value)
+    except AaestroError as err:
+        raise ValueError(err.message) from None
     return value
 
 
-SpaceAlias = Annotated[str, AfterValidator(_alias_shape)]
+SpaceRef = Annotated[str, AfterValidator(_space_ref)]
+
+
+def _space_problem(err: RequestValidationError) -> tuple[str, str] | None:
+    """``space`` · ``spaces`` 형식 거절의 필드와 고정 문구 — 누락 · 모르는 키는 아니다.
+
+    도구 실패로 모델에 가는 것은 message 뿐이라, 일반 문구로는 고칠 수 없다 (02 Loop Rules 8).
+    """
+    for problem in err.errors():
+        if problem["type"] in {"missing", "extra_forbidden"}:
+            continue
+        match problem["loc"]:
+            case ("body", "spaces"):
+                return "spaces", SPACES_PROBLEM
+            case ("body", "space" | "spaces" as name, *_):
+                return name, SPACE_REF_PROBLEM
+    return None
 
 
 def _encodable(value: str) -> str:
@@ -157,7 +178,7 @@ class SearchRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     query: EncodableText
-    spaces: tuple[SpaceAlias, ...] | None = None
+    spaces: tuple[SpaceRef, ...] | None = Field(default=None, min_length=1)
     k: int = Field(default=6, ge=1, le=MAX_SEARCH_K)
     filters: MemoryFilter | None = None
 
@@ -171,7 +192,7 @@ class AppendRequest(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    space: SpaceAlias
+    space: SpaceRef
     entry: MemoryDraft
 
 
@@ -180,7 +201,7 @@ class ReadRequest(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    space: SpaceAlias
+    space: SpaceRef
     limit: int = 100
     kinds: tuple[MemoryKind, ...] | None = None
 
@@ -190,7 +211,7 @@ class LatestRequest(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    space: SpaceAlias
+    space: SpaceRef
     entry_id: Annotated[str, AfterValidator(_entry_id_shape)]
 
 
@@ -539,6 +560,14 @@ def create_app(
         if declared is not None and op in RECORDED_OPS:
             await on_worker(pool, service.record_malformed, declared, op=op)
         problem = request_validation_error(err)
+        # 운영자 라우트의 ``space`` 는 참조가 아니라 space id 다 (``declared`` 가 없다)
+        if declared is not None and (at := _space_problem(err)) is not None:
+            problem = AaestroError(
+                category=ErrorCategory.VALIDATION,
+                code=ErrorCode.VAL_002,
+                message=at[1],
+                details={"field": at[0], **problem.details},
+            )
         return JSONResponse(
             status_code=status_for(problem), content=problem.payload().model_dump(mode="json")
         )
@@ -579,36 +608,36 @@ def create_app(
         return JSONResponse(status_code=http_status, content=err.payload().model_dump(mode="json"))
 
     async def granted(
-        request: Request, aliases: list[str] | None, *, write: bool
+        request: Request, refs: list[str] | None, *, write: bool
     ) -> tuple[AccessToken, list[str]]:
-        """확인된 신원 → 지금 닿을 수 있는 권한, 그리고 대상 별칭.
+        """확인된 신원 → 지금 닿을 수 있는 권한, 그리고 대상 참조.
 
         신원은 ``AdmitFirstRoute`` 가 본문을 읽기 전에 이미 확인했다.
 
-        별칭을 지정하지 않으면(검색 전체) 지금 허용된 것만 대상이다 — 회수된 space 하나가
-        검색 전체를 실패시키지 않는다. 지정했으면 거부된 별칭이 그대로 ``MEM_001`` 로, 판정하지
-        못한 별칭은 ``ACC_002`` 로 간다.
+        참조를 지정하지 않으면 선언 · 상속 space 중 지금 허용된 것만 대상이다 — 회수된 space 하나가
+        검색 전체를 실패시키지 않는다. 지정했으면 거부된 참조가 그대로 ``MEM_001`` 로, 판정하지
+        못한 참조는 ``ACC_002`` 로 간다.
         """
         declared: AccessToken = request.state.declared
         presented: str | None = request.state.presented
-        wanted = aliases if aliases is not None else [s.alias for s in declared.spaces]
+        wanted = refs if refs is not None else [s.ref for s in declared.spaces]
         narrowed = await entrance.narrow(presented or "", declared, wanted, write=write)
-        if aliases is None:
-            wanted = list(dict.fromkeys(s.alias for s in narrowed.spaces))
+        if refs is None:
+            wanted = [s.ref for s in narrowed.spaces]
         return narrowed, wanted
 
     @app.post("/v1/search")
     async def search(request: SearchRequest, http_request: Request) -> list[dict[str, Any]]:
         """Search the spaces this agent may read.
 
-        선언되지 않은 space 요청은 별칭 해석에서 ``MEM_001`` 로 거부됩니다.
+        선언되지 않은 space 요청은 참조 해석에서 ``MEM_001`` 로 거부됩니다.
         """
-        token, aliases = await granted(
-            http_request, list(request.spaces) if request.spaces else None, write=False
-        )
+        # 같은 참조를 두 번 넘겨도 한 번만 본다 — 한 호출이 한 결과다 (in-process 와 같다)
+        named = None if request.spaces is None else list(dict.fromkeys(request.spaces))
+        token, refs = await granted(http_request, named, write=False)
 
-        def run() -> tuple[ScoredEntry, ...]:
-            resolved = service.searchable(token, aliases)
+        def run() -> list[ScoredEntry]:
+            resolved = service.searchable(token, refs)
             try:
                 found = recall.search(
                     request.query,
@@ -618,10 +647,10 @@ def create_app(
                     tags=request.filters.tags if request.filters else None,
                 )
             except AaestroError:
-                service.record_search(token, aliases, status="failed")
+                service.record_search(token, refs, status="failed")
                 raise
-            service.record_search(token, aliases)
-            return found
+            service.record_search(token, refs)
+            return token.named(found)
 
         found = await on_worker(pool, run)
         return [
@@ -669,7 +698,7 @@ def create_app(
         return found.model_dump(mode="json") if found is not None else None
 
     @app.get("/v1/spaces")
-    async def spaces(http_request: Request) -> list[dict[str, str]]:
+    async def spaces(http_request: Request, modes: bool = True) -> list[dict[str, str]]:
         """이 토큰이 닿을 수 있는 space — 에이전트가 자기 범위를 확인한다.
 
         광고하는 mode 는 **실제 권한**이다 (`may_write`). global 은 권한이
@@ -677,18 +706,23 @@ def create_app(
         내보내면 쓸 수 없는 space 가 rw 로 보인다 — 에이전트가 그것을 믿고
         쓰기를 시도하면 401 을 받는다.
 
+        ``modes=false`` 는 읽기 판정만 묻고 mode 를 싣지 않는다 — 참조만 쓰는 호출자 (agentd) 가
+        태스크마다 하지 않은 쓰기의 거부를 로그 · 메트릭에 남기지 않게 (#1324).
+
         허용된 것이 없고 판정하지 못한 것이 있으면 검색과 같이 ``ACC_002`` 다 (#1319).
         """
-        readable, aliases = await granted(http_request, None, write=False)
+        readable, refs = await granted(http_request, None, write=False)
         if not readable.spaces and readable.undecided:
             raise access_undecided(agent=readable.agent)
-        writable, _ = await granted(http_request, aliases, write=True)
-        can_write = {s.alias for s in writable.spaces if s.may_write(writable.agent)}
+        if not modes:
+            return [{"space": s.ref, "scope": str(s.scope)} for s in readable.spaces]
+        writable, _ = await granted(http_request, refs, write=True)
+        can_write = {s.ref for s in writable.spaces if s.may_write(writable.agent)}
         return [
             {
-                "alias": space.alias,
+                "space": space.ref,
                 "scope": str(space.scope),
-                "mode": str(MemoryMode.RW if space.alias in can_write else MemoryMode.RO),
+                "mode": str(MemoryMode.RW if space.ref in can_write else MemoryMode.RO),
             }
             for space in readable.spaces
         ]

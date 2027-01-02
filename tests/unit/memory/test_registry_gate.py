@@ -29,6 +29,7 @@ from aaestro.memory.client import HttpMemoryAccess
 from aaestro.memory.gate import RegistryGate
 from aaestro.memory.service import AccessToken
 from aaestro.modules.memoryset import MemoryKind
+from aaestro.observability.metrics import Metrics
 from aaestro.orchestrator.control import create_app as control_app
 from aaestro.orchestrator.runstore import InMemoryRunStore
 from tests.fixtures.keys import PERMISSION_AGENT, PLANNER, RESEARCHER, WRITER
@@ -123,9 +124,9 @@ async def settled(stack: Stack) -> None:
 async def test_declared_spaces_work_with_the_agent_identity_and_no_token_is_issued(stack):
     researcher = stack.agent(stack.registry.issue_identity(RESEARCHER, "dep-1"))
 
-    await researcher.append("longterm", **fact())
+    await researcher.append("local::longterm", **fact())
 
-    assert [e.content for e in await researcher.read("longterm")] == [
+    assert [e.content for e in await researcher.read("local::longterm")] == [
         "sidecar 이미지는 태그를 고정한다"
     ]
     assert stack.memory.tokens == {}, "정적 토큰을 함께 발급하면 회수가 닿지 않는 뒷문이 된다"
@@ -160,30 +161,34 @@ async def test_an_overlong_credential_is_refused_without_asking_the_registry(sta
 
 async def test_a_revoked_space_is_refused_on_the_next_request(stack):
     researcher = stack.agent(stack.registry.issue_identity(RESEARCHER, "dep-1"))
-    await researcher.append("longterm", **fact())
+    await researcher.append("local::longterm", **fact())
 
     rule = stack.registry.revoke(RESEARCHER, ResourceKind.MEMORY, LONGTERM, reason="incident")
     await settled(stack)
 
-    assert (await refused(researcher.append("longterm", **fact("b")))).code == (ErrorCode.MEM_001)
-    assert (await refused(researcher.read("longterm"))).code == ErrorCode.MEM_001
+    assert (await refused(researcher.append("local::longterm", **fact("b")))).code == (
+        ErrorCode.MEM_001
+    )
+    assert (await refused(researcher.read("local::longterm"))).code == ErrorCode.MEM_001
 
     stack.registry.lift(rule.rule_id)
     await settled(stack)
-    await researcher.append("longterm", **fact("c"))
+    await researcher.append("local::longterm", **fact("c"))
 
 
 async def test_demoting_to_read_only_stops_writes_and_keeps_reads(stack):
     researcher = stack.agent(stack.registry.issue_identity(RESEARCHER, "dep-1"))
-    await researcher.append("knowledge", **fact())
+    await researcher.append("group::knowledge", **fact())
 
     stack.registry.revoke(RESEARCHER, ResourceKind.MEMORY, KNOWLEDGE, mode=Mode.RW, reason="ro")
     await settled(stack)
 
-    assert (await refused(researcher.append("knowledge", **fact("b")))).code == (ErrorCode.MEM_001)
-    assert len(await researcher.read("knowledge")) == 1
-    modes = {s["alias"]: s["mode"] for s in await researcher.spaces()}
-    assert modes["knowledge"] == "ro", "광고하는 mode 가 실제 권한과 다르다"
+    assert (await refused(researcher.append("group::knowledge", **fact("b")))).code == (
+        ErrorCode.MEM_001
+    )
+    assert len(await researcher.read("group::knowledge")) == 1
+    modes = {s["space"]: s["mode"] for s in await researcher.spaces()}
+    assert modes["group::knowledge"] == "ro", "광고하는 mode 가 실제 권한과 다르다"
 
 
 async def test_searching_everything_skips_a_revoked_space_instead_of_failing(stack):
@@ -191,10 +196,54 @@ async def test_searching_everything_skips_a_revoked_space_instead_of_failing(sta
     stack.registry.revoke(RESEARCHER, ResourceKind.MEMORY, KNOWLEDGE, reason="incident")
     await settled(stack)
 
-    listed = {s["alias"] for s in await researcher.spaces()}
+    listed = {s["space"] for s in await researcher.spaces()}
 
-    assert "knowledge" not in listed and "longterm" in listed
+    assert "group::knowledge" not in listed and "local::longterm" in listed
     await researcher.search("태그")  # 전체 검색이 회수된 space 하나로 실패하지 않는다
+
+
+async def test_listing_without_modes_leaves_no_write_denial(stack):
+    """agentd 가 태스크마다 묻는 목록 — 하지 않은 쓰기의 거부를 남기지 않는다 (#1324)."""
+    researcher = stack.agent(stack.registry.issue_identity(RESEARCHER, "dep-1"))
+    stack.registry.metrics = Metrics()
+
+    def denied() -> float | None:
+        return stack.registry.metrics.registry.get_sample_value(
+            "aaestro_access_decisions_total",
+            {"resource": "memory", "decision": "deny", "source": "fresh"},
+        )
+
+    with structlog.testing.capture_logs() as logs:
+        bare = await researcher.spaces(modes=False)
+    assert {"space": "global::org", "scope": "global"} in bare
+    assert not [e for e in logs if e["event"] == "memory access denied by registry"]
+    assert not denied()
+
+    with_modes = await researcher.spaces()
+    assert [s["space"] for s in with_modes] == [s["space"] for s in bare]
+    assert {s["space"]: s["mode"] for s in with_modes}["global::org"] == "ro"
+    assert denied(), "대조군 — mode 를 물으면 쓰기 판정이 거부로 남는다"
+
+
+@pytest.mark.parametrize("op", ["search", "append", "read", "latest"])
+async def test_a_malformed_reference_is_audited_as_one_failed_line(stack, op):
+    """레지스트리 입구도 형식 거절을 감사에 남긴다 — 입구 (narrow) 의 거절에는 감사 줄이 없다."""
+    credential = stack.registry.issue_identity(RESEARCHER, "dep-1")
+    body = {
+        "search": {"query": "q", "spaces": ["zzmark"]},
+        "append": {"space": "zzmark", "entry": {"kind": "fact", "content": "c"}},
+        "read": {"space": "zzmark"},
+        "latest": {"space": "zzmark", "entry_id": "e"},
+    }[op]
+    with structlog.testing.capture_logs() as logs:
+        response = await stack.memory_http.post(
+            f"/v1/{op}", json=body, headers={"authorization": f"Bearer {credential}"}
+        )
+
+    assert (response.status_code, response.json()["code"]) == (400, "VAL_002")
+    lines = [e for e in logs if e.get("op") == op and "memory_space" in e]
+    assert [(e["status"], e["memory_space"]) for e in lines] == [("failed", "undeclared")]
+    assert "zzmark" not in repr(logs) + response.text
 
 
 # --- 레지스트리 장애 -------------------------------------------------------------
@@ -206,18 +255,18 @@ async def test_while_the_registry_is_down_known_spaces_keep_working_and_new_ones
     researcher = stack.agent(stack.registry.issue_identity(RESEARCHER, "dep-1"))
     # 레지스트리는 선언을 처음 볼 때 버전을 올린다 — 그 알림이 방금 쌓은 캐시를 비우면 안 된다
     await settled(stack)
-    await researcher.append("longterm", **fact())  # 쓰기 판정이 캐시된다
+    await researcher.append("local::longterm", **fact())  # 쓰기 판정이 캐시된다
 
     stack.registry_down = True
     await until(lambda: not stack.client._feed_alive)  # noqa: SLF001
     await asyncio.sleep(0.1)  # 재확인 주기를 넘긴다
 
-    await researcher.append("longterm", **fact("b"))
-    assert undecided(await refused(researcher.append("knowledge", **fact())))
+    await researcher.append("local::longterm", **fact("b"))
+    assert undecided(await refused(researcher.append("group::knowledge", **fact())))
 
     stack.registry_down = False
     await settled(stack)
-    assert await researcher.read("knowledge") == [], "판정 불가였던 쓰기가 저장됐다"
+    assert await researcher.read("group::knowledge") == [], "판정 불가였던 쓰기가 저장됐다"
 
 
 def undecided(error: AaestroError) -> bool:
@@ -258,15 +307,14 @@ async def test_spaces_the_registry_could_not_decide_are_closed_but_not_denied(st
 
     with structlog.testing.capture_logs() as logs:
         for call in (
-            researcher.append("longterm", **fact()),
-            researcher.read("longterm"),
-            researcher.latest("longterm", "some-entry"),
-            researcher.search("q", spaces=["longterm"]),
+            researcher.append("local::longterm", **fact()),
+            researcher.read("local::longterm"),
+            researcher.latest("local::longterm", "some-entry"),
+            researcher.search("q", spaces=["local::longterm"]),
         ):
             assert undecided(await refused(call))
-    assert undecided(await refused(researcher.read(f"local:{WRITER}:longterm")))
-    # 선언이 없다는 것은 레지스트리 없이도 안다
-    assert (await refused(researcher.read("no-such-alias"))).code == ErrorCode.MEM_001
+    # 선언이 없어도 부여받았을 수 있다 — 모르는 것은 모른다고 답한다
+    assert undecided(await refused(researcher.read("local::no-such-space")))
     rows = [line for line in logs if line["event"] == "memory access"]
     assert [row["op"] for row in rows] == ["append", "read", "latest", "search"]
     assert {(row["status"], row["decision_source"]) for row in rows} == {("denied", "unreachable")}
@@ -280,7 +328,7 @@ async def test_an_unscoped_search_that_could_decide_nothing_is_not_an_empty_resu
         assert undecided(await refused(researcher.search("q")))
 
     rows = [line for line in logs if line["event"] == "memory access"]
-    assert {row["memory_space"] for row in rows} >= {"longterm", "knowledge"}
+    assert {row["memory_space"] for row in rows} >= {"local::longterm", "group::knowledge"}
     assert {(row["status"], row["decision_source"]) for row in rows} == {("denied", "unreachable")}
 
 
@@ -288,15 +336,15 @@ async def test_an_unscoped_search_still_answers_from_the_spaces_it_could_decide(
     credential = stack.registry.issue_identity(RESEARCHER, "dep-1")
     await settled(stack)
     researcher = stack.agent(credential)
-    await researcher.append("longterm", **fact())
+    await researcher.append("local::longterm", **fact())
     stack.memory.indexer.drain()
-    assert await researcher.search("sidecar", spaces=["longterm"])
+    assert await researcher.search("sidecar", spaces=["local::longterm"])
     stack.registry_down = True
 
     found = await researcher.search("sidecar")
 
-    assert [hit.space for hit in found] == [LONGTERM]
-    assert [s["alias"] for s in await researcher.spaces()] == ["longterm"]
+    assert [hit.space for hit in found] == ["local::longterm"]
+    assert [s["space"] for s in await researcher.spaces()] == ["local::longterm"]
 
 
 async def all_revoked(stack: Stack, *, known: tuple[str, ...] | None = None) -> HttpMemoryAccess:
@@ -307,8 +355,8 @@ async def all_revoked(stack: Stack, *, known: tuple[str, ...] | None = None) -> 
         stack.registry.revoke(RESEARCHER, ResourceKind.MEMORY, space.space_id, reason="incident")
     await settled(stack)
     researcher = stack.agent(credential)
-    for alias in known if known is not None else [s.alias for s in token.spaces]:
-        assert (await refused(researcher.read(alias))).code == ErrorCode.MEM_001
+    for ref in known if known is not None else [s.ref for s in token.spaces]:
+        assert (await refused(researcher.read(ref))).code == ErrorCode.MEM_001
     stack.registry_down = True
     return researcher
 
@@ -332,14 +380,14 @@ async def test_an_unscoped_search_closed_by_the_run_lookup_is_audited_as_unreach
 
 async def test_an_unscoped_search_mixing_denied_and_undecided_spaces_is_undecided(stack):
     """허용된 것이 없고 일부만 확정 거부다 — 나머지를 모르므로 "기억이 없다" 고 답하지 않는다."""
-    researcher = await all_revoked(stack, known=("knowledge",))
+    researcher = await all_revoked(stack, known=("group::knowledge",))
 
     with structlog.testing.capture_logs() as logs:
         assert undecided(await refused(researcher.search("q")))
 
     rows = [line for line in logs if line["event"] == "memory access"]
     sources = {row["memory_space"]: row["decision_source"] for row in rows}
-    assert sources.pop("knowledge") == "cache"
+    assert sources.pop("group::knowledge") == "cache"
     assert "undeclared" not in sources, "run 을 묻지 않은 호출에 run 의 줄이 남았다"
     assert set(sources.values()) == {"unreachable"}
 
@@ -355,18 +403,18 @@ async def test_a_claimed_run_that_could_not_be_looked_up_is_not_a_callers_mistak
     credential = stack.registry.issue_identity(RESEARCHER, "dep-1")
     await settled(stack)
     researcher = stack.agent(credential)
-    await researcher.append("longterm", **fact("a"))  # 쓰기 판정이 캐시된다
+    await researcher.append("local::longterm", **fact("a"))  # 쓰기 판정이 캐시된다
     stack.registry_down = True
 
     claimed = {"run_id": "run-1"}
     error = await refused(
-        researcher.append("longterm", **fact("b"), source=claimed, run_id="run-1")
+        researcher.append("local::longterm", **fact("b"), source=claimed, run_id="run-1")
     )
     assert undecided(error)
     # run 을 고르지 않은 요청의 주장은 지금처럼 호출자의 잘못이다
-    error = await refused(researcher.append("longterm", **fact("b"), source=claimed))
+    error = await refused(researcher.append("local::longterm", **fact("b"), source=claimed))
     assert error.code == ErrorCode.VAL_002
-    stored = await researcher.append("longterm", **fact("c"), run_id="run-1")
+    stored = await researcher.append("local::longterm", **fact("c"), run_id="run-1")
     assert stored.source.run_id is None
 
 
@@ -385,7 +433,7 @@ async def test_a_refused_enforcer_credential_is_undecided_not_denied(stack, stat
     )
     researcher = stack.agent("identity")
 
-    assert undecided(await refused(researcher.read("longterm")))
+    assert undecided(await refused(researcher.read("local::longterm")))
     assert undecided(await refused(researcher.search("q")))
 
 
@@ -395,32 +443,58 @@ async def test_a_confirmed_denial_wins_over_an_undecided_space(stack):
     stack.registry.revoke(RESEARCHER, ResourceKind.MEMORY, KNOWLEDGE, reason="incident")
     await settled(stack)
     researcher = stack.agent(credential)
-    assert (await refused(researcher.read("knowledge"))).code == ErrorCode.MEM_001
+    assert (await refused(researcher.read("group::knowledge"))).code == ErrorCode.MEM_001
     stack.registry_down = True
 
-    error = await refused(researcher.search("q", spaces=["longterm", "knowledge"]))
+    error = await refused(researcher.search("q", spaces=["local::longterm", "group::knowledge"]))
 
-    assert (error.code, error.details["memory_space"]) == (ErrorCode.MEM_001, "knowledge")
+    assert (error.code, error.details["memory_space"]) == (ErrorCode.MEM_001, "group::knowledge")
 
 
 async def test_a_run_space_is_undecided_while_the_run_cannot_be_looked_up(stack):
-    """run 참여를 묻지 못했으면 그 별칭이 선언됐는지도 모른다 — 미선언이라 답하지 않는다."""
+    """run 참여를 묻지 못했으면 그 space 가 선언됐는지도 모른다 — 미선언이라 답하지 않는다."""
     researcher = await known_then_down(stack)
 
-    assert undecided(await refused(researcher.read("scratch", run_id="run-1")))
-    assert (await refused(researcher.read("scratch"))).code == ErrorCode.MEM_001
+    assert undecided(await refused(researcher.read("run::scratch", run_id="run-1")))
+    assert (await refused(researcher.read("run::scratch"))).code == ErrorCode.MEM_001
+
+
+async def test_an_undecided_run_reference_never_lands_in_another_scope(stack, monkeypatch):
+    """run space 와 그룹 space 의 별칭이 같을 때 — run 을 모르면 쓰지 않는다 (#1319 · #1324).
+
+    별칭 해석이 스코프를 넘으면 run 안의 관찰이 그룹 지식 베이스에 조용히 저장된다.
+    """
+    researcher = stack.agent(stack.registry.issue_identity(RESEARCHER, "dep-1"))
+    await settled(stack)
+    await researcher.append("group::knowledge", **fact("그룹의 지식"))  # 쓰기 판정이 캐시된다
+
+    async def unreachable(credential: str, run_id: str):
+        return False, {}, (), DecisionSource.UNREACHABLE
+
+    monkeypatch.setattr(stack.client, "run_participation", unreachable)
+
+    error = await refused(
+        researcher.append("run::knowledge", **fact("run 의 관찰"), run_id="run-1")
+    )
+
+    assert undecided(error)
+    found = await researcher.read("group::knowledge")
+    assert [e.content for e in found] == ["그룹의 지식"]
+    # run 을 고르지 않은 태스크 (direct) 의 run 참조는 거부다 — 이 역시 그룹으로 떨어지지 않는다
+    assert (await refused(researcher.append("run::knowledge", **fact()))).code == ErrorCode.MEM_001
+    assert len(await researcher.read("group::knowledge")) == 1
 
 
 # --- 부여받은 선언 밖 space (#279) --------------------------------------------------------
 
 
-async def test_a_granted_undeclared_space_is_reachable_by_its_space_id(stack):
-    """권한 에이전트가 선언 밖 space 를 부여하면 에이전트에게는 별칭이 없다 — space id 로 부른다."""
+async def test_a_granted_undeclared_space_is_reachable_in_its_own_scope(stack):
+    """권한 에이전트가 선언 밖 space 를 부여하면 같은 참조로 부른다 — 소유자는 신원이 채운다."""
     import time
 
     from aaestro.access.model import Effect, Rule
 
-    elsewhere = "group:ops:runbook"
+    elsewhere = "group::runbook"
     researcher = stack.agent(stack.registry.issue_identity(RESEARCHER, "dep-1"))
     await settled(stack)
     assert (await refused(researcher.read(elsewhere))).code == ErrorCode.MEM_001, "부여 전에 열렸다"
@@ -431,7 +505,7 @@ async def test_a_granted_undeclared_space_is_reachable_by_its_space_id(stack):
             rule_id="rule-granted",
             agent=RESEARCHER,
             kind=ResourceKind.MEMORY,
-            target=elsewhere,
+            target="group:research:runbook",
             mode=Mode.RW,
             effect=Effect.ALLOW,
             decided_by=PERMISSION_AGENT,
@@ -446,41 +520,43 @@ async def test_a_granted_undeclared_space_is_reachable_by_its_space_id(stack):
 
     await researcher.append(elsewhere, **fact("runbook step"))
     assert [e.content for e in await researcher.read(elsewhere)] == ["runbook step"]
-    assert (await refused(researcher.read(f"local:{WRITER}:longterm"))).code == ErrorCode.MEM_001, (
-        "space id 로 부른다고 선언·부여 없는 space 가 열리면 안 된다"
+    assert (await refused(researcher.read("group::playbook"))).code == ErrorCode.MEM_001, (
+        "참조할 수 있다고 선언·부여 없는 space 가 열리면 안 된다"
     )
 
 
 # --- 검색 경계 (#324) -----------------------------------------------------------
 
 
-async def test_search_refuses_a_revoked_space_by_alias_and_by_id(stack):
-    """회수된 space 는 별칭으로도 id 로도 검색되지 않는다 — 검색은 저장소를 점조회로 읽는다."""
+async def test_search_refuses_a_revoked_space(stack):
+    """회수된 space 는 검색되지 않는다 — 검색은 저장소를 점조회로 읽는다."""
     researcher = stack.agent(stack.registry.issue_identity(RESEARCHER, "dep-1"))
-    await researcher.append("longterm", **fact())
+    await researcher.append("local::longterm", **fact())
     stack.memory.indexer.drain()
-    assert await researcher.search("sidecar", spaces=["longterm"]), "회수 전에는 검색돼야 한다"
+    assert await researcher.search("sidecar", spaces=["local::longterm"]), (
+        "회수 전에는 검색돼야 한다"
+    )
 
     stack.registry.revoke(RESEARCHER, ResourceKind.MEMORY, LONGTERM, reason="incident")
     await settled(stack)
 
-    for target in ("longterm", LONGTERM):
-        assert (await refused(researcher.search("sidecar", spaces=[target]))).code == (
-            ErrorCode.MEM_001
-        )
+    error = await refused(researcher.search("sidecar", spaces=["local::longterm"]))
+    assert error.code == ErrorCode.MEM_001
 
 
-async def test_search_refuses_another_agents_space_id_and_undeclared_alias(stack):
+async def test_search_refuses_another_agents_space_and_an_undeclared_one(stack):
     researcher = stack.agent(stack.registry.issue_identity(RESEARCHER, "dep-1"))
     await settled(stack)
 
-    for target in (f"local:{WRITER}:longterm", "no-such-alias"):
-        assert (await refused(researcher.search("sidecar", spaces=[target]))).code == (
-            ErrorCode.MEM_001
-        )
+    for target, code in (
+        (f"local:{WRITER}:longterm", ErrorCode.VAL_002),
+        ("group:ops:runbook", ErrorCode.VAL_002),
+        ("local::no-such-space", ErrorCode.MEM_001),
+    ):
+        assert (await refused(researcher.search("sidecar", spaces=[target]))).code == code
 
 
-# --- 규칙 밖 space id (#812) -------------------------------------------------------
+# --- 규칙 밖 참조 (#812 · #1324) ---------------------------------------------------
 
 
 class _CountingClient:
@@ -502,44 +578,41 @@ def _gate_and_token() -> tuple[RegistryGate, _CountingClient, AccessToken]:
     return gate, client, gate._declared(RESEARCHER)  # noqa: SLF001
 
 
-def _id_of_length(total: int) -> str:
-    prefix = "global:o:"
-    return prefix + "a" * (total - len(prefix))
-
-
 @pytest.mark.parametrize(
-    "alias",
+    "ref",
     [
-        pytest.param(_id_of_length(MAX_TARGET_CHARS + 1), id="too-long"),
-        pytest.param("global:owner:zz\x07al", id="c0-control-in-alias"),
-        pytest.param("global:owner:zz\ud800al", id="lone-surrogate"),
-        pytest.param("global:zz\x07own:alias", id="c0-control-in-owner"),
-        pytest.param("global:owner:zz\x7fal", id="del"),
-        pytest.param("global:owner:zz\x85al", id="c1"),
-        pytest.param("global:owner:zz\u202eal", id="bidi-cf"),
-        pytest.param("global:owner:zz\ue000al", id="private-use-co"),
-        pytest.param("global:owner:zz\u0378al", id="unassigned-cn"),
+        pytest.param("zzlongterm", id="bare-alias"),
+        pytest.param(f"local:{WRITER}:zzlongterm", id="another-owner"),
+        pytest.param("global::zz\x07al", id="c0-control"),
+        pytest.param("global::zz\ud800al", id="lone-surrogate"),
+        pytest.param("run:zz\x07own:alias", id="c0-control-in-owner"),
+        pytest.param("global::zz\x7fal", id="del"),
+        pytest.param("global::zz\x85al", id="c1"),
+        pytest.param("global::zz\u202eal", id="bidi-cf"),
+        pytest.param("global::zz\ue000al", id="private-use-co"),
+        pytest.param("global::zz\u0378al", id="unassigned-cn"),
     ],
 )
-async def test_narrow_malformed_space_id_skips_registry_and_logs_no_value(alias: str) -> None:
+async def test_narrow_malformed_reference_skips_registry_and_logs_no_value(ref: str) -> None:
     gate, client, token = _gate_and_token()
 
     with structlog.testing.capture_logs() as logs:
-        narrowed = await gate.narrow("cred", token, [alias], write=False)
+        error = await refused(gate.narrow("cred", token, [ref], write=False))
 
-    assert client.targets == [], "규칙 밖 space id 로 레지스트리를 불렀다"
-    assert narrowed.spaces == ()
-    assert "zz" not in str(logs) and "aaaa" not in str(logs), "값이 gate 로그에 실렸다"
+    assert error.code == ErrorCode.VAL_002
+    assert client.targets == [], "형식이 틀린 참조로 레지스트리를 불렀다"
+    assert "zz" not in f"{logs}{error}{error.details}", "받은 값이 실렸다"
 
 
-async def test_narrow_space_id_at_target_limit_is_still_asked() -> None:
+async def test_narrow_asks_up_to_the_target_limit_and_no_further() -> None:
+    """참조는 규칙 안이어도 소유자를 채운 space id 가 상한을 넘을 수 있다 — 묻지 않고 거른다."""
     gate, client, token = _gate_and_token()
-    at_limit = _id_of_length(MAX_TARGET_CHARS)
+    at_limit = "global::" + "a" * (MAX_TARGET_CHARS - len("global:global:"))
 
-    narrowed = await gate.narrow("cred", token, [at_limit], write=False)
+    narrowed = await gate.narrow("cred", token, [at_limit, at_limit + "a"], write=False)
 
-    assert client.targets == [at_limit]
-    assert [s.space_id for s in narrowed.spaces] == [at_limit]
+    assert [len(target) for target in client.targets] == [MAX_TARGET_CHARS]
+    assert [space.ref for space in narrowed.spaces] == [at_limit]
 
 
 class _ModeRecordingClient:
@@ -563,10 +636,10 @@ async def test_narrow_asks_and_keeps_an_inherited_space_read_only_on_a_write() -
         PLANNER,
         "fork-1",
         None,
-        {"origin.scratch": ("src", "scratch")},
+        [("src", "scratch")],
     )
 
-    narrowed = await gate.narrow("cred", token, ["origin.scratch"], write=True)
+    narrowed = await gate.narrow("cred", token, ["run:src:scratch"], write=True)
 
     assert client.asked == {"run:src:scratch": Mode.RO}
     [space] = narrowed.spaces
@@ -594,9 +667,9 @@ async def test_a_user_agent_cannot_search_or_append_a_global_space(stack):
     user = stack.agent(stack.registry.issue_identity(RESEARCHER, "dep-1"))
     operator = stack.agent(stack.registry.issue_identity(WRITER, "dep-2"))
 
-    await operator.append("org", **fact())
-    await operator.search("태그", spaces=["org"])  # 색인은 비동기 — 거부되지 않는 것만 본다
+    await operator.append("global::org", **fact())
+    await operator.search("태그", spaces=["global::org"])  # 색인은 비동기 — 거부되지 않는 것만 본다
 
-    assert (await refused(user.search("태그", spaces=["org"]))).code == ErrorCode.MEM_001
-    assert (await refused(user.append("org", **fact("b")))).code == ErrorCode.MEM_001
-    assert "org" not in {s["alias"] for s in await user.spaces()}
+    assert (await refused(user.search("태그", spaces=["global::org"]))).code == ErrorCode.MEM_001
+    assert (await refused(user.append("global::org", **fact("b")))).code == ErrorCode.MEM_001
+    assert "global::org" not in {s["space"] for s in await user.spaces()}

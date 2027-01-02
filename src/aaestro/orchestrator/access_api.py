@@ -495,18 +495,17 @@ def mount_access(
                 "agent": None,
                 "node": False,
                 "spaces": {},
-                "inherited": {},
+                "inherited": [],
                 "version": registry.version(),
             }
         return {
             "agent": view.agent,
             "node": view.node,
             "spaces": view.spaces,
-            # fork 가 이어받은 run space — 노출 별칭 → 원본 (#365)
-            "inherited": {
-                alias: {"run_id": origin_run, "alias": origin_alias}
-                for alias, (origin_run, origin_alias) in view.inherited.items()
-            },
+            # fork 가 이어받은 run space — 원본 run 과 별칭 (#365)
+            "inherited": [
+                {"run_id": origin_run, "alias": alias} for origin_run, alias in view.inherited
+            ],
             "version": view.version,
         }
 
