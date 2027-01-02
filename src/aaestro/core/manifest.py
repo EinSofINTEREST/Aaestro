@@ -755,6 +755,9 @@ class McpServerSpec(BaseModel):
             raise ValueError("sidecar servers must not declare 'auth' — url is runtime-injected")
         if self.url is not None:
             require_http_url(self.url, "mcp server url")
+            # urlsplit 이 탭 · 개행을 조용히 지운다 — 적힌 호스트와 연결할 호스트가 갈린다 (#1303)
+            if any(c.isspace() or unicodedata.category(c)[0] == "C" for c in self.url):
+                raise ValueError("mcp server url must not contain whitespace or control characters")
         return self
 
 

@@ -17,7 +17,7 @@ import secrets
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -414,7 +414,11 @@ class SqliteAccountStore:
         return frozenset(self._column(row[0], str) for row in rows)
 
     def approve_external(
-        self, agent: str, fingerprint: str, targets: list[dict[str, str]], decided_by: str
+        self,
+        agent: str,
+        fingerprint: str,
+        targets: Sequence[Mapping[str, str | None]],
+        decided_by: str,
     ) -> None:
         """Record the operator's approval of an agent's outside reach (#1108) — 최신 하나만."""
         with self._transaction() as conn:

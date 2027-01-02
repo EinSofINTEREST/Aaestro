@@ -465,3 +465,42 @@ def test_only_spec_decision_declares_a_decision_provider(tmp_path):
     assert baseline.allows(GHOST, "jev", None) is False
     # 결정 provider 는 egress 판정 공간에 들어가지 않는다
     assert EgressBaseline.declared(catalog.agent(TRIAGER)) == frozenset()
+
+
+@pytest.mark.parametrize(
+    ("written", "shown"),
+    [
+        # 같은 이름이면 더하지 않는다 — 포트 · 대소문자는 이름이 아니다
+        ("https://mcp.corp.example/s", {}),
+        ("https://MCP.Corp.example:8443/s", {}),
+        ("http://lab.internal/mcp", {}),
+        ("https://[2001:db8::1]:8443/s", {}),
+        ("https://[2001:DB8::1]/s", {}),
+        ("http://[2001:db8::1]:80", {}),
+        ("HTTPS://api.example:443?q", {}),
+        ("http://api.example:443/", {}),
+        # 다르면 판정하는 이름을 함께
+        ("https://ｅvil.example/mcp", {"connects_to": "evil.example"}),
+        ("http://한글.example/mcp", {"connects_to": "xn--bj0bj06e.example:80"}),
+        ("https://1572395042:8443/", {"connects_to": "93.184.216.34:8443"}),
+        ("https://api.example./", {"connects_to": "api.example"}),
+        # 파서가 지우거나 바꾼 글자도 적힌 차이다
+        (
+            "https://good.example\n.evil.example/m",
+            {"connects_to": "good.example.evil.example"},
+        ),
+        ("https://ev\til.example/m", {"connects_to": "evil.example"}),
+        ("https:\n//evil.example/m", {"connects_to": "evil.example"}),
+        ("https://ban\u212a.example/", {"connects_to": "bank.example"}),
+        ("https://ev\u00adil.example/", {"connects_to": "evil.example"}),
+        ("https://e vil.example/", {"connects_to": None}),
+        # 바꿀 수 없으면 그 사실을
+        ("https://a..b/s", {"connects_to": None}),
+        (f"https://{'가' * 64}.example/s", {"connects_to": None}),
+        ("https://1.2.3.4./", {"connects_to": None}),
+    ],
+)
+def test_connects_to_names_the_decided_host_only_when_it_differs(written, shown):
+    from aaestro.access.baselines import connects_to
+
+    assert connects_to(written) == shown
