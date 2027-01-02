@@ -1002,19 +1002,22 @@ class Executor:
         refine = self._recall_refine(task, binding)
         current = asyncio.current_task()
         before = current.cancelling() if current is not None else 0
+        failure: Exception | None = None
         try:
             if refine is None:
                 context = await self._services.recall(task)
             else:
                 context = await self._services.recall(task, refine=refine)
         except Exception as err:  # noqa: BLE001 — 회상은 선택 단계다. 취소 · 마감은 잡히지 않는다
-            # 회상이 취소 · 마감을 정리하다 다른 예외로 끝나도 취소는 잃지 않는다 — 여기서 진행하면
-            # 마감 없는 태스크가 된다
-            if current is not None and current.cancelling() > before:
-                raise asyncio.CancelledError from err
-            if isinstance(err, AaestroError) and err.code == ErrorCode.MEM_001:
-                raise
-            context = self._recall_skipped(task, binding, err)
+            failure = err
+        # 회상이 취소 · 마감을 다른 예외로 가리거나 삼키고 정상 반환해도 취소는 잃지 않는다 — 여기서
+        # 진행하면 마감 없는 태스크가 된다
+        if current is not None and current.cancelling() > before:
+            raise asyncio.CancelledError from failure
+        if failure is not None:
+            if isinstance(failure, AaestroError) and failure.code == ErrorCode.MEM_001:
+                raise failure
+            context = self._recall_skipped(task, binding, failure)
         if not context:
             return UserTurn(parts=(head, *prompt_parts))
         # 순서는 맥락 블록 → 렌더 → 회상이다: 프레임워크가 쓴 글이 데이터보다 앞서고, 렌더 맨 앞의

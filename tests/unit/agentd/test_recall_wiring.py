@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 
 import httpx
@@ -31,6 +32,7 @@ from aaestro.memory.tool import MEMORY_SEARCH_SPEC, MEMORY_SEARCH_TOOL, run_memo
 from aaestro.modules.boundary import RECALL_FAILED_NOTICE
 from aaestro.modules.memoryset import RecallSpec
 from aaestro.modules.registry import ModuleRegistry
+from aaestro.observability.metrics import Metrics
 from tests.fixtures.builders import async_render, make_manifest, make_task
 from tests.fixtures.fake_model import FakeModel, FakeTools, calls, text
 from tests.fixtures.keys import RESEARCHER as RESEARCHER_KEY
@@ -584,10 +586,10 @@ async def test_a_denied_recall_still_fails_the_task(streaming):
 
 
 class InterruptedRecall:
-    """끊기면 그대로 올리거나 (``masks=False``) 정리 중의 다른 예외로 가리는 회상."""
+    """끊기면 그대로 올리거나 (``raises``) 다른 예외로 가리거나 (``masks``) 삼키고 정상 반환한다."""
 
-    def __init__(self, *, masks: bool) -> None:
-        self.masks = masks
+    def __init__(self, *, reaction: str) -> None:
+        self.reaction = reaction
         self.waiting = asyncio.Event()
 
     async def __call__(self, task) -> str:
@@ -595,19 +597,20 @@ class InterruptedRecall:
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
-            if self.masks:
+            if self.reaction == "masks":
                 raise RuntimeError("connection cleanup failed") from None
-            raise
-        return ""
+            if self.reaction == "raises":
+                raise
+        return RECALLED
 
 
-interruptions = pytest.mark.parametrize("masks", [False, True], ids=["plain", "masked"])
+interruptions = pytest.mark.parametrize("reaction", ["raises", "masks", "swallows"])
 
 
 @both_paths
 @interruptions
-async def test_cancelling_during_recall_is_a_cancellation(masks, streaming):
-    recall = InterruptedRecall(masks=masks)
+async def test_cancelling_during_recall_is_a_cancellation(reaction, streaming):
+    recall = InterruptedRecall(reaction=reaction)
     cleanups: list[int] = []
     executor = make_executor([text("done")], recall=recall, on_cleanup=lambda: cleanups.append(1))
 
@@ -623,8 +626,8 @@ async def test_cancelling_during_recall_is_a_cancellation(masks, streaming):
 
 @both_paths
 @interruptions
-async def test_the_task_deadline_during_recall_is_to_001(masks, streaming):
-    executor = make_executor([text("done")], recall=InterruptedRecall(masks=masks))
+async def test_the_task_deadline_during_recall_is_to_001(reaction, streaming):
+    executor = make_executor([text("done")], recall=InterruptedRecall(reaction=reaction))
     task = make_task(config={"timeout_s": 0.05})
 
     if streaming:
@@ -634,6 +637,49 @@ async def test_the_task_deadline_during_recall_is_to_001(masks, streaming):
 
     assert failure.code == ErrorCode.TO_001
     assert requests_of(executor) == []
+
+
+@both_paths
+@pytest.mark.parametrize(
+    "recall", [FailingRecall(RuntimeError("down")), CountingRecall()], ids=["failed", "recalled"]
+)
+async def test_a_cancellation_from_before_recall_is_not_mistaken_for_a_new_one(recall, streaming):
+    """앞서 취소를 받고 ``uncancel`` 하지 않은 태스크에서도 회상 실패 · 성공은 진행한다."""
+    executor = make_executor([text("done")], recall=recall)
+
+    async def already_cancelled():
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.Event().wait()
+        current = asyncio.current_task()
+        assert current is not None and current.cancelling() == 1
+        return await run_task(executor, streaming=streaming)
+
+    task = asyncio.create_task(already_cancelled())
+    await asyncio.sleep(0)
+    task.cancel()
+    output, failure = await task
+
+    assert failure is None
+    assert output == {"content": "done"}
+
+
+@pytest.mark.parametrize(
+    ("answer", "observed"),
+    [(httpx.Response(200, json=[]), 1), (httpx.Response(503), None)],
+    ids=["empty", "failed"],
+)
+async def test_only_a_recall_that_ran_observes_injected_tokens(tmp_path, answer, observed):
+    """실패한 회상은 0 으로도 관측하지 않는다 (09 Metrics) — 빈 회상이 대조군이다."""
+    manifest, registry = registry_with(tmp_path, first=None)
+    metrics = Metrics()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: answer)) as client:
+        access = HttpMemoryAccess(base_url="http://memory", token="opaque", client=client)
+        recall = agentd._task_recall(manifest, registry, access, metrics=metrics)
+        result = await make_executor([text("done")], recall=recall).execute(make_task())
+
+    assert result.error is None
+    name = "aaestro_memory_recall_injected_tokens_count"
+    assert metrics.registry.get_sample_value(name, {"agent": manifest.name}) == observed
 
 
 @pytest.mark.parametrize("arguments", [{}, {"query": ""}, {"query": "   "}])
