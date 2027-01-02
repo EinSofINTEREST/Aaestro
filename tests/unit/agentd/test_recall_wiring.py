@@ -29,7 +29,7 @@ from aaestro.memory.recall import Recall
 from aaestro.memory.service import MemoryService, build_token
 from aaestro.memory.store import SqliteMemoryStore
 from aaestro.memory.tool import MEMORY_SEARCH_SPEC, MEMORY_SEARCH_TOOL, run_memory_search
-from aaestro.modules.boundary import RECALL_FAILED_NOTICE
+from aaestro.modules.boundary import DELIVERY_NOTICE, RECALL_FAILED_NOTICE
 from aaestro.modules.memoryset import RecallSpec
 from aaestro.modules.registry import ModuleRegistry
 from aaestro.observability.metrics import Metrics
@@ -543,7 +543,8 @@ async def test_a_failed_recall_leaves_only_a_notice_in_the_request(error, code, 
     [(system, [opening], tools)] = requests_of(executor)
     [(plain_system, [plain_opening], plain_tools)] = requests_of(plain)
     assert (system, tools) == (plain_system, plain_tools)
-    assert opening.parts == (*plain_opening.parts, RECALL_FAILED_NOTICE)
+    head, prompt = plain_opening.parts
+    assert opening.parts == (head, RECALL_FAILED_NOTICE, prompt)
 
     [warning] = [line for line in logs if line["log_level"] == "warning"]
     expected = {
@@ -557,6 +558,23 @@ async def test_a_failed_recall_leaves_only_a_notice_in_the_request(error, code, 
         expected["exception_type"] = type(error).__name__
     assert warning == expected
     assert "secret" not in str(logs)
+
+
+async def test_both_notices_sit_between_the_context_block_and_the_render():
+    """전달 예산 안내 → 회상 실패 안내 순서다 (#1316)."""
+    executor = make_executor(
+        [text("done")],
+        recall=FailingRecall(RuntimeError("down")),
+        tool_schemas=(MEMORY_SEARCH_SPEC,),
+    )
+
+    await executor.execute(make_task(input={"doc": {"summary": "excerpt", "tokens": 900}}))
+
+    [(_, [opening], _)] = requests_of(executor)
+    head, *notices, prompt = opening.parts
+    assert head.startswith("[aaestro] Task context:")
+    assert notices == [DELIVERY_NOTICE.format(count=1), RECALL_FAILED_NOTICE]
+    assert prompt.startswith("prompt:")
 
 
 async def test_the_notice_is_left_out_when_memory_search_is_not_advertised():

@@ -178,7 +178,7 @@ def test_the_cli_client_sends_nothing_without_a_token(monkeypatch):
     monkeypatch.setattr(httpx, "request", fake_request)
     ControlClient("http://cp").list_runs()
 
-    assert seen["headers"] == {}
+    assert not seen["headers"]
 
 
 def test_the_cli_reads_the_token_from_the_environment(monkeypatch):

@@ -233,7 +233,10 @@ def _open_streamable_http(*, url: str, headers: dict[str, str]) -> Any:
     import httpx2
     from mcp.client.streamable_http import streamable_http_client
 
-    client = httpx2.AsyncClient(headers=headers, timeout=_http_timeout(httpx2))
+    # 기본 인코딩은 ASCII 다 — 기동이 받아들인 latin-1 자격이 그대로 나가게 (#1308)
+    client = httpx2.AsyncClient(
+        headers=httpx2.Headers(headers, encoding="latin-1"), timeout=_http_timeout(httpx2)
+    )
     return streamable_http_client(url, http_client=client)
 
 

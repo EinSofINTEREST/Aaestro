@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 
 import anthropic
+import httpx2
 
 from aaestro.agentd.executor import (
     AssistantTurn,
@@ -36,8 +37,6 @@ from aaestro.core.errors import (
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-
-    import httpx2
 
     from aaestro.core.manifest import ModelConfig
 
@@ -100,16 +99,29 @@ def _is_context_overflow(err: anthropic.BadRequestError) -> bool:
     return any(phrase in text for phrase in _OVERFLOW_PHRASES)
 
 
-class _CappedAnthropic(anthropic.AsyncAnthropic):
-    """본문이 상한을 넘는 요청을 보내지 않는 SDK 클라이언트."""
+_AUTH_HEADERS = frozenset({b"x-api-key", b"authorization"})
 
-    def __init__(self, *, agent: str, max_body_bytes: int) -> None:
+
+class _Anthropic(anthropic.AsyncAnthropic):
+    """자격을 latin-1 로 싣고, 본문이 상한을 넘는 요청을 보내지 않는 SDK 클라이언트."""
+
+    def __init__(self, *, agent: str, max_body_bytes: int | None) -> None:
         # provider SDK 재시도와 중복되면 backoff 가 곱해진다 (05 Retry Layering)
         super().__init__(max_retries=0)
         self._agent = agent
         self._max_body_bytes = max_body_bytes
 
     async def _prepare_request(self, request: httpx2.Request) -> None:
+        # SDK 는 헤더를 UTF-8 로 쓴다 — 자격은 프레임워크의 다른 클라이언트처럼 latin-1 로 (#1308).
+        # HTTP 클라이언트의 event hook 은 리다이렉트마다 다시 불려 이미 바꾼 값을 또 바꾼다
+        request.headers = httpx2.Headers(
+            [
+                (name, value.decode().encode("latin-1") if name.lower() in _AUTH_HEADERS else value)
+                for name, value in request.headers.raw
+            ]
+        )
+        if self._max_body_bytes is None:
+            return
         # 본문은 SDK 가 만든다 — 밖에서 다시 직렬화하면 실제 크기와 어긋난다
         require_within(
             len(request.content),
@@ -134,13 +146,8 @@ class AnthropicModel:
     """이그레스 프록시의 본문 상한 — 프록시를 거치지 않으면 None (제한 없음)."""
 
     def __post_init__(self) -> None:
-        if self.client is not None:
-            return
-        if self.max_body_bytes is None:
-            # provider SDK 재시도와 중복되면 backoff 가 곱해진다 (05 Retry Layering)
-            self.client = anthropic.AsyncAnthropic(max_retries=0)
-        else:
-            self.client = _CappedAnthropic(agent=self.agent, max_body_bytes=self.max_body_bytes)
+        if self.client is None:
+            self.client = _Anthropic(agent=self.agent, max_body_bytes=self.max_body_bytes)
 
     async def run(
         self, system: str, messages: Sequence[Message], tools: Sequence[Any]

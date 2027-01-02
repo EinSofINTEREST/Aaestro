@@ -2136,13 +2136,13 @@ async def test_artifact_read_is_not_advertised_without_a_top_level_reference(val
     assert model.requests[0][2] == plain_model.requests[0][2] == (SEARCH,)
 
 
-async def test_a_substitution_adds_the_notice_after_the_render():
+async def test_a_substitution_adds_the_notice_before_the_render():
     executor, model = delivery_executor((SEARCH, ARTIFACT_READ_SPEC))
 
     await executor.execute(make_task(input={"doc": SUBSTITUTED, "q": "plain"}))
 
     [opening] = model.requests[0][1]
-    assert opening.parts[1:] == ("task", DELIVERY_NOTICE.format(count=1))
+    assert opening.parts[1:] == (DELIVERY_NOTICE.format(count=1), "task")
 
 
 async def test_without_a_substitution_the_opening_is_unchanged():
@@ -2156,7 +2156,7 @@ async def test_without_a_substitution_the_opening_is_unchanged():
     assert model.requests[0][1][0].parts[1:] == ("task",)
 
 
-async def test_the_notice_comes_before_recalled_memory():
+async def test_recalled_memory_stays_after_the_notice_and_the_render():
     async def recall(_task):
         return "[memory:longterm 2026-08-01] remembered"
 
@@ -2173,8 +2173,8 @@ async def test_the_notice_comes_before_recalled_memory():
 
     [opening] = model.requests[0][1]
     assert opening.parts[1:] == (
-        "task",
         DELIVERY_NOTICE.format(count=1),
+        "task",
         "[memory:longterm 2026-08-01] remembered",
     )
 

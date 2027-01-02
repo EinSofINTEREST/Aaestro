@@ -36,6 +36,7 @@ from aaestro.core.errors import (
     require_within,
 )
 from aaestro.core.markers import TOOL_ERROR_MARK
+from aaestro.core.startup import bearer_headers
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -262,7 +263,7 @@ class OpenAICompatModel:
             "POST",
             f"{self.base_url.rstrip('/')}/{CHAT_COMPLETIONS_PATH}",
             json=request,
-            headers={"authorization": f"Bearer {self.credential}"},
+            headers=bearer_headers(self.credential),
         )
         if self.max_body_bytes is not None:
             require_within(

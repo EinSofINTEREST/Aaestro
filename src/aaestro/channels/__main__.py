@@ -25,7 +25,7 @@ from aaestro.channels.settings import ChannelSettings, channel_settings, config_
 from aaestro.channels.store import ChannelStore
 from aaestro.config import RegistryRoots
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
-from aaestro.core.startup import startup_guard
+from aaestro.core.startup import refuse_unsendable_credential, startup_guard
 from aaestro.observability.logging import LOG_FORMAT_ENV, LOG_LEVEL_ENV
 from aaestro.observability.metrics import (
     METRICS_PORT_ENV,
@@ -56,8 +56,9 @@ def build(
     """Assemble one gateway per channel declaration — every check runs before anything opens.
 
     Raises:
-        AaestroError: CONFIG/``CFG_001`` on unreadable declarations, no channel, or a platform
-            without an adapter; ``CFG_002`` on a missing credential env key (names only).
+        AaestroError: CONFIG/``CFG_001`` on unreadable declarations, no channel, a platform
+            without an adapter, or a credential no request header can carry;
+            ``CFG_002`` on a missing credential env key (names only).
     """
     catalog = Catalog.from_config(
         {**RegistryRoots().model_dump(), **settings.registry_roots},
@@ -91,6 +92,8 @@ def build(
                 message="channel credential is not set",
                 details={"channel": name, "settings": missing},
             )
+        for key in sorted(wanted.values()):
+            refuse_unsendable_credential(environ[key], [key], f"channel {name}: ")
         factory = adapters.get(channel.spec.platform)
         if factory is None:
             raise AaestroError(

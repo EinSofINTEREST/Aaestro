@@ -22,6 +22,7 @@ import structlog
 
 from aaestro.core.decision import QuestionKind
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.startup import refuse_unsendable_credential
 from aaestro.memory.backend import create_store
 from aaestro.memory.curation import CurationTarget
 from aaestro.memory.http import TokenRegistry, create_app
@@ -208,8 +209,8 @@ def _curation_decision(
     """정리 질문의 결정 클라이언트 — provider 에 직접 (이그레스 프록시를 거치지 않는다, #1232).
 
     provider 가 없으면 None 이고 WARN 한 번 (회차는 새 판정 없이 돈다 — 01 Decision Models 원칙 2).
-    ``key_env`` 가 비었으면 WARN 한 번 (env 이름만) 하고 자격증명 없이 부른다. 키 형식이 틀리면
-    어댑터의 ``CFG_001`` 로 기동이 실패한다 — 값은 싣지 않는다.
+    ``key_env`` 가 비었으면 WARN 한 번 (env 이름만) 하고 자격증명 없이 부른다. 헤더에 실을 수
+    없는 키는 ``CFG_001`` 로 기동이 실패한다 — 값은 싣지 않는다.
     """
     settings = config.memory.curation
     if settings.provider is None or settings.model is None:
@@ -235,6 +236,8 @@ def _curation_decision(
             setting=settings.key_env,
         )
         credential = None
+    if settings.key_env and credential:
+        refuse_unsendable_credential(credential, [settings.key_env])
     provider = adapter_for(declared.kind)(
         base_url=declared.base_url,
         model=settings.model,

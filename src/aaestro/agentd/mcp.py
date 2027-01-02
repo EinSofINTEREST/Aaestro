@@ -32,6 +32,7 @@ def build_mcp_client(
         return None
     from aaestro.access.model import agent_identity
     from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+    from aaestro.core.startup import refuse_unsendable_credential
     from aaestro.protocols.mcp.client import McpClient
     from aaestro.protocols.mcp.sdk import SdkHttpClient, SdkStdioClient
     from aaestro.protocols.mcp.transport import (
@@ -61,6 +62,12 @@ def build_mcp_client(
             agent=agent,
             details={"setting": DEPLOYMENT_ID_ENV},
         )
+    if not env.get(MCP_PROXY_URL_ENV):
+        # 접속 때 보면 ``MCP_001`` 로 감싸이고 optional 서버는 조용히 빠진다 (#1308)
+        for spec in manifest.spec.mcp.servers:
+            if spec.auth is not None:
+                name = spec.auth.token_env
+                refuse_unsendable_credential(env.get(name, ""), [name])
     # 프록시가 없어도 값은 검증한다 — 적용만 프록시 배포로 한정
     ask_hold = ask_hold_s(env, agent)
     return McpClient(

@@ -22,6 +22,7 @@ from pydantic import BaseModel, ConfigDict
 
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, require_encodable
 from aaestro.core.identifiers import identifier_problem, target_is_valid
+from aaestro.core.startup import bearer_headers, refuse_unsendable_credential
 from aaestro.http_errors import status_for
 from aaestro.memory.client import (
     DEFAULT_TIMEOUT_S,
@@ -101,8 +102,14 @@ class MemoryAdmin:
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] = os.environ) -> MemoryAdmin:
-        """Read the address and the operator secret from the process env."""
-        return cls(environ.get(MEMORY_URL_ENV) or None, environ.get(MEMORY_ADMIN_TOKEN_ENV) or None)
+        """Read the address and the operator secret from the process env.
+
+        Raises:
+            AaestroError: CONFIG/``CFG_001`` if a request header cannot carry the secret.
+        """
+        token = environ.get(MEMORY_ADMIN_TOKEN_ENV, "")
+        refuse_unsendable_credential(token, [MEMORY_ADMIN_TOKEN_ENV])
+        return cls(environ.get(MEMORY_URL_ENV) or None, token or None)
 
     async def request(self, method: str, path: str, body: dict[str, Any] | None) -> dict[str, Any]:
         """Send one operator request and return its JSON body, or raise a relayed typed error."""
@@ -111,20 +118,12 @@ class MemoryAdmin:
             for name, value in ((MEMORY_URL_ENV, self.url), (MEMORY_ADMIN_TOKEN_ENV, self.token))
             if not value
         ]
-        if missing or self.url is None:
+        if missing or self.url is None or self.token is None:
             raise AaestroError(
                 category=ErrorCategory.CONFIG,
                 code=ErrorCode.CFG_001,
                 message="memory operator relay is not configured on the control plane",
                 details={"settings": missing},
-            )
-        # 헤더에 실을 수 없는 값은 httpx 가 UnicodeEncodeError 로 터뜨린다 — 값 없이 설정 오류로
-        if not _is_header_token(self.token):
-            raise AaestroError(
-                category=ErrorCategory.CONFIG,
-                code=ErrorCode.CFG_001,
-                message="memory operator credential is not a valid bearer token",
-                details={"setting": MEMORY_ADMIN_TOKEN_ENV},
             )
         url = admin_url(self.url.rstrip("/"), path)
         if body is not None:
@@ -138,7 +137,7 @@ class MemoryAdmin:
                 httpx.AsyncClient(transport=self.transport, timeout=DEFAULT_TIMEOUT_S) as client,
             ):
                 response = await client.request(
-                    method, url, json=body, headers={"authorization": f"Bearer {self.token}"}
+                    method, url, json=body, headers=bearer_headers(self.token)
                 )
         except (httpx.HTTPError, TimeoutError) as err:
             raise _failed(UNREACHABLE, retryable=True) from err
@@ -151,11 +150,6 @@ class MemoryAdmin:
                 raise _failed(UNREADABLE, retryable=False)
             return payload
         raise _refusal(response.status_code, payload)
-
-
-def _is_header_token(token: str | None) -> bool:
-    """출력 가능한 ASCII 만 (공백 · 제어 문자 없음) — Bearer 헤더 값으로 그대로 실린다."""
-    return bool(token) and all("!" <= ch <= "~" for ch in token or "")
 
 
 def _refusal(status_code: int, payload: object) -> AaestroError:

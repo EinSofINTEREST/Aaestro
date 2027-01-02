@@ -13,7 +13,6 @@ choice 는 ``DEC_003`` 으로 거절한다.
 from __future__ import annotations
 
 import json
-import re
 from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import urlsplit
 
@@ -27,6 +26,7 @@ from aaestro.core.errors import (
     raise_detached,
     require_encodable,
 )
+from aaestro.core.startup import bearer_headers, refuse_unsendable_credential
 from aaestro.decision.bands import decision_from
 
 if TYPE_CHECKING:
@@ -45,8 +45,6 @@ MAX_QUESTIONS: Final = 200
 # shortcut: Jev 의 state 길이 한도는 문서 · 실측 근거가 없어 보수적으로 잡았다,
 # provider 한도를 확인하면 올린다
 MAX_STATE_CHARS: Final = 16_000
-# 헤더에 실리는 값 — 보이는 ASCII 만 (공백 · 제어 문자는 헤더 주입이다). VirtualMem 키 규칙과 같다
-_CREDENTIAL: Final = re.compile(r"[\x21-\x7e]{1,512}")
 
 _NOUL: Final = "noul"
 _CRITERIA: Final = {
@@ -150,11 +148,11 @@ class JevDecisionModel:
         client: httpx.AsyncClient | None = None,
         allow_plaintext: bool = False,
     ) -> None:
-        if credential is not None and not _CREDENTIAL.fullmatch(credential):
-            raise _config_error("credential has an invalid format")
+        if credential:
+            refuse_unsendable_credential(credential, ["credential"], f"{KIND} provider: ")
         self._endpoint = _endpoint(base_url, allow_plaintext=allow_plaintext)
         self._model = model
-        self._headers = {"authorization": f"Bearer {credential}"} if credential else {}
+        self._headers = bearer_headers(credential) if credential else None
         # 프로세스 수명 동안 쓴다 — 형제 (openai_compat) 와 같이 어댑터가 쥔다
         self._owns_client = client is None
         self._client = client or httpx.AsyncClient()

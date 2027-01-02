@@ -23,6 +23,7 @@ from aaestro.core.agent import ComponentHealth, HealthState, HealthStatus
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, printable_label
 from aaestro.core.markers import defang
 from aaestro.core.skill import SkillSpec
+from aaestro.core.startup import refuse_unsendable_credential
 from aaestro.core.tools import namespaced
 from aaestro.memory.tool import MEMORY_SEARCH_SPEC, MEMORY_SEARCH_TOOL
 from aaestro.modules.skill_view import SKILL_VIEW_SPEC, SKILL_VIEW_TOOL
@@ -415,6 +416,8 @@ def _anthropic_adapter(config: ModelConfig, agent: str, environ: Mapping[str, st
     # 쓰는 provider 의 것만 올린다 — SDK import 가 기동 경로 전체에 얹히지 않게
     from aaestro.agentd.providers.anthropic import AnthropicModel
 
+    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
+        refuse_unsendable_credential(environ.get(name, ""), [name])
     # 구독 자격 에이전트는 프록시 배포여도 base URL 이 없다 — 프록시가 종단하지 않는다
     cap = _provider_body_cap(environ) if environ.get("ANTHROPIC_BASE_URL") else None
     return AnthropicModel(config=config, agent=agent, max_body_bytes=cap)
@@ -429,9 +432,11 @@ def _openai_compat_adapter(config: ModelConfig, agent: str, environ: Mapping[str
     )
 
     base_url = environ.get(BASE_URL_ENV, "").strip()
-    credential = environ.get(API_KEY_ENV, "").strip()
+    credential = environ.get(API_KEY_ENV, "")
     missing = [
-        name for name, value in ((BASE_URL_ENV, base_url), (API_KEY_ENV, credential)) if not value
+        name
+        for name, value in ((BASE_URL_ENV, base_url), (API_KEY_ENV, credential.strip()))
+        if not value
     ]
     if missing:
         # 기본 주소로 떨어지면 선언하지 않은 provider 로 프롬프트가 나간다 — 값 없이 뜨지 않는다
@@ -442,6 +447,7 @@ def _openai_compat_adapter(config: ModelConfig, agent: str, environ: Mapping[str
             agent=agent,
             details={"provider": config.provider, "settings": missing},
         )
+    refuse_unsendable_credential(credential, [API_KEY_ENV])
     return OpenAICompatModel(
         config=config,
         agent=agent,
@@ -477,8 +483,8 @@ def model_factory(agent: str, environ: Mapping[str, str]) -> Callable[[ModelConf
 
     Raises:
         AaestroError: (from the factory) CONFIG/``CFG_001`` if no adapter is bound for the
-            provider, or the adapter's settings are missing — 모르는 provider 가 조용히 다른
-            provider 로 떨어지지 않습니다.
+            provider, or the adapter's settings are missing or cannot be sent in a header —
+            모르는 provider 가 조용히 다른 provider 로 떨어지지 않습니다.
     """
 
     def build(config: ModelConfig) -> Model:

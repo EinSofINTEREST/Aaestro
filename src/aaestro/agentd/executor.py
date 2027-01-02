@@ -981,7 +981,8 @@ class Executor:
         회상은 **태스크당 1회**입니다 — tool loop 가 N 턴 돌아도 다시 검색하지 않습니다 (09 Rule 7).
         추가 탐색은 모델이 ``memory_search`` 를 명시 호출합니다.
 
-        회상이 실패하면 회상 없이 진행하고 그 자리에 안내를 둡니다 (#1305).
+        회상이 실패하면 회상 없이 진행하고 안내를 둡니다 (#1305). 프레임워크 안내는 맥락 블록 바로
+        뒤 · 렌더 앞입니다 — 시스템 지시가 진짜라고 말하는 자리입니다 (#1316).
 
         Raises:
             AaestroError: ``MEM_001`` if recall is denied — 권한이 어긋난 채 조용히 돌지 않게.
@@ -989,15 +990,13 @@ class Executor:
         today = self._services.clock().astimezone(UTC).date().isoformat()
         head = TASK_CONTEXT.format(agent=self._label, date=today, turns=self._max_turns(task))
         prompt = await binding.render(task)
-        # 치환 안내는 렌더 뒤 · 회상 앞의 별도 part — 치환이 없으면 parts 가 바이트 단위로
-        # 같다 (#372)
+        # 치환이 없으면 parts 가 바이트 단위로 같다 (#372)
         substituted = sum(1 for value in task.input.values() if is_delivered_value(value))
+        notices: tuple[str, ...] = ()
         if substituted:
-            prompt_parts: tuple[str, ...] = (prompt, DELIVERY_NOTICE.format(count=substituted))
-        else:
-            prompt_parts = (prompt,)
+            notices = (DELIVERY_NOTICE.format(count=substituted),)
         if self._services.recall is None:
-            return UserTurn(parts=(head, *prompt_parts))
+            return UserTurn(parts=(head, *notices, prompt))
 
         refine = self._recall_refine(task, binding)
         current = asyncio.current_task()
@@ -1017,13 +1016,14 @@ class Executor:
         if failure is not None:
             if isinstance(failure, AaestroError) and failure.code == ErrorCode.MEM_001:
                 raise failure
-            context = self._recall_skipped(task, binding, failure)
+            notices += self._recall_skipped(task, binding, failure)
+            context = ""
         if not context:
-            return UserTurn(parts=(head, *prompt_parts))
-        # 순서는 맥락 블록 → 렌더 → 회상이다: 프레임워크가 쓴 글이 데이터보다 앞서고, 렌더 맨 앞의
-        # 진짜 경계 안내보다 회상 기억이 앞서지 않는다 — 기억이 앞이면 기억 속 위조 안내가
-        # 시스템 지시가 가리키는 경계 안내 자리를 차지한다
-        return UserTurn(parts=(head, *prompt_parts, context))
+            return UserTurn(parts=(head, *notices, prompt))
+        # 순서는 맥락 블록 → 안내 → 렌더 → 회상이다: 프레임워크가 쓴 글이 데이터보다 앞서고, 렌더
+        # 맨 앞의 진짜 경계 안내보다 회상 기억이 앞서지 않는다 — 기억이 앞이면 기억 속 위조 안내가
+        # 시스템 지시가 가리키는 안내 자리를 차지한다
+        return UserTurn(parts=(head, *notices, prompt, context))
 
     def _recall_refine(self, task: TaskRequest, binding: ModuleBinding) -> RecallRefine | None:
         """회상 필터 → 회상 기억의 입력 판별 (09 Context Assembly 1 · 6).
@@ -1720,11 +1720,13 @@ class Executor:
             details={"cause": type(err).__name__},
         )
 
-    def _recall_skipped(self, task: TaskRequest, binding: ModuleBinding, err: Exception) -> str:
-        """회상 실패를 WARN 으로 남기고 회상 블록 자리에 둘 안내를 돌려준다 (#1305).
+    def _recall_skipped(
+        self, task: TaskRequest, binding: ModuleBinding, err: Exception
+    ) -> tuple[str, ...]:
+        """회상 실패를 WARN 으로 남기고 첫 user 턴에 둘 안내를 돌려준다 (#1305).
 
         예외 문자열은 싣지 않는다 — 질의 (태스크 입력) 가 섞일 수 있다.
-        ``memory_search`` 가 광고되지 않으면 부를 수 없는 도구를 가리키므로 안내는 빈 글이다.
+        ``memory_search`` 가 광고되지 않으면 부를 수 없는 도구를 가리키므로 안내가 없다.
         """
         if isinstance(err, AaestroError):
             fields = {"error_code": err.code}
@@ -1737,7 +1739,7 @@ class Executor:
             **fields,
         )
         names = {getattr(schema, "name", None) for schema in binding.tool_schemas}
-        return RECALL_FAILED_NOTICE if MEMORY_SEARCH_TOOL in names else ""
+        return (RECALL_FAILED_NOTICE,) if MEMORY_SEARCH_TOOL in names else ()
 
     def _timeout_event(self, task: TaskRequest, tally: _UsageTally) -> TaskEvent:
         """태스크 상한 초과를 종료 이벤트로 만든다 — decision 태스크는 uncertain 의 done."""

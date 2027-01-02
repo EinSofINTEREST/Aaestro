@@ -17,6 +17,8 @@ from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+    import httpx
+
 
 @contextmanager
 def startup_guard(log: Any, message: str) -> Iterator[None]:
@@ -60,4 +62,15 @@ def refuse_unsendable_credential(secret: str, settings: list[str], where: str = 
     )
 
 
-__all__ = ["refuse_unsendable_credential", "startup_guard"]
+def bearer_headers(credential: str) -> httpx.Headers:
+    """The ``Authorization`` header carrying a credential ``refuse_unsendable_credential`` accepts.
+
+    httpx 기본은 ASCII 다 — 기동이 받아들인 latin-1 자격이 요청마다 터지지 않게 한다
+    (#1292 · #1308).
+    """
+    import httpx  # 기동 검사만 쓰는 진입점이 HTTP 클라이언트를 끌어오지 않게
+
+    return httpx.Headers({"Authorization": f"Bearer {credential}"}, encoding="latin-1")
+
+
+__all__ = ["bearer_headers", "refuse_unsendable_credential", "startup_guard"]

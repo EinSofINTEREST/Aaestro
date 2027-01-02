@@ -116,7 +116,7 @@ class MemoryEntry(BaseModel):
    운영자 CLI (`memory-deactivate` · `memory-restore` · `memory-delete` · `memory-curate --dry-run`, #1238) 는 control plane
    운영자 라우터의 중계 (`/v1/memory/entries/{entry_id}/deactivate|restore` · `DELETE …/{entry_id}` · `POST /v1/memory/curation/preview`) 를
    거치고 운영자 토큰 · operator 세션만 받는다. 관리 비밀은 control plane env (`AAESTRO_MEMORY_URL` ·
-   `AAESTRO_MEMORY_ADMIN_TOKEN`) 에서 읽고, 없거나 거절되거나 출력 가능한 ASCII 가 아니면 `CFG_001` (`details.setting` 은 변수 이름만), 닫힌 집합 (`VAL_001` · `VAL_002` · `NF_001` · `MEM_002` · `MEM_004`)
+   `AAESTRO_MEMORY_ADMIN_TOKEN`) 에서 읽고, 없거나 (`details.settings`) Memory Service 가 거절하면 (`details.setting`) `CFG_001` (변수 이름만) 이며, 헤더에 실을 수 없는 비밀 (latin-1 밖의 글자 · 제어 문자 · 양끝 공백) 은 control plane 이 기동에서 `CFG_001` (`details.settings`, 값 없음) 로 거절한다 (#1308). 닫힌 집합 (`VAL_001` · `VAL_002` · `NF_001` · `MEM_002` · `MEM_004`)
    밖의 실패와 요청과 맞지 않는 `2xx` 본문 (다른 `entry_id` · `state` · `space`, 빠진 필드) 은 고정 `MEM_004` 이다. 미리보기 (Memory Service `POST /v1/admin/curation/preview`) 는 판정 기록 · 비활성화 · 삭제 · 회차 메트릭 없이
    회차를 돌려 보기만 한다 (`status` 는 `below_trigger` · `unavailable` · `halted` · `completed` — 저장된 항목이 `trigger_entries` 이하면 적용될 것이 없다)
 2. **Kind 는 고정 enum**: 자유 문자열 금지 — 검색 필터의 일관성 보장
@@ -412,12 +412,13 @@ agentd 가 태스크 프롬프트를 구성할 때:
 ```
 프롬프트 = system(promptset)
          + 실행 맥락 블록 (user 턴 첫 part — agent · 날짜 · turn 상한, #550)
+         + 프레임워크 안내 (있을 때만 — 전달 예산, 회상 실패 순, #1316)
          + task input (state / direct 요청)
          + recalled memory   ← 여기에만 예산/규칙 적용
          + (루프 진행 중) tool 결과
 ```
 
-실제 순서도 이렇다 — 실행 맥락 블록, 렌더된 태스크 프롬프트, 회상 블록 (회상이 실패하면 그 자리에 안내, 아래 1). 회상 블록은 렌더 **뒤** 에 온다:
+실제 순서도 이렇다 — 실행 맥락 블록, 프레임워크 안내, 렌더된 태스크 프롬프트, 회상 블록. 회상 블록은 렌더 **뒤** 에 온다:
 경계 안내가 렌더의 맨 앞에 오고 기억 속 위조 안내가 그 자리를 차지하지 못하게 (시스템 자리의 프레임워크
 지시가 그 자리를 가리킨다, #446).
 
@@ -438,7 +439,7 @@ agentd 가 태스크 프롬프트를 구성할 때:
    - **회상 실패는 태스크 실패가 아니다** (#1305): 회상이 실패하면 (Memory Service 도달 불가 · `MEM_003` · `MEM_004` ·
      `VAL_002` · 예상 밖 예외) 회상 없이 진행하고 WARN `auto-recall failed, task continues without recalled memory`
      (`agent` · `task_id` · `error_code`, 구조화 에러가 아니면 `INTERNAL_001` + `exception_type` — 질의 · 예외 문자열은
-     싣지 않는다) 를 한 번 남긴다. 회상 블록 자리에는 고정 안내 (`modules/boundary.py` `RECALL_FAILED_NOTICE`) 가 놓여
+     싣지 않는다) 를 한 번 남긴다. 회상 블록은 없고, 렌더 앞에 고정 안내 (`modules/boundary.py` `RECALL_FAILED_NOTICE`) 가 놓여
      기억을 불러오지 못했고 `memory_search` 로 찾을 수 있다고 알린다 — 사유는 싣지 않고, `memory_search` 가 광고되지
      않으면 안내도 없다. 모델 요청은 그 밖에는 회상하지 않은 실행과 같다. 예외는 `MEM_001` 이다 — 권한 거부 · 미선언
      space 는 태스크 실패다. 취소와 태스크 마감 (`TO_001`) 은 회상 도중이어도 그대로다

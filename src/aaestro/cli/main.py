@@ -45,6 +45,7 @@ from aaestro.core.errors import (
     raise_detached,
 )
 from aaestro.core.identifiers import identifier_problem
+from aaestro.core.startup import refuse_unsendable_credential
 from aaestro.core.topology import GraphTopology
 from aaestro.decision.calibrate import (
     DEFAULT_TARGET_PRECISION,
@@ -1003,10 +1004,11 @@ def _control_clients(args: argparse.Namespace) -> dict[str, Any]:
         # 여기서 켜지 않으면 정책은 정의만 되고 아무 일도 하지 않는다.
         # 읽기(health/card)만 재시도한다 — invoke 는 부수효과를 낳고
         # node 재시도(NodeSpec.retry)와 곱해진다
-        per_agent = os.environ.get(agent_token_env(name))
-        clients[name] = ControlClient(
-            url, agent=name, token=per_agent or shared, retry=NETWORK_RETRY
-        )
+        token_env = agent_token_env(name)
+        per_agent = os.environ.get(token_env)
+        token = per_agent or shared
+        refuse_unsendable_credential(token or "", [token_env if per_agent else AGENT_TOKEN_ENV])
+        clients[name] = ControlClient(url, agent=name, token=token, retry=NETWORK_RETRY)
     return clients
 
 
@@ -1043,6 +1045,7 @@ def _control_client(args: argparse.Namespace) -> Any:
 
     # 빈 문자열은 미설정과 같게 — --agent-token 과 같은 규칙
     token = getattr(args, "control_token", None) or os.environ.get(CONTROL_TOKEN_ENV) or None
+    refuse_unsendable_credential(token or "", [CONTROL_TOKEN_ENV])
     return ControlClient(getattr(args, "control_url", None) or DEFAULT_CONTROL_URL, token=token)
 
 
