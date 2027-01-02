@@ -25,6 +25,7 @@ from a2a.server.request_handlers.response_helpers import build_error_response
 from a2a.server.tasks import TaskStore
 from a2a.types import a2a_pb2 as pb
 from a2a.utils.errors import (
+    JSON_RPC_ERROR_CODE_MAP,
     A2AError,
     InvalidParamsError,
     InvalidRequestError,
@@ -832,6 +833,8 @@ SDK 가 낸 같은 코드 (예: -32602) 도 든다.
 guard 의 거절은 이 코드를 내지 않는다 (``_refused`` · ``_admit`` 은 -32004) — 두 번 세지 않는다.
 """
 
+_ERROR_OF: Final = {code: error for error, code in JSON_RPC_ERROR_CODE_MAP.items()}
+
 
 class SdkRefusalCounter:
     """Counts the JSON-RPC errors the SDK answers before the guard sees the request.
@@ -841,7 +844,9 @@ class SdkRefusalCounter:
     SDK 는 그 경우 요청마다 traceback 을 stderr 에 직접 쓰고 (``traceback.print_exc``), 깨진
     UTF-8 · 너무 깊은 중첩은 내부 오류 (ERROR + traceback) 로 답합니다. 응답에 되실을 수 없는
     ``id`` (#1277) 와 짝 없는 surrogate 가 든 ``params`` · 배치 (#1296) 도
-    여기서 거절합니다. 바깥의 ``BodyCap`` 이 올린 상한 초과도 여기서 JSON-RPC 거절로 바꿉니다.
+    여기서 거절합니다. SDK 의 거절은 ``data`` · ``message`` 에 받은 값을 되싣으므로 판정 (코드) 만
+    남기고 코드마다 고정된 오류로 바꿔 내보냅니다 (#1304). 바깥의 ``BodyCap`` 이 올린 상한
+    초과도 여기서 JSON-RPC 거절로 바꿉니다.
     """
 
     def __init__(self, app: Any, *, guard: InboundGuard, path: str = "/") -> None:
@@ -881,12 +886,12 @@ class SdkRefusalCounter:
             await self._answer(send, build_error_response(None, error))
             self._counted(-32600)
             return
+        request_id = request.get("id") if isinstance(request, dict) else None
+        # SDK 처럼 문자열 · 정수 id 만 되싣는다
+        returned = request_id if isinstance(request_id, str | int) else None
         if not _params_are_encodable(request):
             # SDK 는 params 오류에 받은 값을 되실어, 그 값이 surrogate 면 -32603 · ERROR 가 된다.
             # params 안의 다른 자리는 SDK 도 -32602 라 모든 자리를 그 코드로 답한다 (#1296)
-            request_id = request.get("id")
-            # SDK 처럼 문자열 · 정수 id 만 되싣는다
-            returned = request_id if isinstance(request_id, str | int) else None
             await self._answer(send, build_error_response(returned, InvalidParamsError()))
             self._counted(-32602)
             return
@@ -900,19 +905,27 @@ class SdkRefusalCounter:
             return {"type": "http.request", "body": body, "more_body": False}
 
         is_json = False
-        chunks: list[bytes] = []
+        held: list[Any] = []
 
         async def observe(message: Any) -> None:
             nonlocal is_json
             if message["type"] == "http.response.start":
                 headers = dict(message.get("headers") or [])
                 is_json = headers.get(b"content-type", b"").startswith(b"application/json")
-            elif message["type"] == "http.response.body" and is_json:
+            if not is_json:
                 # 스트림 (SSE) 은 담지 않는다 — 실행 전 거절은 늘 한 덩어리 JSON 응답이다
-                chunks.append(message.get("body", b""))
-                if not message.get("more_body", False):
-                    self._counted(_error_code(b"".join(chunks)))
-            await send(message)
+                await send(message)
+                return
+            held.append(message)
+            if message["type"] == "http.response.start" or message.get("more_body", False):
+                return
+            code = _error_code(b"".join(found.get("body", b"") for found in held))
+            if code is not None and code in SDK_REFUSALS:
+                self._counted(code)
+                await self._answer(send, build_error_response(returned, _ERROR_OF[code]()))
+                return
+            for found in held:
+                await send(found)
 
         await self._app(scope, replay, observe)
 
@@ -921,11 +934,8 @@ class SdkRefusalCounter:
         await self._answer(send, build_error_response(None, error), close=True)
         self._counted(-32600)
 
-    def _counted(self, code: int | None) -> None:
-        reason = SDK_REFUSALS.get(code) if code is not None else None
-        if reason is None:
-            return
-        self._guard.refused(reason)
+    def _counted(self, code: int) -> None:
+        self._guard.refused(SDK_REFUSALS[code])
         # 요청마다 한 줄이라 DEBUG 다 — 집계는 메트릭이 한다 (형제 ``_refused`` 와 같은 결)
         log.debug(
             "a2a request refused by sdk", a2a_callee=self._guard.server.agent, jsonrpc_code=code

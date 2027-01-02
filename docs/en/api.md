@@ -3310,8 +3310,9 @@ With or without a registry, an agent's A2A port answers two things only: the age
   the guard admitted a request count as well. Besides the size cap above, four refusals are answered before the request reaches the SDK
   and before the caller is checked, all counted as `malformed` and none carrying the received value: an unparseable body
   (`-32700`, `id: null`), a batch — any top-level array (`-32600`, `id: null`, #1296), a request `id` with an unpaired surrogate (`-32600`, `id: null`, #1277), and `params` with an
-  unpaired surrogate anywhere, keys included (`-32602`, #1296). For the
-  requests the SDK itself refuses, the SDK's per-request logs (ERROR with a traceback for some) are dropped — the
+  unpaired surrogate anywhere, keys included (`-32602`, #1296). A request the
+  SDK itself refuses keeps the SDK's error code and the request `id`, but the rest of the error is replaced by a fixed
+  one per code — the SDK would echo received values in `data` or `message` (#1304). For those requests, the SDK's per-request logs (ERROR with a traceback for some) are dropped — the
   metric does the counting. The SDK's internal errors are still logged at ERROR. The caller's name is not a label: it is an unverified claim. The agent card on
   both the Control API and the A2A port advertises no push notifications, since the server refuses
   every push configuration request.
