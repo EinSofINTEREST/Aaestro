@@ -323,6 +323,21 @@ def test_an_unsplittable_upstream_is_a_config_error_without_its_value(url):
     assert "leaked" not in chain_text(exc_info.value)
 
 
+@pytest.mark.parametrize(
+    "url",
+    ["https://user:leaked@api.example:notaport", "https://user:leaked@api.example:99999"],
+)
+def test_a_bad_upstream_port_is_a_config_error_without_the_url(url):
+    """포트 오류 메시지가 URL 을 통째로 실어 userinfo 의 자격이 로그로 나갔다 (#1302)."""
+    with pytest.raises(AaestroError) as exc_info:
+        settings({**REGISTRY, "AAESTRO_EGRESS_ANTHROPIC_UPSTREAM": url})
+
+    assert exc_info.value.code == ErrorCode.CFG_001
+    assert exc_info.value.details == {"settings": ["AAESTRO_EGRESS_ANTHROPIC_UPSTREAM"]}
+    assert "leaked" not in chain_text(exc_info.value)
+    assert "api.example" not in chain_text(exc_info.value)
+
+
 async def test_when_one_part_ends_the_others_are_cancelled():
     cancelled = []
 
