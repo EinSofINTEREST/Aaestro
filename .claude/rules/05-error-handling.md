@@ -264,7 +264,8 @@ VAL_002: 필드 형식 오류 / 노드 `approval` 선언 위반 (`after` 노드�
          모델 요청 (openai-compat 은 `require_encodable`, anthropic 은 SDK 직렬화의 `UnicodeEncodeError`
          를 변환 — 모델 fallback · circuit · 재시도를 움직이지 않는다), 임베딩 요청 (`MEM_003` 이 아니다),
          Memory Service 입구의 문자열 필드 (검색 `query` · 항목 `content` · `latest` 의 `entry_id` — 받은
-         값 없이 400) (#858, `core.errors.require_encodable`). `details.kind: not_encodable` (+ `field` 등 위치만 — 값은
+         값 없이 400) 와 에이전트 쪽 Memory 클라이언트의 요청 본문 (전송 전, #1328)
+         (#858, `core.errors.require_encodable`). `details.kind: not_encodable` (+ `field` 등 위치만 — 값은
          싣지 않고 원인 체인을 끊는다). 전송 전 거절이라 대상의 circuit breaker (peer · MCP 서버 · 결정
          provider) 가 세지 않고 재시도하지 않는다. MCP 는 tool 실패로 모델에 돌아가고 (02 Loop Rules 8),
          결정 쓰임은 unavailable (`reason="error"`) 로 원래 경로로 간다
