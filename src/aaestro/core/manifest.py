@@ -1007,8 +1007,14 @@ class RuntimeSpec(BaseModel):
         for value in values:
             matched = EGRESS_TARGET.fullmatch(value)
             port = value.rpartition(":")[2] if ":" in value else ""
-            # 범위 밖 포트는 어떤 CONNECT 와도 맞지 않는다 — 선언이 조용히 쓸모없어진다
-            if matched is None or (port and not 0 < int(port) < 65536):
+            # 범위 밖 포트 · 63자를 넘는 레이블 · 너무 긴 대상은 어떤 CONNECT 와도 맞지 않는다 —
+            # 선언이 조용히 쓸모없어진다
+            if (
+                matched is None
+                or (port and not 0 < int(port) < 65536)
+                or any(len(label) > 63 for label in value.partition(":")[0].split("."))
+                or not target_is_valid(value)
+            ):
                 raise ValueError("egress destination must be host or host:port without wildcards")
         return values
 

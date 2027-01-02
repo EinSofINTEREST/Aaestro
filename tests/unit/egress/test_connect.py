@@ -10,6 +10,7 @@ import json
 import pytest
 import structlog.testing
 
+from aaestro.access.baselines import declared_egress_target
 from aaestro.access.client import AskOutcome, DecisionSource, Verdict
 from aaestro.access.model import MAX_CREDENTIAL_CHARS, MAX_TARGET_CHARS, AskStatus
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
@@ -528,6 +529,10 @@ async def test_an_unencodable_host_is_refused_without_the_registry_or_a_connecti
         ("0135.0270.0330.042:443", "93.184.216.34"),
         ("[2606:2800:220:1:0:0::1]:443", "2606:2800:220:1::1"),
         ("1.2.3.4.example:443", "1.2.3.4.example"),
+        ("[2606:2800:220:1::1]:8443", "[2606:2800:220:1::1]:8443"),
+        ("2606:2800:220:1::1:8443", "[2606:2800:220:1::1]:8443"),  # 대괄호 없이 보내는 클라이언트
+        ("[::ffff:93.184.216.34]:443", "93.184.216.34"),
+        ("[2606:2800:220:1::1%0]:443", "2606:2800:220:1::1"),
     ],
     ids=[
         "63-label",
@@ -541,10 +546,15 @@ async def test_an_unencodable_host_is_refused_without_the_registry_or_a_connecti
         "octal",
         "long-ipv6",
         "name-like-address",
+        "ipv6-port",
+        "bare-ipv6-port",
+        "mapped",
+        "global-zone",
     ],
 )
 async def test_an_encodable_host_is_still_decided_and_tunnelled(authority, target):
     registry = Registry()
+    assert declared_egress_target(target) == target  # 로그 · 표시에서 옮겨 적은 회수가 걸린다
     registry.allowed.add(target)
     async with echo_upstream() as upstream:
         proxy, opened = proxy_for(registry, upstream)
@@ -580,6 +590,33 @@ async def test_a_utf8_host_is_never_taken_for_the_name_it_spells(host, status, a
     assert answered == status
     assert [target for _, target in registry.asked] == asked
     assert opened == []
+
+
+@pytest.mark.parametrize(
+    "authority",
+    [
+        "93.184\xad.216.34:443",  # 서식 문자가 지워지면 주소다
+        "[2001:db8::1%\xad0]:443",
+        "evil.example:8443:443",  # ``evil.example:8443`` 의 허용을 빌린다
+        "evil.example/x:443",
+        "[v1.a:b]:443",
+        "[::1]443",
+        "evil.example:4_43",
+        "evil.example:+443",
+        "evil.example:\xa0443",
+    ],
+)
+async def test_an_authority_that_is_not_a_host_and_port_is_never_decided(authority):
+    registry = Registry()
+    async with running(ConnectProxy(access=registry)) as port:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        auth = "Proxy-Authorization: Bearer cred-researcher"
+        writer.write(f"CONNECT {authority} HTTP/1.1\r\n{auth}\r\n\r\n".encode("latin-1"))
+        answer = (await reader.read()).decode()
+        writer.close()
+
+    assert answer.startswith("HTTP/1.1 400 ") and "VAL_002" in answer
+    assert registry.asked == []
 
 
 @pytest.mark.parametrize("host", ["evªil.example", "ev\xadail.example", "a´b.example"])

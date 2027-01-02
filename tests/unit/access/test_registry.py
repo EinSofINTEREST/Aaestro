@@ -350,7 +350,7 @@ def test_a_rule_on_the_connected_name_covers_every_spelling_of_it(
 @pytest.mark.parametrize(
     "written",
     ["evil.example:", "EVIL.example.:", "ｅvil.example:",
-     "evil.example：", "evil.example：443", "ｅvil.example﹕４４３"],
+     "evil.example：", "evil.example：443", "ｅvil.example﹕443"],
 )  # fmt: skip
 @pytest.mark.parametrize("record", ["ask", "revoke"])
 def test_a_rule_with_an_empty_port_covers_the_declared_url(registry, workspace, written, record):
@@ -383,9 +383,9 @@ def test_a_grant_with_an_empty_port_opens_the_default_https_target(registry, ste
         ("[::1]:", "::1"),
         ("2001:db8::", "2001:db8::"),  # 대괄호 없는 IPv6 의 끝 콜론은 주소의 일부다
         ("evil.example：8443", "evil.example:8443"),
-        ("[::1]：8443", "::1:8443"),
+        ("[::1]：8443", "[::1]:8443"),
         ("[fe80::1%ｌｏ]", "fe80::1%lo"),  # 대괄호 안의 zone 이름도 URL 과 같은 이름이 된다
-        ("[fe80::1%ｌｏ]:8443", "fe80::1%lo:8443"),
+        ("[fe80::1%ｌｏ]:8443", "[fe80::1%lo]:8443"),
         ("evil.example:65535", "evil.example:65535"),
         ("_dmarc.evil.example", "_dmarc.evil.example"),
     ],
@@ -401,6 +401,10 @@ def test_only_the_empty_port_of_a_host_is_dropped(written, target):
         "evil.example:443:", "evil.example::", "한글.example::", "[::1", "[::1]x", "::1]",
         ":", ":443", "：", "[]:443", ".", ".:443",
         "evil.example⩴443",  # 글자 하나가 콜론 여럿이 된다 — 어떤 URL 도 이 이름을 대지 못한다
+        # 포트는 ASCII 숫자만 — int() 는 이것을 모두 받는다
+        "[::1]8443", "evil.example:4_43", "evil.example: 443", "evil.example:+443",
+        "evil.example:４４３",
+        "evil.example]", "v1.a:b", "[v1.a:b]:8443", "[::1%é]",  # 콜론이 든 호스트는 IPv6 뿐이다
         "evil.example:https", "evil.example:0", "evil.example:65536", "evil.example:-1",
         "https://evil.example/mcp", "evil.example/mcp", "user@evil.example",
         "1:2:3", "a..b", "a" * 64 + ".example", "한" * 60 + ".example",
@@ -446,7 +450,7 @@ def test_a_rule_on_an_address_covers_every_spelling_of_it(
     registry, workspace, host, rules, target, port
 ):
     """해석기는 숫자 하나 · 16진 · 8진도 주소로 읽는다 — 표준형으로 회수해도 막혀야 한다 (#1312)."""
-    target += port
+    target = f"[{target}]{port}" if port and ":" in target else target + port
     registry.baselines = {
         ResourceKind.EGRESS: declare_mcp(workspace, f"https://{host}{port}/mcp"),
     }
@@ -462,8 +466,7 @@ def test_a_rule_on_an_address_covers_every_spelling_of_it(
 
 def test_a_numeric_address_in_runtime_egress_is_declared_by_its_standard_form(workspace):
     document = agent(WORKER)
-    # 63자를 넘는 레이블은 CONNECT 가 거절한다 — 그 선언 하나로 나머지 판정이 터지지 않는다
-    document["spec"]["runtime"] = {"egress": ["0x5db8d822:8443", "a" * 64, "api.x"]}
+    document["spec"]["runtime"] = {"egress": ["0x5db8d822:8443", "api.x"]}
     write(workspace / "agents" / WORKER / "manifest.yaml", document)
 
     declared = EgressBaseline(Catalog.under(workspace)).declared_for(WORKER)
@@ -474,11 +477,72 @@ def test_a_numeric_address_in_runtime_egress_is_declared_by_its_standard_form(wo
 @pytest.mark.parametrize(
     "host",
     ["1.2.3.4.example", "093.184.216.34", "4294967296", "1.2.3.256", "1.2.3.4.5", "1e3", "0x",
-     "0xg", "fe80:0::1%lo"],
+     "0xg", "1.2.3.4%0"],
 )  # fmt: skip
 def test_a_host_the_resolver_looks_up_as_a_name_keeps_its_spelling(host):
-    """zone 이 붙은 주소도 적힌 대로다 — 해석기의 답에는 zone 이 없다."""
     assert egress_target(host) == host
+
+
+@pytest.mark.parametrize(
+    ("host", "name"),
+    [
+        ("::ffff:93.184.216.34", "93.184.216.34"),
+        ("::FFFF:5db8:d822", "93.184.216.34"),
+        ("::ffff:93.184.216.34%1", "93.184.216.34"),
+        ("2606:2800:220:1::1%0", "2606:2800:220:1::1"),
+        ("2606:2800:220:1:0:0:0:1%eth0", "2606:2800:220:1::1"),
+        ("fe80::1%1", "fe80::1%1"),  # 링크 로컬은 zone 이 다르면 다른 호스트다
+        ("fe80:0::1%lo", "fe80::1%lo"),
+        (
+            "64:ff9b::5db8:d822",
+            "64:ff9b::5db8:d822",
+        ),  # NAT64 는 게이트웨이가 정한다 — 합치지 않는다
+    ],
+)
+@pytest.mark.parametrize("port", ["", ":8443"])
+def test_a_spelling_that_reaches_the_same_host_is_the_same_target(
+    registry, workspace, host, name, port
+):
+    """IPv4 매핑 · 전역 주소의 zone 은 연결되는 호스트를 바꾸지 않는다 (#1312)."""
+    url = f"https://[{host}]{port}/mcp"
+    registry.baselines = {ResourceKind.EGRESS: declare_mcp(workspace, url)}
+    target = url_target(url)
+    assert target is not None
+    assert registry.decide(WORKER, ResourceKind.EGRESS, target).outcome is Outcome.ALLOW
+
+    bracketed = f"[{name}]{port}" if ":" in name else f"{name}{port}"
+    rule = registry.revoke(WORKER, ResourceKind.EGRESS, bracketed, reason="r")
+
+    assert rule.target == target
+    assert registry.decide(WORKER, ResourceKind.EGRESS, target).outcome is Outcome.DENY
+
+
+_NAMED_HOSTS = [
+    "evil.example", "evil.example.", "ｅvil.example", "a_b.example", "1.2.3.4.example",
+    "93.184.216.34", "1572395042", "1572395042.", "0x5db8d822", "[2001:db8::1]",
+    "[2001:db8::2:3:4:5]", "[2001:db8:1:2:3:4:5:6]", "[2001:db8:1::]", "[::]", "[::1]",
+    "[::ffff:93.184.216.34]", "[64:ff9b::1.2.3.4]", "[2606:2800:220:1::1%0]", "[fe80::1%1]",
+    "[::1%.]",  # zone 의 점은 이름의 끝 점이 아니다
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("port", ["", ":443", ":80", ":8443", ":18443", ":65535"])
+@pytest.mark.parametrize("host", _NAMED_HOSTS)
+def test_a_displayed_target_revokes_itself(registry, workspace, host, port):
+    """웹 UI 의 회수는 표시된 대상을 그대로 보낸다 — 거절되거나 다른 대상이 되면 막지 못한다."""
+    registry.baselines = {
+        ResourceKind.EGRESS: declare_mcp(workspace, f"https://{host}{port}/mcp"),
+    }
+    [(shown, _)] = registry.baselines[ResourceKind.EGRESS].declared_for(WORKER)
+    assert declared_egress_target(shown) == shown
+
+    assert registry.revoke(WORKER, ResourceKind.EGRESS, shown, reason="r").target == shown
+
+    assert registry.decide(WORKER, ResourceKind.EGRESS, shown).outcome is Outcome.DENY
+
+
+def test_an_address_with_a_port_is_not_another_address():
+    assert url_target("https://[2001:db8::1]:8443/") != url_target("https://[2001:db8::1:8443]/")
 
 
 def test_a_rule_and_a_url_name_the_same_host_for_every_bmp_character():

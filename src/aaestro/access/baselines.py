@@ -13,7 +13,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import ipaddress
 import re
 import socket
@@ -374,24 +373,63 @@ def egress_target(host: str, port: int = HTTPS_PORT) -> str:
     """판정 대상 이름 — 443 은 생략한다. 선언과 CONNECT 가 같은 이름을 쓰게 한 곳에서 정한다.
 
     주소로 읽히는 호스트는 표준형이다 (#1312) — ``1572395042`` 로 적힌 선언이 ``93.184.216.34`` 의
-    회수를 비껴가지 않게.
+    회수를 비껴가지 않게. 포트가 붙은 IPv6 는 대괄호로 묶는다 — 이어 붙이면 다른 주소로 읽힌다.
+    낸 대상을 ``declared_egress_target`` 에 도로 넣으면 같은 대상이다: 표시된 그대로 회수한다.
     """
-    host = _standard_address(host.lower()).rstrip(".")
-    return host if port == HTTPS_PORT else f"{host}:{port}"
+    host = _standard_address(host.lower())
+    if port == HTTPS_PORT:
+        return host
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
 
 
 def _standard_address(host: str) -> str:
-    """주소면 표준형, 이름이면 그대로 — 연결할 때와 같은 해석기에 DNS 질의 없이 묻는다.
-
-    ``ipaddress`` 는 숫자 하나 · 16진 · 8진 · 점 셋 미만을 주소로 읽지 않아 해석기와 어긋난다.
-    """
-    if "%" in host:  # 해석기의 답에는 zone 이 없다 — 다른 zone 이 같은 대상이 되지 않게 둔다
-        return host
+    """주소면 표준형, 이름이면 그대로 — 같은 호스트에 닿는 표기는 한 이름이 된다."""
+    if ":" not in host:
+        host = host.rstrip(".")  # 이름의 끝 점만 — IPv6 의 끝 점은 zone 의 글자다
+        # ipaddress 는 숫자 하나 · 16진 · 8진 · 점 셋 미만을 주소로 읽지 않아 해석기와 어긋난다 —
+        # 연결할 때와 같은 해석기에 DNS 질의 없이 묻는다
+        try:
+            found = socket.getaddrinfo(
+                host, None, type=socket.SOCK_STREAM, flags=socket.AI_NUMERICHOST
+            )
+        except (OSError, ValueError):  # 이름이거나 인코딩할 수 없는 값
+            return host
+        return str(found[0][4][0])
     try:
-        found = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM, flags=socket.AI_NUMERICHOST)
-    except (OSError, ValueError):  # 이름이거나 인코딩할 수 없는 값
+        address = ipaddress.IPv6Address(host)
+    except ValueError:
         return host
-    return str(ipaddress.ip_address(found[0][4][0]))
+    if address.ipv4_mapped is not None:
+        return str(address.ipv4_mapped)
+    # zone 은 링크 로컬에서만 호스트를 가른다 — 해석기에 물으면 인터페이스 유무로 답이 갈린다
+    return str(address) if address.is_link_local else str(address).partition("%")[0]
+
+
+def target_host(host: str | None) -> str:
+    """해석기가 찾는 이름 (``ascii_host``) — 선언 URL · 운영자 규칙 · CONNECT 가 함께 쓴다 (#1312).
+
+    한쪽만 받는 이름은 선언되고도 회수할 수 없다.
+
+    Raises:
+        ValueError: 인코딩할 수 없거나, URL 구분자가 들었거나, 콜론이 들었는데 IPv6 가 아니다.
+    """
+    name = ascii_host(host)
+    if set(name) & set("/?#@[]"):
+        raise ValueError("host has a url delimiter")
+    if ":" in name:
+        ipaddress.IPv6Address(name)
+    return name
+
+
+def target_port(port: str) -> int:
+    """포트 — ASCII 숫자만. ``int`` 는 ``4_43`` · ``+443`` · 전각 숫자도 받는다.
+
+    Raises:
+        ValueError: 숫자가 아니거나 범위 밖이다.
+    """
+    if not re.fullmatch("[0-9]{1,5}", port) or not 0 < int(port) < 65536:
+        raise ValueError("port is not a valid port number")
+    return int(port)
 
 
 def declared_egress_target(value: str) -> str:
@@ -406,20 +444,17 @@ def declared_egress_target(value: str) -> str:
     value = value.translate(_COLONS)
     # CONNECT 의 _split_authority 와 같게 대괄호를 벗긴다 — 닫는 대괄호가 없는 깨진 값은 아래로 둔다
     if value.startswith("[") and "]" in value:
-        host, _, port = value[1:].partition("]")
-        port = port.removeprefix(":")
+        host, _, rest = value[1:].partition("]")
+        if rest and not rest.startswith(":"):
+            raise ValueError("bracketed host is followed by something other than a port")
+        port = rest[1:]
     elif value.count(":") > 1 and not value.startswith("["):
         host, port = value, ""  # 대괄호 없는 IPv6 — 끝 조각은 포트가 아니다
     else:
         host, _, port = value.rpartition(":") if ":" in value else (value, "", "")
     # 포트를 뗀 이름만 바꾼다 — url_target 과 같은 순서다 (대괄호 안의 zone 이름 포함)
-    host = ascii_host(host)
-    if ":" in host:
-        ipaddress.ip_address(host)  # 콜론이 든 호스트는 IPv6 뿐이다 — 아니면 ValueError
-    number = int(port) if port else HTTPS_PORT
-    target = egress_target(host, number)
-    # URL 의 호스트에 올 수 없는 글자만 거른다 — URL 로 선언되는 이름은 모두 회수할 수 있어야 한다
-    if not 0 < number < 65536 or set(host) & set("/?#@[") or not target_is_valid(target):
+    target = egress_target(target_host(host), target_port(port) if port else HTTPS_PORT)
+    if not target_is_valid(target):
         raise ValueError("egress target is not host[:port]")
     return target
 
@@ -457,12 +492,8 @@ class EgressBaseline:
 
     @staticmethod
     def declared(manifest: AgentManifest) -> frozenset[str]:
-        targets = set()
-        for entry in manifest.spec.runtime.egress:
-            # 스키마를 지나도 해석할 수 없는 이름 (63자를 넘는 레이블) 은 CONNECT 도 거절한다 —
-            # 그 선언 하나로 판정이 터지지 않게 건너뛴다 (url_target 의 None 과 같다)
-            with contextlib.suppress(ValueError):
-                targets.add(declared_egress_target(entry))
+        # 읽히지 않는 항목은 매니페스트 스키마가 거절했다 (RuntimeSpec.egress)
+        targets = {declared_egress_target(entry) for entry in manifest.spec.runtime.egress}
         for server in manifest.spec.mcp.servers:
             target = url_target(server.url) if server.url is not None else None
             if target is not None:
@@ -527,11 +558,11 @@ def url_target(url: str) -> str | None:
     """
     try:
         parts = with_ascii_host(urlsplit(url))
-        port = parts.port
+        host, port = target_host(parts.hostname), parts.port
     except ValueError:  # UnicodeError 포함
         return None
     default = HTTPS_PORT if parts.scheme == "https" else HTTP_PORT
-    target = egress_target(str(parts.hostname), port or default)
+    target = egress_target(host, port or default)
     return target if target_is_valid(target) else None
 
 
@@ -601,5 +632,7 @@ __all__ = [
     "declared_egress_target",
     "egress_target",
     "legacy_egress_target",
+    "target_host",
+    "target_port",
     "url_target",
 ]

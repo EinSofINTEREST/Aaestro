@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 import structlog
 
-from aaestro.access.baselines import egress_target
+from aaestro.access.baselines import egress_target, target_host, target_port
 from aaestro.access.client import DecisionSource
 from aaestro.access.model import (
     MAX_CREDENTIAL_CHARS,
@@ -35,7 +35,6 @@ from aaestro.access.model import (
     target_is_valid,
 )
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
-from aaestro.core.manifest import ascii_host
 
 if TYPE_CHECKING:
     from aaestro.access.client import AskOutcome, Verdict
@@ -184,14 +183,6 @@ async def resolve(host: str, port: int) -> list[str]:
     return list(dict.fromkeys(str(info[4][0]) for info in infos))
 
 
-def _encoded(host: str) -> str | None:
-    """해석기가 찾는 이름 (``ascii_host``) — 인코딩할 수 없으면 None."""
-    try:
-        return ascii_host(host)
-    except UnicodeError:
-        return None
-
-
 def _is_reserved(host: str) -> bool:
     """``.invalid`` 로 끝나는 이름인가 — ``host`` 는 해석기가 찾는 이름이다 (#1301)."""
     name = host.rstrip(".")
@@ -255,13 +246,14 @@ class ConnectProxy:
         except ValueError:
             await _respond(writer, refusal(400, ErrorCode.VAL_002, "invalid CONNECT authority"))
             return
-        # 선언 · 규칙과 같은 이름으로 판정하고 그 이름을 해석한다 (#1312)
-        host = _encoded(written)
-        target = egress_target(host or "", port)
-        # 적힌 표기도 본다 — 변환이 지우는 서식 문자 (soft hyphen) 가 든 이름을 받지 않게
-        if host is None or not (
-            target_is_valid(egress_target(written, port)) and target_is_valid(target)
-        ):
+        try:
+            # 선언 · 규칙과 같은 이름으로 판정하고 그 이름을 해석한다 (#1312)
+            host = target_host(written)
+            target = egress_target(host, port)
+        except ValueError:
+            host = target = ""
+        # 적힌 글자도 본다 — 변환이 지우는 서식 문자 (soft hyphen) 가 든 이름을 받지 않게
+        if not (target_is_valid(written) and target_is_valid(target)):
             # 레지스트리가 400 으로 거절할 대상이나 해석할 수 없는 이름 (#1249) — 묻지 않고
             # 거절한다. 값은 싣지 않는다 (#790)
             log.warning(
@@ -438,14 +430,12 @@ def _parse(head: bytes) -> tuple[str, str, dict[str, str]]:
 
 def _split_authority(authority: str) -> tuple[str, int]:
     if authority.startswith("["):
-        host, _, rest = authority[1:].partition("]")
-        port = rest.removeprefix(":")
+        host, _, port = authority[1:].rpartition("]:")
     else:
         host, _, port = authority.rpartition(":")
-    number = int(port)
-    if not host or not 0 < number < 65536:
-        raise ValueError(authority)
-    return host, number
+    if not host:
+        raise ValueError("authority has no host")
+    return host, target_port(port)
 
 
 def _credential(headers: dict[str, str]) -> str:
