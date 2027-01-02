@@ -1710,7 +1710,8 @@ class DeploymentManager:
     async def _fetch_to_stop(self, deployment_id: str) -> DeploymentRecord:
         """해체가 쓸 기록 — `fetch` 와 같되 맞춤 쓰기 실패가 해체를 막지 않는다 (#1317).
 
-        해체는 끝에 기록을 조건 없이 새로 쓰므로 맞춤 쓰기가 빠져도 된다. 읽기 실패는 올린다.
+        해체는 끝에 기록을 조건 없이 새로 쓰므로 맞춤 쓰기가 빠져도 된다. 포기하면 기록을 한 번
+        다시 읽는다. 첫 읽기 실패는 올린다.
         """
         record = await self.stored(deployment_id)
         try:
@@ -1724,7 +1725,15 @@ class DeploymentManager:
             self._bind_log(record).warning(
                 "deployment record not refreshed; teardown continues", error_code=_code(err)
             )
-            return self._refreshed(record) or record
+        try:
+            # 재시도하는 사이 다른 control plane 이 LOST 와 남은 이름을 적었을 수 있다
+            record = await self.stored(deployment_id)
+        except Exception as err:  # noqa: BLE001 — 위와 같다
+            self._bind_log(record).warning(
+                "deployment record not read again; teardown uses the first read",
+                error_code=_code(err),
+            )
+        return self._refreshed(record) or record
 
     async def _labeled_names(self, deployment_id: str) -> set[str]:
         """이 배포의 라벨을 단 컨테이너의 에이전트 — 기록이 빠뜨린 이름을 찾는다 (#1261).
