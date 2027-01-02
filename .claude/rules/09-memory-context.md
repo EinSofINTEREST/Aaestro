@@ -429,9 +429,12 @@ agentd 가 태스크 프롬프트를 구성할 때:
    - **임베딩 입력 상한** (#1295): manifest 가 부착한 memoryset 이 `index.embedding.max_input_chars` 를 선언하면 2000 과
      선언값 중 가장 작은 것으로 자른다 (선언 없는 space 는 제한 없음). agentd 가 보는 것은 manifest 의 space 뿐이라
      group · global · run space 의 선언은 반영되지 않는다. 그래도 임베딩 endpoint 가 질의를 거절하면 (`MEM_003`,
-     `details.status` 400 · 413) 반으로 줄여 최대 3번 다시 검색하고 (WARN, `attempt` · `max_attempts` 와 길이만), 그래도
+     `details.status` 400 · 413 · 422) 반으로 줄여 최대 3번 다시 검색하고 (WARN, `attempt` · `max_attempts` 와 길이만), 그래도
      실패하면 마지막 실패를 올린다. 입력을 바꾸는 축소라 05 의 재시도 (backoff) 가 아니다. 명시적 검색
-     (`memory_search` · HTTP) 은 자르지도 줄이지도 않는다
+     (`memory_search` · HTTP) 은 자르지도 줄이지도 않는다. 거절된 시도마다 Memory Service 의 search `failed` 메트릭과
+     감사 줄이 하나씩 남는다 (축소로 성공한 회상도 `failed` 가 남는다) — `aaestro_memory_recall_injected_tokens` 는 성공한
+     태스크당 1회 그대로다. 한계: 입력 탓이 아닌 거절 (모델 이름 오류 등) 에서도 태스크마다 최대 4번 호출한다.
+     그 밖의 status 로 거절하는 endpoint 와 상한이 250자 미만인 모델은 `max_input_chars` 를 선언해야 한다
    - **회상 필터** (선택, manifest `spec.decision.recall_filter`): 검색 상위 k 를 결정 모델에
      "이 기억이 지금 태스크에 직접 쓸모가 있는가"(predicate) 로 **한 요청에** 묻고, `reject`
      는 뺀다. `uncertain` 은 `keep`(기본) — 검색 점수가 이미 통과시킨 것을 결정 모델이

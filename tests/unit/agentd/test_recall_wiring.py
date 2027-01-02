@@ -187,10 +187,14 @@ async def test_query_within_the_limit_is_sent_unchanged_and_not_warned(monkeypat
 
 
 async def test_lone_surrogate_in_the_task_input_is_replaced_in_the_query(monkeypatch):
-    """짝 없는 surrogate 는 JSON 전송에서 터져 회상 · 태스크가 ``MEM_004`` 로 끝났다 (#1295)."""
+    """회상이 실패하지 않는다 — 치환된 질의로 검색된다 (#1295).
+
+    전에는 JSON 전송 인코딩이 터져 회상이 ``MEM_004`` 로 실패했다. 회상만 본다: 모델은 대역이고,
+    그 값을 프롬프트에 렌더하는 태스크는 모델 요청 인코딩에서 여전히 ``VAL_002`` 로 끝난다.
+    """
     result, queries, _ = await recall_through_client(monkeypatch, {"q": "alpha \ud800 beta"})
 
-    assert result.status.value == "completed", result.error
+    assert result.error is None
     assert queries == ['{"q": "alpha ? beta"}']
 
 
@@ -221,14 +225,19 @@ def registry_with(tmp_path, **limits):
     return make_manifest(spec={"memory": {"spaces": spaces}}), ModuleRegistry.under(tmp_path)
 
 
-async def execute_recalling(manifest, registry, app_or_handler, *, token="opaque", chars=3000):
+LONG_INPUT = {"q": "가" * 3000}
+
+
+async def execute_recalling(
+    manifest, registry, app_or_handler, *, token="opaque", task_input=LONG_INPUT
+):
     """실행기 → ``_task_recall`` (실제 정책 · 상한) → ``HttpMemoryAccess`` — (결과, WARN 목록)."""
     async with httpx.AsyncClient(transport=app_or_handler) as client:
         access = HttpMemoryAccess(base_url="http://memory", token=token, client=client)
         recall = agentd._task_recall(manifest, registry, access)
         executor = make_executor([text("done")], recall=recall)
         with capture_logs() as logs:
-            result = await executor.execute(make_task(input={"q": "가" * chars}))
+            result = await executor.execute(make_task(input=task_input))
     shrunk = [line for line in logs if line["event"].startswith("recall query refused")]
     return result, shrunk, executor
 
@@ -272,7 +281,7 @@ async def test_the_query_follows_the_smallest_declared_embedding_limit(tmp_path,
     assert shrunk == []
 
 
-@pytest.mark.parametrize("status", [400, 413])
+@pytest.mark.parametrize("status", [400, 413, 422])
 async def test_a_query_over_an_undeclared_limit_is_shortened_until_it_fits(tmp_path, status):
     """실제 서비스 · 임베더를 지난다 — 거절 status 가 agentd 까지 오는 모양도 함께 고정한다."""
     embedded: list[int] = []
@@ -336,7 +345,37 @@ async def test_shortening_gives_up_with_the_last_failure(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("code", "status"), [("MEM_003", "500"), ("MEM_003", "401"), ("MEM_004", "400")]
+    ("task_input", "lengths"),
+    [
+        ({}, [2, 1]),  # 한 글자는 더 줄지 않는다 — 같은 요청을 되풀이하지 않는다
+        ({"q": ""}, [9, 4, 2, 1]),  # 홀수는 내림한다
+    ],
+)
+async def test_a_short_query_is_only_searched_again_when_it_got_shorter(
+    tmp_path, task_input, lengths
+):
+    queries: list[str] = []
+
+    result, shrunk, _ = await execute_recalling(
+        *registry_with(tmp_path, first=None), service_refusing(queries), task_input=task_input
+    )
+
+    assert [len(query) for query in queries] == lengths
+    assert [line["next_query_chars"] for line in shrunk] == lengths[1:]
+    assert result.error.code == ErrorCode.MEM_003
+
+
+@pytest.mark.parametrize(
+    ("code", "status"),
+    [
+        ("MEM_003", "500"),
+        ("MEM_003", "503"),
+        ("MEM_003", "401"),
+        ("MEM_003", "403"),
+        ("MEM_003", "404"),
+        ("MEM_003", "429"),
+        ("MEM_004", "400"),
+    ],
 )
 async def test_other_recall_failures_are_not_searched_again(tmp_path, code, status):
     queries: list[str] = []

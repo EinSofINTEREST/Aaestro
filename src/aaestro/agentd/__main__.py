@@ -97,7 +97,7 @@ RECALL_QUERY_MAX_CHARS = 2000
 
 # 임베딩 endpoint 가 질의를 거절하면 반씩 줄여 다시 검색한다 — 2000 → 1000 → 500 → 250 (#1295)
 RECALL_QUERY_MAX_ATTEMPTS = 4
-EMBEDDING_REFUSED_STATUSES = frozenset({"400", "413"})
+EMBEDDING_REFUSED_STATUSES = frozenset({"400", "413", "422"})
 
 
 def load_manifest(path: Path) -> AgentManifest:
@@ -675,9 +675,10 @@ async def _search_shrinking(
                 err.code == ErrorCode.MEM_003
                 and str(err.details.get("status")) in EMBEDDING_REFUSED_STATUSES
             )
-            if not refused or attempt >= RECALL_QUERY_MAX_ATTEMPTS:
+            # 한 글자는 더 줄지 않는다 — 같은 요청을 되풀이하지 않는다
+            if not refused or attempt >= RECALL_QUERY_MAX_ATTEMPTS or len(query) <= 1:
                 raise
-            shorter = query[: (len(query) + 1) // 2]
+            shorter = query[: len(query) // 2]
             log.warning(
                 "recall query refused by the embedding endpoint, searching with a shorter one",
                 agent=agent,

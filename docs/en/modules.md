@@ -447,8 +447,12 @@ judged cleanup — there is no TTL), and recall defaults (k, min score, token bu
 Service search limit (`MOD_003` above it). `index.embedding.max_input_chars` (optional, a positive integer) declares
 the embedding model's input limit in characters: the auto-recall query, always cut at 2000 characters, is cut at the
 smallest value declared by the memorysets in the agent's manifest. Limits declared on group, global or graph spaces
-are not visible to the agent. If the embedding endpoint still refuses the query (`400` or `413`), auto-recall halves
-it and searches again, up to three times. Explicit searches are never cut. Attachment location must match the
+are not visible to the agent. If the embedding endpoint still refuses the query (`400`, `413` or `422`), auto-recall halves
+it and searches again, up to three times. Explicit searches are never cut. Each refused attempt leaves one `failed`
+search metric and audit line in the Memory Service, even when a shorter query then succeeds. One of these refusals
+caused by something else (e.g. a wrong model name) also costs up to four calls per task. Declare `max_input_chars` for an endpoint that
+refuses with any other status and for a model whose limit is below 250 characters. An unpaired surrogate in the task
+input is replaced with `?` in the auto-recall query; an explicit search that contains one is refused (`VAL_002`). Attachment location must match the
 scope: manifest (local), graph (run), `groups/<name>.yaml` (group),
 `groups/global.yaml` (global).
 Deploy validation enforces it (`MOD_003` on a mismatch, `MOD_001` for a group or graph space that
