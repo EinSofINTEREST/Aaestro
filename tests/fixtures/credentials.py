@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+PADDED = ["front-back ", " front-back", "front-back\xa0", "front-back\n"]
+"""양끝 공백 — 몰래 다듬지 않고 거절한다."""
 UNSENDABLE = [
-    f"front-{bad}-back" for bad in ("가", "Ā", "\udcff", "\n", "\r", "\x00", "\t", "\x7f", "\x85")
+    *PADDED,
+    *(
+        f"front-{bad}-back"
+        for bad in ("가", "Ā", "\udcff", "\n", "\r", "\x00", "\t", "\x7f", "\x85")
+    ),
 ]
-"""앞뒤 글자를 둔다 — 진입점이 양끝 공백을 다듬어도 검사 대상이 남는다."""

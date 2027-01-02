@@ -57,7 +57,7 @@ def test_registry_mode_builds_a_memory_client(monkeypatch):
     assert client.metrics is metrics, "노출되지 않는 계측기에 쓰면 아무도 못 본다"
 
 
-@pytest.mark.parametrize("token", UNSENDABLE)
+@pytest.mark.parametrize("token", [*UNSENDABLE, " "])
 def test_an_enforcer_token_a_header_cannot_carry_refuses_to_start(monkeypatch, token):
     """뜨면 판정마다 터진다 (#1292)."""
     monkeypatch.setenv(ACCESS_URL_ENV, "http://control-plane:8700")

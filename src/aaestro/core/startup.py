@@ -37,15 +37,19 @@ def refuse_unsendable_credential(secret: str, settings: list[str], where: str = 
 
     자격은 latin-1 바이트로 나간다 — 그 밖의 글자가 들면 요청마다 실패한다. 제어 문자는
     자격에 있을 수 없는 글자라 오설정으로 본다 — 개행 · CR · NUL 은 전송도 되지 않아 요청마다
-    일시 장애로 보인다 (#1285 · #1292). 값은 싣지 않는다 — 위치 (설정 이름 · ``where``) 만.
+    일시 장애로 보인다 (#1285 · #1292). 끝 공백도 전송이 거절한다 — 양끝 공백은
+    몰래 다듬지 않고 거절한다 (#1292). 값은 싣지 않는다 — 위치 (설정 이름 · ``where``) 만.
 
     Raises:
-        AaestroError: CONFIG/``CFG_001`` on a control character or one outside latin-1.
+        AaestroError: CONFIG/``CFG_001`` on a control character, one outside latin-1, or surrounding
+            whitespace.
     """
     if any(unicodedata.category(char) == "Cc" for char in secret):
         problem = "a control character, which no credential contains — check the setting"
     elif any(ord(char) > 0xFF for char in secret):  # 인코딩해 보면 그 예외가 값을 싣는다
         problem = "a character that latin-1 cannot carry in a request header"
+    elif secret != secret.strip():
+        problem = "leading or trailing whitespace"
     else:
         return
     raise AaestroError(

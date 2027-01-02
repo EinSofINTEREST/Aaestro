@@ -33,7 +33,7 @@ def test_the_proxy_does_not_start_without_the_registry():
     assert exc_info.value.code == ErrorCode.CFG_001
 
 
-@pytest.mark.parametrize("token", UNSENDABLE)
+@pytest.mark.parametrize("token", [*UNSENDABLE, " "])
 def test_an_enforcer_token_a_header_cannot_carry_refuses_to_start(token):
     """뜨면 판정마다 터진다 (#1292)."""
     with pytest.raises(AaestroError) as caught:

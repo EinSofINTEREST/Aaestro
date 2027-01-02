@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 
 import httpx
 import pytest
 
+from aaestro.access.client import AccessClient, DecisionSource
 from aaestro.access.model import Effect, ResourceKind
 from aaestro.access.registry import AccessRegistry
 from aaestro.access.steward import PermissionAgent
@@ -294,13 +296,35 @@ def test_the_agent_does_not_start_without_its_identity(monkeypatch):
 
 
 @pytest.mark.parametrize("identity", UNSENDABLE)
-def test_an_identity_a_header_cannot_carry_refuses_to_start(identity):
+def test_an_identity_a_header_cannot_carry_refuses_to_start(monkeypatch, identity):
+    # NUL 은 진짜 환경변수에 못 들어가므로 매핑을 갈아 끼운다
+    monkeypatch.setattr(os, "environ", {**os.environ, "AAESTRO_ACCESS_CREDENTIAL": identity})
+
     with pytest.raises(AaestroError) as caught:
-        PermissionAgent(base_url="http://cp", credential=identity)
+        PermissionAgent(base_url="http://cp")
 
     assert caught.value.code == ErrorCode.CFG_001
     assert caught.value.details == {"settings": ["AAESTRO_ACCESS_CREDENTIAL"]}
     assert "front" not in chain_text(caught.value)
+
+
+async def test_a_latin_1_enforcer_token_is_accepted_by_the_registry(registry):
+    """보낸 바이트를 control plane 이 같은 글로 읽어야 한다 — 전송만 보면 401 을 놓친다 (#1292)."""
+    app = create_app(
+        InMemoryRunStore(), catalog=registry.catalog, token="control", access=registry,
+        enforcer_token="enforcer-é",
+    )  # fmt: skip
+    client = AccessClient(
+        base_url="http://cp",
+        enforcer_token="enforcer-é",
+        component="egress",
+        http=httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://cp"),
+    )
+
+    found = await client.identify(registry.issue_identity(WORKER, "dep-1"))
+    await client.aclose()
+
+    assert found == (WORKER, DecisionSource.FRESH)
 
 
 @pytest.mark.parametrize("ttl", [float("inf"), float("nan")])

@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
@@ -19,6 +20,7 @@ from typing import Any
 # 정의는 core/identifiers (manifest 도 쓴다) — 옛 import 경로를 위해 다시 내보낸다
 from aaestro.core.identifiers import MAX_TARGET_CHARS as MAX_TARGET_CHARS
 from aaestro.core.identifiers import target_is_valid as target_is_valid
+from aaestro.core.startup import refuse_unsendable_credential
 from aaestro.observability.logging import mask_secrets
 
 ACCESS_CREDENTIAL_ENV = "AAESTRO_ACCESS_CREDENTIAL"  # noqa: S105 — 키 이름이지 값이 아니다
@@ -26,6 +28,21 @@ ACCESS_CREDENTIAL_ENV = "AAESTRO_ACCESS_CREDENTIAL"  # noqa: S105 — 키 이름
 MAX_CREDENTIAL_CHARS = 512
 """레지스트리가 받는 자격의 최대 길이 (글자 수) — 강제 지점은 넘는 자격을 묻기 전에 거른다 (#775).
 호출자가 고른 값이 레지스트리 왕복 · 400 · WARN 을 만들지 못하게."""
+
+
+def agent_identity(environ: Mapping[str, str]) -> str:
+    """This agent's injected identity — empty when unset or blank.
+
+    에이전트 안에서 이 env 를 읽는 유일한 길이다 — 검사한 값과 보내는 값이 같아야 한다 (#1292).
+
+    Raises:
+        AaestroError: CONFIG/``CFG_001`` if a request header cannot carry it as it is.
+    """
+    identity = environ.get(ACCESS_CREDENTIAL_ENV, "")
+    if not identity.strip():
+        return ""
+    refuse_unsendable_credential(identity, [ACCESS_CREDENTIAL_ENV])
+    return identity
 
 
 MAX_ASK_SUMMARY_CHARS = 1000
@@ -240,6 +257,7 @@ class Decision:
 
 __all__ = [
     "ACCESS_CREDENTIAL_ENV",
+    "agent_identity",
     "ASKABLE_KINDS",
     "SYSTEM_TIMEOUT",
     "SYSTEM_REMEMBERED",

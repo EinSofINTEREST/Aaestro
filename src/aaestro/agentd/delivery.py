@@ -16,6 +16,7 @@ from typing import Any
 
 import httpx
 
+from aaestro.access.client import registry_headers
 from aaestro.core.body_caps import DELIVER_BODY_MAX_BYTES, refuse_oversized
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 
@@ -65,17 +66,13 @@ class ResponseDelivery:
         # 짝 없는 surrogate 는 응답 인코딩 (``encode_result``) 과 같이 치환한다 — 보내지 못해
         # 실패하지 않게
         content = json.dumps(body, ensure_ascii=False).encode("utf-8", "replace")
+        headers = registry_headers(self.credential)
+        headers["Content-Type"] = "application/json"
         try:
             response = await self._client().post(
                 DELIVER_PATH,
                 content=content,
-                headers=httpx.Headers(
-                    {
-                        "Authorization": f"Bearer {self.credential}",
-                        "Content-Type": "application/json",
-                    },
-                    encoding="latin-1",
-                ),
+                headers=headers,
             )
         except httpx.HTTPError as err:
             raise self._unavailable() from err

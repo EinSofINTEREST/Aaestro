@@ -27,8 +27,14 @@ import httpx
 import structlog
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from aaestro.access.client import ACCESS_URL_ENV
-from aaestro.access.model import ACCESS_CREDENTIAL_ENV, Mode, ResourceKind, mode_problem
+from aaestro.access.client import ACCESS_URL_ENV, registry_headers
+from aaestro.access.model import (
+    ACCESS_CREDENTIAL_ENV,
+    Mode,
+    ResourceKind,
+    agent_identity,
+    mode_problem,
+)
 from aaestro.core.agent import TaskResult
 from aaestro.core.errors import (
     AaestroError,
@@ -39,7 +45,6 @@ from aaestro.core.errors import (
 )
 from aaestro.core.events import DoneEvent, ErrorEvent
 from aaestro.core.identifiers import target_is_valid
-from aaestro.core.startup import refuse_unsendable_credential
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -96,7 +101,7 @@ class PermissionAgent:
     ) -> None:
         self._agent = manifest.name if manifest is not None else "permission-agent"
         self._base_url = base_url or os.environ.get(ACCESS_URL_ENV, "")
-        self._credential = credential or os.environ.get(ACCESS_CREDENTIAL_ENV, "")
+        self._credential = credential or agent_identity(os.environ)
         if not (self._base_url and self._credential):
             # 신원 없이 뜨면 아무것도 줄 수 없다 — 조용히 뜨면 원인 모를 실패만 남는다
             raise AaestroError(
@@ -106,7 +111,6 @@ class PermissionAgent:
                 agent=self._agent,
                 details={"settings": [ACCESS_URL_ENV, ACCESS_CREDENTIAL_ENV]},
             )
-        refuse_unsendable_credential(self._credential, [ACCESS_CREDENTIAL_ENV])
         self._http = http or httpx.AsyncClient(base_url=self._base_url, timeout=REQUEST_TIMEOUT_S)
         self._completed: OrderedDict[TaskKey, TaskResult] = OrderedDict()
         self._inflight: dict[TaskKey, asyncio.Future[TaskResult]] = {}
@@ -173,9 +177,7 @@ class PermissionAgent:
             response = await self._http.post(
                 "/v1/access/grants",
                 json=body,
-                headers=httpx.Headers(
-                    {"Authorization": f"Bearer {self._credential}"}, encoding="latin-1"
-                ),
+                headers=registry_headers(self._credential),
             )
         except httpx.TransportError as err:
             raise self._unreachable(task, caller, asked) from err

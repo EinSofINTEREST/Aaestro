@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 
-from aaestro.core.startup import refuse_unsendable_credential
 from aaestro.protocols.a2a.allowlist import (
     Allowlist,
     Edge,
@@ -84,14 +83,11 @@ def registry_identity() -> tuple[str, str] | None:
         AaestroError: CONFIG/``CFG_001`` if the identity cannot be sent in a header (#1292).
     """
     from aaestro.access.client import ACCESS_URL_ENV
-    from aaestro.access.model import ACCESS_CREDENTIAL_ENV
+    from aaestro.access.model import agent_identity
 
     url = os.environ.get(ACCESS_URL_ENV, "").strip()
-    credential = os.environ.get(ACCESS_CREDENTIAL_ENV, "").strip()
-    if not (url and credential):
-        return None
-    refuse_unsendable_credential(credential, [ACCESS_CREDENTIAL_ENV])
-    return url, credential
+    credential = agent_identity(os.environ)
+    return (url, credential) if url and credential else None
 
 
 def admit_a2a_mode() -> None:
