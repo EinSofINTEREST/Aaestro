@@ -930,7 +930,7 @@ async def test_naming_a_space_twice_searches_it_once(served):
 
 
 async def test_the_search_tool_refuses_an_empty_space_list(served):
-    """빈 목록은 전체 검색이 아니다 — 생략만 전체다 (#1324)."""
+    """빈 목록은 생략이 아니다 (#1324)."""
     access, *_ = served
 
     with pytest.raises(AaestroError) as caught:

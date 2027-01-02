@@ -47,7 +47,8 @@ MEMORY_SEARCH_SPEC: Final = SkillSpec(
                 "type": "array",
                 "items": {"type": "string"},
                 "description": (
-                    "Space references to search, e.g. 'local::longterm'. Omit to search all."
+                    "Space references to search, e.g. 'local::longterm'. "
+                    "Omit to search the declared and inherited spaces."
                 ),
             },
         },

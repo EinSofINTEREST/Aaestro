@@ -41,9 +41,10 @@ SPACE_REF_PROBLEM: Final = "space reference must be <scope>::<alias> or run:<run
 """참조 형식 거절의 문구 — 모델이 이것을 보고 고친다. HTTP 와 in-process 가 함께 쓴다."""
 
 SPACES_PROBLEM: Final = (
-    f"spaces must be a non-empty list, omit it to search every space; each {SPACE_REF_PROBLEM}"
+    "spaces must be a non-empty list, omit it to search the declared and inherited spaces; "
+    f"each {SPACE_REF_PROBLEM}"
 )
-"""검색의 ``spaces`` 가 목록이 아니거나 비었을 때 — 전체 검색은 생략뿐이다 (09 Space References)."""
+"""검색의 ``spaces`` 가 목록이 아니거나 비었을 때 (09 Space References)."""
 
 
 def parse_space_ref(ref: str) -> tuple[MemoryScope, str]:

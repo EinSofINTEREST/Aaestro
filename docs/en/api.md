@@ -1461,6 +1461,11 @@ own space stays `run::<alias>`, so equal aliases do not clash. A space id that b
 rules is `400` (`VAL_002`, `details.field: inherit_run_memory`, `reason: alias_invalid`) before any
 record is made.
 
+**Forks made before #1324 lose their inherited spaces.** The rows are kept in a new table
+(`inherited_run_spaces`) and the old ones (`inherited_spaces`) are not carried over, so such a fork — and a
+later fork of it — no longer sees the original run's spaces. The entries themselves are untouched. To read them
+again, fork the original run again with `inherit_run_memory: true`.
+
 `GET /v1/runs/{run_id}` carries the same `forked_from` on a forked run, and `null` on any other.
 
 On a service run the checkpoint is looked up in the same iterations the list shows — the 10 most
@@ -2661,7 +2666,7 @@ In registry mode:
 - **A revocation applies to the next request** of a running agent, and so does a `rw`→`ro`
   demotion — reads keep working, writes stop. Nothing restarts.
 - **Searching without naming spaces skips spaces that are not allowed now**, rather than failing
-  the whole search. `GET /v1/spaces` lists what is allowed, with the mode actually permitted.
+  the whole search. `GET /v1/spaces` lists the declared and inherited spaces allowed now, with the mode actually permitted.
 - **The identity outlives a Memory Service restart.** It lives in the control plane.
 - **Identity is checked before the request body is read.** Without a recognised identity every
   route answers the same `401` with `MEM_001`, whatever the body contains — except that an identity the
@@ -2670,9 +2675,10 @@ In registry mode:
   Unknown routes (`404`) and methods (`405`) are answered before identity: `405` in the typed error shape (`VAL_002`), `404` as the plain, code-less default response (`{"detail":"Not Found"}`), the same as the control plane and agentd.
 - **Request bodies are capped at 1 MiB** (`MEMORY_BODY_MAX_BYTES`), on every route that takes one, operator routes included. The cap is checked after the credential and before the body is parsed; a larger body is `413` with `VAL_002` and `connection: close`, handled as in [Errors](#errors). A caller without a credential gets `401` first, whatever the size. For an identified agent the refusal (and an unreadable UTF-8 body) is audited and counted like any malformed body: one `undeclared` / `failed` line.
 - **Request bodies reject unknown keys** (`400` with `VAL_002`; the received value is not echoed). A typo in a
-  narrowing field such as `spaces` or `kinds` is refused, not silently widened. **Deploy order:** start the
-  Memory Service before (or together with) the agents — a newer agentd may send a field an older Memory
-  Service refuses.
+  narrowing field such as `spaces` or `kinds` is refused, not silently widened. **Deploy order:** a newer agentd
+  may send a field an older Memory Service refuses, so never start the agents before the Memory Service. The
+  upgrade to scoped references (#1324) cannot be staged at all — see
+  [below](#upgrading-to-scoped-references-1324).
 - **A NUL character in `content` or in a search `query` is refused** (`400` with `VAL_002`, the value is not echoed; the check comes after the space decision, so a request denied there stays `MEM_001`) — PostgreSQL text cannot hold it, so the same input would otherwise store on SQLite and fail as a storage error on PostgreSQL. Tags, source ids and `supersedes` already refuse it as unprintable.
 - **While the registry is unreachable**, decisions already cached keep working and anything not
   yet decided is denied. A cached decision is still dropped at its `valid_until`. That refusal is `503`
@@ -2764,8 +2770,9 @@ name of the declaration.
 - A bare alias, an unknown scope, an empty alias and an owner on a scope other than `run` are `400` with
   `VAL_002`; the message states the form, `details.field` names the field, and the value is not echoed.
   Writing one's own run id (`run:<own run id>:scratch`) is `MEM_001`.
-- A search covers every allowed space only when `spaces` is omitted. An empty list or a value that is not a
-  list is `VAL_002`; a reference named twice is searched once.
+- A search that omits `spaces` covers the agent's **declared and inherited** spaces it may read now. A space granted
+  without a declaration is searched only when its reference is named. An empty list or a value that is not a list is
+  `VAL_002`; a reference named twice is searched once.
 - `GET /v1/spaces` answers `[{"space": "local::longterm", "scope": "local", "mode": "rw"}, …]`, inherited
   spaces included. Search results, the provenance of a recalled memory (`[memory:local::longterm 2026-08-01]`)
   and the audit log's `memory_space` carry the same form. A stored entry's own `space`, permission targets,
@@ -2777,6 +2784,21 @@ name of the declaration.
 - agentd lists the references a task may use in the `memory_search` description, asking `GET /v1/spaces`
   once per task. If that fails or takes more than five seconds it logs a warning and the description
   has no list.
+
+##### Upgrading to scoped references (#1324)
+
+Switch the control plane, the Memory Service and the agent images **together**: stop the old ones, then start the
+new ones. A restarted control plane takes running agent containers back as they are, so redeploy the agents too.
+A staged upgrade breaks in two places:
+
+- An older agent, skill or custom executor sends bare aliases, which the new Memory Service refuses (`VAL_002`).
+  An older Memory Service does not know the new references.
+- The control plane's answer about a run changed shape (`inherited` is now a list). With only one of the two
+  upgraded, the Memory Service reads every such answer as malformed — even for a run that inherited nothing — and
+  treats the run as undecided: a `run:` reference is `ACC_002` and run spaces drop out of searches.
+
+Before the switch, rewrite the space names in skills and custom executors to references (`longterm` →
+`local::longterm`, `scratch` → `run::scratch`) and rebuild custom images on the new base.
 
 ### Operator actions on memory entries
 

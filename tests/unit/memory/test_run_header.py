@@ -623,4 +623,10 @@ async def test_an_inherited_space_past_the_length_rule_from_the_registry_is_left
     monkeypatch.setattr(stack.client, "run_participation", answered)
     forked = stack.agent(PLANNER, run_id=FORK)
 
-    assert long_alias not in {s["space"] for s in await forked.spaces()}
+    with structlog.testing.capture_logs() as logs:
+        listed = {s["space"] for s in await forked.spaces()}
+    # 판정 직전 (narrow) 도 같은 길이를 거르므로, 여기서 뺐다는 것은 이 줄만 말해 준다
+    skipped = [e["skipped"] for e in logs if e["event"].startswith("inherited run spaces from")]
+    assert skipped == [1]
+    assert f"run:{RUN}:{long_alias}" not in listed
+    assert f"run:{RUN}:scratch" in listed, "유효한 행까지 빠졌다"

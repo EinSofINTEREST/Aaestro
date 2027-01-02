@@ -114,7 +114,7 @@ def test_run_space_is_rw_while_running_and_ro_after_it_ends(plane):
         return [h for h in hits if h["entry"]["content"] == CONTENT] or None
 
     hits = until(found, what="the appended entry to be searchable", timeout_s=60)
-    assert hits[0]["space"].startswith(f"run:{RUN_ID}:"), hits[0]["space"]
+    assert hits[0]["space"] == "run::scratch", hits[0]["space"]
 
     # --- 음성 대조: 모르는 run · run 헤더 없음은 같은 space 별칭에 쓰지 못한다
     assert_space_refused("append", OTHER_RUN, "unknown run append")
@@ -249,7 +249,7 @@ def test_node_task_writes_its_run_space_through_the_skill_and_the_next_task_reca
         return [h for h in hits if h["entry"]["content"] == note] or None
 
     hits = until(written, what="the skill-written note in the run space", timeout_s=90)
-    assert hits[0]["space"].startswith(f"run:{run_id}:"), hits[0]["space"]
+    assert hits[0]["space"] == "run::scratch", hits[0]["space"]
     assert hits[0]["entry"]["source"]["run_id"] == run_id, hits[0]["entry"]["source"]
 
     # --- 다음 iteration (idle 지연 뒤) 의 프롬프트에 그 메모가 회상 블록으로 실린다

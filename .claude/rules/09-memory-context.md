@@ -54,7 +54,8 @@
    > fork 는 평탄화한다: 원본이 이어받은 행을 그대로 옮겨 적는다 (A → B → C 의 C 는 `run:<B>:<b>` 로 B,
    > `run:<A>:<a>` 로 A 의 space). fork run 자신의 space 는 `run::<별칭>` 이라 별칭이 같아도 겹치지 않는다. space id 가
    > 형식 규칙을 넘으면 기록을 만들기 전에 `VAL_002` (`details.field: inherit_run_memory`, `reason: alias_invalid`) 다.
-   > fork 답의 `inherited_memory` 는 이 참조의 목록이다.
+   > fork 답의 `inherited_memory` 는 이 참조의 목록이다. 옛 표 (`inherited_spaces`) 의 행은 옮기지 않으므로 #1324 이전에
+   > 만든 fork 는 이어받은 space 를 더 보지 못한다 (원본에서 새로 fork 한다).
    > **분기 시점의 사본이 아니라 원본 space 를 보는 읽기 전용 창이다**: 원본이 분기 뒤에 쓴 (진행 중이면 지금
    > 쓰는) 기억도 보이고, 다시 도는 노드는 원본에서 자기가 남긴 기억을 회상할 수 있다. 쓰기와 출처
    > (`source.run_id`) 는 fork run 자신의 것이고, fork run 의 자기 run space 는 비어 시작한다. 메트릭 `space`
@@ -268,7 +269,10 @@ space 를 부르는 유일한 형식은 `<스코프>:<소유자>:<별칭>` 이�
 6. 모델은 `memory_search` 의 설명에서 이 태스크가 부를 수 있는 참조를 본다 — agentd 가 태스크마다 `GET /v1/spaces` 를 한 번 물어 싣는다.
    얻지 못하면 (실패 · 5초 초과) WARN 을 남기고 목록 없는 설명으로 간다 — 태스크를 막지 않는다. agentd 는 `?modes=false` 로 읽기 판정만 묻는다 —
    하지 않은 쓰기의 거부가 태스크마다 로그 · 메트릭에 남지 않게
-7. 목록 (`GET /v1/spaces`, `memory_search` 설명) 은 선언한 space 와 이어받은 space 만 싣는다 — 선언 없이 부여받은 space 는 부를 수 있지만 목록에 나오지 않는다
+7. 목록 (`GET /v1/spaces`, `memory_search` 설명) 은 선언한 space 와 이어받은 space 만 싣는다 — 선언 없이 부여받은 space 는 부를 수 있지만 목록에 나오지 않고,
+   `spaces` 를 생략한 검색에도 들지 않는다
+8. 맨 별칭에서의 업그레이드 (#1324) 는 control plane · Memory Service · 에이전트 이미지를 함께 전환한다 — 옛 에이전트의 맨 별칭은 `VAL_002` 이고,
+   run 조회 답의 `inherited` 모양이 달라 control plane 과 Memory Service 중 하나만 올리면 run 을 판정하지 못한다 (`docs/en/api.md`)
 
 ## Index Design — 컨텍스트 탐색 최적화
 
@@ -349,7 +353,8 @@ results = await ctx.memory.search(
 # filters: kinds 는 항목 kind 가 그중 하나, tags 는 지정한 태그를 전부 포함 (AND). 비우면 그 축은 거르지 않는다.
 # 필터는 k 개를 고르기 전에 인덱스 단계에서 적용된다 — 필터 때문에 결과가 k 보다 조용히 줄지 않는다.
 # 형식 위반 (모르는 kind · 태그 규칙 위반 · 모르는 키) 과 spaces · k · filters 밖의 인자는 VAL_002.
-# 전체 검색은 spaces 를 생략할 때 (None) 뿐이다 — 빈 목록은 VAL_002, 같은 참조를 두 번 적으면 한 번만 본다.
+# spaces 를 생략하면 (None) 선언 · 상속 space 중 읽을 수 있는 것을 본다 — 선언 없이 부여받은 space 는 참조를 적어야 검색된다.
+# 빈 목록은 VAL_002, 같은 참조를 두 번 적으면 한 번만 본다.
 
 # 저장 — 내용만 싣는다. id · 시각 · 출처의 신원은 서비스가 발급한다 (Entry Rules 4 · 5)
 stored = await ctx.memory.append(
@@ -390,7 +395,7 @@ Agent 컨테이너 (agentd) ──HTTP──▶ Memory Service (강제 지점) �
    - 선언에 없는 `local::` · `group::` · `global::` 참조도 부여받았을 수 있어 레지스트리에 묻는다 — 답하면 부여대로, 답하지 못하면 `ACC_002` 다
    - 참조를 지정한 검색에 둘이 섞이면 `MEM_001` 이 이긴다 (레지스트리가 돌아와도 같은 답이다)
    - 호출자가 `source.run_id` 를 실은 쓰기도 요청의 run 을 조회하지 못했으면 `VAL_002` 가 아니라 `ACC_002` 다 — 주장이 맞는지 모른다 (감사 줄은 그 space 의 `failed`). 싣지 않은 쓰기는 run 없이 저장된다
-   - 지정하지 않은 검색 (auto-recall · `memory_search`) 과 `GET /v1/spaces` 는 허용된 space 만 본다. 허용된 것이 하나도 없고 판정하지 못한 것이 있으면
+   - 지정하지 않은 검색 (auto-recall · `memory_search`) 과 `GET /v1/spaces` 는 선언 · 상속 space 중 허용된 것만 본다. 허용된 것이 하나도 없고 판정하지 못한 것이 있으면
      빈 결과 대신 `ACC_002` 다. 하나라도 허용되면 그 결과로 답하고 빠진 space 는 로그에만 남는다
    - 강제 지점 자격이 거절된 (401 · 403) 레지스트리 답도 판정 불가다 — 경보는 `AccessRegistryRejected`
 6. 모든 접근 감사 로그: `agent`, `group`, `memory_space`, `op`, `status`, `decision_source` —
