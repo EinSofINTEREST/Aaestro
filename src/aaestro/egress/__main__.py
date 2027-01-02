@@ -360,8 +360,8 @@ def _upstream(raw: str, setting: str, environ: Mapping[str, str], private: froze
         raise _config("provider upstream is not a valid URL", [setting])
     try:
         port = parts.port
-    except ValueError as err:
-        raise _config(f"invalid provider upstream port: {raw!r}", [setting]) from err
+    except ValueError:  # URL 에 자격 (userinfo) 이 들 수 있다 — 값도 원인 예외도 싣지 않는다
+        raise_detached(_config("provider upstream port is not a valid port number", [setting]))
     malformed = (
         parts.scheme not in ("http", "https")
         or not parts.hostname
