@@ -397,6 +397,9 @@ def _refuse_unsendable(url: str, what: str, settings: list[str]) -> None:
     해석기의 코덱만 지난 뒤 해석한 주소로 바꿔 보낸다 (``_pinned_base``). 예외의 글에 든 값은
     싣지 않는다.
     """
+    if "?" in url or "#" in url:
+        # 빈 쿼리 · 조각은 urlsplit 이 없는 것과 같게 읽지만, 뒤에 붙인 API 경로를 삼킨다 (#1301)
+        raise _config(f"{what} must not carry a query or fragment, even an empty one", settings)
     parts = urlsplit(url)
     host = parts.hostname or ""
     named = ":" not in host and not host.replace(".", "").isdigit()  # 주소가 아니라 이름이다

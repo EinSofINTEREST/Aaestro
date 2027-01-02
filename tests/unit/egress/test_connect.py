@@ -645,6 +645,24 @@ async def test_a_reserved_invalid_name_is_refused_before_any_decision(authority)
     assert resolved == [] and opened == []
 
 
+@pytest.mark.parametrize("authority", ["x.invªlid:443", "x.INVªLID.:8443"])
+async def test_a_name_that_resolves_as_a_reserved_one_is_refused_before_any_decision(authority):
+    """해석기가 찾는 이름은 ``x.invalid`` 다 — 적힌 표기로 보면 검사를 지난다 (#1301)."""
+    registry = Registry()
+    async with echo_upstream() as upstream:
+        proxy, opened = proxy_for(registry, upstream)
+        async with running(proxy) as port:
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            auth = "Proxy-Authorization: Bearer cred-researcher"
+            # connect() 는 UTF-8 로 보낸다 — 프록시가 읽는 latin-1 로 보내야 그 글자가 닿는다
+            writer.write(f"CONNECT {authority} HTTP/1.1\r\n{auth}\r\n\r\n".encode("latin-1"))
+            answer = (await reader.read()).decode()
+            writer.close()
+
+    assert answer.startswith("HTTP/1.1 403 ") and "destination is a reserved name" in answer
+    assert registry.asked == [] and opened == []
+
+
 async def test_a_reserved_name_is_refused_in_record_mode_too():
     """기록 모드는 선언 밖 호출을 드러내려는 것이다 — 목적지가 될 수 없는 이름을 열 이유는 없다."""
     registry = Registry()

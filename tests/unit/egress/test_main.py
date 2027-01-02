@@ -225,6 +225,21 @@ def test_an_upstream_url_no_request_can_use_is_not_blamed_on_its_host_name(where
     assert "leaked" not in chain_text(err)
 
 
+@pytest.mark.parametrize("where", UPSTREAM_SETTING)
+@pytest.mark.parametrize(
+    "url",
+    ["https://leaked.example?", "https://leaked.example/p?", "https://leaked.example#",
+     "http://leaked.example?"],
+)  # fmt: skip
+def test_an_upstream_with_an_empty_query_or_fragment_refuses_to_start(where, url):
+    """뒤에 붙인 API 경로가 쿼리 · 조각이 되어 키가 다른 경로로 나간다 (#1301)."""
+    err = refused(upstream_settings(where, url))
+
+    assert err.details == {"settings": [UPSTREAM_SETTING[where]]}
+    assert "query or fragment" in err.message
+    assert "leaked" not in chain_text(err)
+
+
 async def reached(
     where: str, url: str, http: httpx.AsyncClient | None = None
 ) -> tuple[int, list[httpx.Request], list[str]]:

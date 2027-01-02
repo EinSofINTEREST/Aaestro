@@ -191,8 +191,10 @@ def _is_encodable(host: str) -> bool:
 
 
 def _is_reserved(host: str) -> bool:
-    """``.invalid`` 로 끝나는 이름인가 — 대소문자와 끝의 점은 같은 이름이다."""
-    name = host.lower().rstrip(".")
+    """``.invalid`` 로 끝나는 이름인가 — 해석기가 찾는 이름 (``ascii_host``) 으로 본다 (#1301).
+
+    인코딩할 수 없는 이름은 호출 전에 거절돼 있어야 한다 (``_is_encodable``)."""
+    name = ascii_host(host).rstrip(".")
     return name == RESERVED_TLD or name.endswith(f".{RESERVED_TLD}")
 
 
