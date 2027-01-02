@@ -152,6 +152,9 @@ iteration checkpoint 를 남기지 않은 run 은 재개할 수 없다 (`STOR_00
 
 **언제 생기나**
 
+재부착이 배포를 `lost` 로 닫으면 아무것도 붙이지 않고 그 배포의 에이전트 신원을 회수한다. 재시작 전부터
+이미 `lost` 였던 배포는 다시 회수하지 않는다 (기록 행이 손상된 배포는 예외).
+
 | `reason` 의 시작 | 원인 |
 |---|---|
 | `agent containers not removed: …` | 해체 · 되감긴 기동이 레플리카를 지우지 못했거나, 컨테이너의 라벨을 읽지 못했거나 배포 라벨이 없는 컨테이너의 주인을 배포 저장소에서 확인하지 못했거나 (둘 다 지우지 않는다. 뒤는 WARN `container owner could not be checked; left for the next teardown`), 되감긴 기동의 엔진 정리가 아직 끝나지 않았다. 정리하는 동안 이름 표 (`container_names`) 조회가 계속 실패해도 이 사유다: 적힌 에이전트의 컨테이너는 없을 수 있다 (사이드카 네트워크 이름을 찾지 못한 것뿐이다) — 배포 저장소를 되살린 뒤 다시 해체한다 |
@@ -159,7 +162,7 @@ iteration checkpoint 를 남기지 않은 run 은 재개할 수 없다 (`STOR_00
 | `deployment containers could not be listed` | `lost` 배포의 해체가 아는 것은 지웠지만 그 배포의 컨테이너 목록 · 라벨을 읽지 못했거나 `aaestro.agent` 라벨이 없는 컨테이너가 있다. Docker 를 확인하고 (2번으로 찾는다), 그 라벨이 없는 컨테이너는 먼저 직접 지운 뒤 (해체는 그 라벨로만 지운다) 다시 해체한다. 해체나 되감긴 기동이 끝의 확인에서만 이름 표 (`container_names`) 를 읽지 못한 경우도 이 사유다: 해체 요청은 그 오류 (`STOR_003`) 로 실패한다 — 배포 저장소를 되살린 뒤 다시 해체한다 |
 | (자기 reason 없음 — 위 줄로 나타난다) | 사이드카나 이 배포의 사이드카 네트워크를 지우지 못했거나, 사이드카 목록 · 사이드카의 라벨 · 네트워크 이름을 읽지 못했다: 로그에 `mcp sidecar removal failed`, `mcp sidecars could not be listed`, `mcp sidecar owner could not be checked`, `mcp sidecar network name could not be read` 가 남는다 |
 | `containers missing: …` | control plane 재시작 뒤 레플리카 컨테이너가 없거나 조회하지 못했다 |
-| `mcp sidecars not restored: …` | 재부착이 사이드카를 되살리지 못했다 — 아무것도 붙이지 않고 신원을 회수한다 |
+| `mcp sidecars not restored: …` | 재부착이 사이드카를 되살리지 못했다 |
 | `container hardening mismatch` / `network isolation mismatch` / `network isolation unverifiable` | 재부착이 컨테이너의 격리를 확인하지 못했다 — 컨테이너는 건드리지 않고 신원을 회수한다 |
 | `cannot rebuild from declarations: …` | 배포에 필요한 매니페스트 · secret 키 · 그래프 노드가 사라졌다 |
 | `a2a port already held: …` / `former container names not adopted` | 재부착이 포트 충돌을 만났거나 옛 이름의 컨테이너를 넘겨받지 못했다 |

@@ -3271,7 +3271,8 @@ takes the addresses from the registry's answer (see
   names (`aaestro-<agent>--mcp-<server>`); see the [upgrade runbook](runbooks/recovery.md#upgrading-to-per-deployment-names).
 - **Restarts.** Docker restarts a sidecar that exits with an error, up to five times. After a control
   plane restart, reattach brings back a sidecar that is gone or stopped, or that no longer matches
-  its start arguments (hardening, networks, mounts), and marks the deployment `lost` if it cannot.
+  its start arguments (hardening, networks, mounts). If it cannot, the deployment becomes `lost`
+  ("mcp sidecars not restored"), nothing is attached, and its agent identities are revoked.
   A new sidecar is checked against its start arguments before it starts, the same way (`RT_001`,
   `kind: hardening`). agentd waits up to about ten seconds for a sidecar that is still starting; a
   remote server is not waited for.

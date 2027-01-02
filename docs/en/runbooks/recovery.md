@@ -165,6 +165,10 @@ A deployment is `lost` when the runtime cannot prove it is clean or gone. Its `e
 
 **When it happens**
 
+When reattach closes a deployment as `lost`, it attaches nothing and revokes that deployment's agent
+identities. A deployment that was already `lost` before the restart is not revoked again (except one
+whose record row is damaged).
+
 | `reason` starts with | Cause |
 |---|---|
 | `agent containers not removed: …` | a teardown or a rolled-back start could not remove a replica, could not read a container's labels or check in the deployment store who owns one without a deployment label (it is not removed in either case; the latter logs WARN `container owner could not be checked; left for the next teardown`), or an engine cleanup of a rolled-back start is still pending. Also when the name table (`container_names`) kept failing during the cleanup: the named agents may have no container left (only their sidecar network could not be looked up); restore the deployment store and tear down again |
@@ -172,7 +176,7 @@ A deployment is `lost` when the runtime cannot prove it is clean or gone. Its `e
 | `deployment containers could not be listed` | the teardown of a `lost` deployment removed what it knew but could not read the containers or labels of that deployment, or one has no `aaestro.agent` label. Check Docker (step 2 lists them), remove a container without that label by hand first — the teardown only removes containers by it — and tear down again. Also any teardown or rolled-back start where only the final check could not read the name table (`container_names`): the teardown request fails with that error (`STOR_003`); restore the deployment store and tear down again |
 | (no own reason — appears as the one above) | a sidecar or this deployment's sidecar network could not be removed, the sidecar list or a sidecar's label / network name could not be read: the log shows `mcp sidecar removal failed`, `mcp sidecars could not be listed`, `mcp sidecar owner could not be checked` or `mcp sidecar network name could not be read` |
 | `containers missing: …` | after a control plane restart a replica container was gone or could not be looked up |
-| `mcp sidecars not restored: …` | reattach could not bring the sidecars back; nothing is attached and the agent identities are revoked |
+| `mcp sidecars not restored: …` | reattach could not bring the sidecars back |
 | `container hardening mismatch` / `network isolation mismatch` / `network isolation unverifiable` | reattach could not confirm the container's isolation; it is left alone and its identity is revoked |
 | `cannot rebuild from declarations: …` | a manifest, a secret key or a graph node the deployment needs is gone |
 | `a2a port already held: …` / `former container names not adopted` | reattach found a port conflict or could not take over old-named containers |

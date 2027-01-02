@@ -5995,7 +5995,7 @@ async def test_reattach_revokes_identities_when_a_sidecar_cannot_be_restored(
     first = sidecar_manager(workspace, docker, store)
     registry = with_access(first)
     record = await first.deploy(TWO)
-    await first.launcher.stop_all()
+    other = await first.deploy(TWO)  # 같은 에이전트를 띄운 다른 배포 — 사이드카가 살아 있다
     docker.remove(docker.find(sidecar_name(record)))
 
     class NoPull(TrackingDocker):
@@ -6013,6 +6013,10 @@ async def test_reattach_revokes_identities_when_a_sidecar_cannot_be_restored(
 
     await second.reattach()
 
+    assert store.get(other.deployment_id).status == DeploymentStatus.READY
+    for agent in other.agents:
+        # 회수는 에이전트 이름이 아니라 배포 단위다
+        assert registry.identify(agent.access_credential) == agent.name
     left = store.get(record.deployment_id)
     credentials = [agent.access_credential for agent in record.agents]
     assert len(credentials) == 2
