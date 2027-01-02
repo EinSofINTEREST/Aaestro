@@ -110,7 +110,7 @@ class AaestroError(Exception):
 | `orchestrator/` 의 node 실행/state 병합 결과 | `GRAPH` |
 | `modules/registry.py` 의 ref 해석/로드 결과 | `MODULE`, `CONFIG` |
 | `orchestrator/checkpoint.py` 의 저장/복원 결과 | `STORAGE` |
-| `memory/` 의 append/search/recall 결과 | `MEMORY`, `STORAGE` |
+| `memory/` 의 append/search/recall 결과 | `MEMORY`, `STORAGE` (+ 레지스트리 판정 불가 — `NETWORK`, ACC_002) |
 
 ### MAY — plain exception 유지가 적절한 레이어
 
@@ -237,7 +237,7 @@ MOD_004: Promptset 변수 검증 실패 / 렌더 시점의 템플릿 문제 (거
          다시 렌더해도) 렌더 상한 (`details.kind: cpu | memory | output | operation`) 에 닿는 본문 — #756) /
          decisionset 질문의 state 조각 불일치
 
-MEM_001: Memory space 미선언 / access 거부
+MEM_001: Memory space 미선언 / access 거부 (레지스트리 판정 불가는 ACC_002, #1319)
 MEM_002: Memory 저장 실패 — 저장소의 쓰기 쿼리 실패 포함. 연결 · 잠금류 일시 장애는 retryable
 MEM_003: 인덱싱 실패 누적 / 재인덱싱 필요 / 임베딩 실패 (색인 · 질의 — provider 응답을 해석하지 못함 포함)
 MEM_004: 조회 · 검색 실패 / 인덱스 손상 — 저장소의 읽기 쿼리 실패와 손상된 행 포함 (쓰기 실패는 MEM_002).
@@ -303,7 +303,8 @@ ACC_001: 권한 판정 거부 — 이그레스 목적지·원격 MCP 도구·모
          원격 MCP · sidecar 대상을 운영자가 지금 지문으로 승인하지 않음, #1108) 도 이 코드다
          운영자 키 자격 없는 사용자 deployer 의 배포 (`details.reason: operator_key_not_allowed` — 최종 모델이
          구독 직결이 아님 · `decision_operator_key_not_allowed` — `spec.decision`, #1109) 도 이 코드다
-ACC_002: 권한 판정 불가 — 레지스트리 도달 불가 + 캐시 없음 → 거부 (category: network, retryable, HTTP 503)
+ACC_002: 권한 판정 불가 — 레지스트리 도달 불가 + 캐시 없음 → 거부 (category: network, retryable, HTTP 503).
+         Memory Service 의 신원 · space 판정 불가도 이 코드다 (#1319, 09 Access Enforcement 5)
 ACC_003: 부여 거절 — 확장 상한 초과, 권한 에이전트의 자기 부여·자기 상한 변경, 작업 에이전트의
          부여 API 호출 (category: forbidden, HTTP 403)
 ACC_004: 보류 (pending ask, #1072) 나 승인을 기다리는 부여 (#1183) 의 승인이 결정할 수 있는 상태가 아님 —
@@ -557,7 +558,7 @@ Prometheus (`prometheus-client`) 사용. 표준 메트릭:
 | `completed` | 정상 완료 |
 | `ok` | 정상 완료 (memory 연산 — 감사 로그와 같은 어휘) |
 | `failed` | 실패 — 모든 계층 공통 (`error` 같은 동의어 금지). 칸 대기 · 합류 뒤 칸 되잡기에서 마감이 지난 `TO_001` 도 실행 단위 하나당 한 번 센다 (#865) |
-| `denied` | 권한 거부 (memory ACL) |
+| `denied` | 권한 거부 (memory ACL — 레지스트리 판정 불가로 닫은 접근 포함, 감사 줄의 `decision_source` 가 `unreachable`) |
 | `rate_limited` | provider rate limit — 재시도 전략이 다르므로 분리 |
 | `canceled` | 취소 — 호출자 · 운영자 cancel 또는 drain 으로 실행되지 않거나 끊김 (실패 아님). 칸 대기 중 drain 거절 (`RT_005`) 은 어느 status 로도 세지 않는다 — 운영자 조작이라 `AgentHighFailureRate` 의 오탐이 된다 |
 | `halted` | service run 이 연속 실패 임계로 정지 (`GRAPH_005`) |

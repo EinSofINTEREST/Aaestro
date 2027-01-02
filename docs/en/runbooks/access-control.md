@@ -119,7 +119,7 @@ While an enforcement point cannot reach the registry:
 
 | Decision | Behaviour |
 |---|---|
-| not yet cached | **denied** (`MEM_001`, `A2A_004`, `ACC_002` / `503` at the proxy) |
+| not yet cached | **denied** (`ACC_002` — `503` at the proxy and the Memory Service; the task-entry auto-recall is skipped with a warning instead of failing the task) |
 | cached allow from a declaration | keeps working |
 | cached allow from a grant | keeps working until its `valid_until`, then denied while the outage lasts |
 | cached deny from a temporary revocation | stays denied until its `valid_until`, then denied anyway while the outage lasts |

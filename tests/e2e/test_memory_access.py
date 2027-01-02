@@ -173,7 +173,8 @@ def test_memory_permissions_change_under_a_running_agent(plane):
     stop(plane["process"])
     until(lambda: not plane_healthy(), what="control plane stopped")
     assert call("append", "longterm", LONGTERM) == 200, "레지스트리 중단이 캐시된 허용을 끊었다"
-    assert call("read", "org", ORG) == 401, "레지스트리 없이 처음 묻는 space 가 허용됐다"
+    # 판정 불가는 거부 (401 MEM_001) 가 아니라 ACC_002 (503) 다 — 어느 쪽이든 열리지 않는다 (#1319)
+    assert call("read", "org", ORG) == 503, "레지스트리 없이 처음 묻는 space 가 허용됐다"
     assert started_at() == started
 
     plane["process"] = plane["start"]()

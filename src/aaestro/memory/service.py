@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Final
 
 import structlog
 
+from aaestro.access.client import DecisionSource
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.manifest import MemoryMode
 from aaestro.memory.index import index_error
@@ -72,6 +73,21 @@ def access_denied(message: str, *, agent: str, space: str, **details: str) -> Aa
         message=message,
         agent=agent,
         details={"memory_space": space, **details},
+    )
+
+
+def access_undecided(*, agent: str | None = None, **details: str) -> AaestroError:
+    """레지스트리 판정을 얻지 못해 닫은 접근 — 거부 (``MEM_001``) 가 아니라 장애다 (#1319).
+
+    이그레스 · A2A 의 판정 불가와 같은 코드다. 레지스트리가 돌아오면 같은 요청이 통할 수 있다.
+    """
+    return AaestroError(
+        category=ErrorCategory.NETWORK,
+        code=ErrorCode.ACC_002,
+        message="memory access could not be decided",
+        agent=agent,
+        retryable=True,
+        details=dict(details),
     )
 
 
@@ -161,6 +177,16 @@ class AccessToken:
 
     기억의 출처 ``source.run_id`` 는 호출자가 아니라 이 값이 정한다 (09 Entry Rules 4). space 를
     좁혀도 (``narrow``) 그대로 남는다 — run space 가 빠진 토큰도 run 을 안다."""
+    run_undecided: bool = False
+    """요청이 고른 run 의 참여를 레지스트리에 묻지 못했다 — 해석되지 않는 별칭이 그 run 의 space
+    일 수 있어 미선언이라 답하지 못한다 (#1319)."""
+
+    @property
+    def undecided(self) -> bool:
+        """판정하지 못한 space 가 있는지 — 레지스트리에 닿지 못했고 캐시도 없었다."""
+        return self.run_undecided or any(
+            source == DecisionSource.UNREACHABLE for _alias, source in self.refusals
+        )
 
     def source_of(self, alias: str) -> str:
         """이 별칭에 대한 접근의 판정 출처 — 감사 줄에 싣는다 (09 Access Enforcement 6)."""
@@ -206,6 +232,8 @@ class MemoryService:
     def _authorize(self, token: AccessToken, alias: str, *, write: bool) -> MemorySpace:
         """접근을 검사하고 대상 space 를 돌려준다."""
         space = token.resolve(alias)
+        if space is None and token.source_of(alias) == DecisionSource.UNREACHABLE:
+            raise access_undecided(agent=token.agent, memory_space=alias)
         if space is None:
             # 선언되지 않은 space 는 존재조차 알려주지 않는다
             raise access_denied(
@@ -287,23 +315,35 @@ class MemoryService:
         해석되지 않는 별칭 (미선언, 레지스트리가 거부한 space) 은 별칭마다 ``denied`` 한 줄을
         남기고 거부한다 — 형제인 ``read`` 와 같은 흔적이다.
 
+        별칭이 비었는데 (space 를 지정하지 않은 검색에서 허용된 것이 없다) 판정하지 못한 space 가
+        있으면 빈 결과 대신 ``ACC_002`` 다 — "기억이 없다" 로 읽히지 않게 (#1319).
+
         Args:
             token: The agent's access token, already narrowed by the gate.
-            aliases: The aliases the search names.
+            aliases: The aliases the search names — empty if an unscoped search may touch nothing.
             op: ``search`` or ``recall``.
 
         Returns:
             The space ids, in the order of ``aliases``.
 
         Raises:
-            AaestroError: MEMORY/``MEM_001`` if any alias does not resolve.
+            AaestroError: MEMORY/``MEM_001`` if any alias does not resolve, NETWORK/``ACC_002`` if
+                the registry could not decide any of the unresolved ones.
         """
+        if not aliases and token.undecided:
+            refusals = [alias for alias, _source in token.refusals]
+            self.record_search(token, refusals, op=op, status="denied")
+            raise access_undecided(agent=token.agent)
         spaces = [token.resolve(alias) for alias in aliases]
         refused = [alias for alias, space in zip(aliases, spaces, strict=True) if space is None]
         if refused:
             self.record_search(token, refused, op=op, status="denied")
+            # 확정된 거부가 하나라도 있으면 거부다 — 레지스트리가 돌아와도 같은 답이다
+            denied = [a for a in refused if token.source_of(a) != DecisionSource.UNREACHABLE]
+            if not denied:
+                raise access_undecided(agent=token.agent, memory_space=refused[0])
             raise access_denied(
-                "memory space is not declared for this agent", agent=token.agent, space=refused[0]
+                "memory space is not declared for this agent", agent=token.agent, space=denied[0]
             )
         return [space.space_id for space in spaces if space is not None]
 
@@ -376,7 +416,8 @@ class MemoryService:
 
         Raises:
             AaestroError: MEMORY/``MEM_001`` if the space is undeclared or
-                read-only for this agent, ``MEM_002`` on storage failure,
+                read-only for this agent, NETWORK/``ACC_002`` if the registry could not
+                decide, MEMORY/``MEM_002`` on storage failure,
                 ``MEM_004`` if the correction target could not be looked up,
                 VALIDATION/``VAL_002`` if ``supersedes`` points outside the space.
         """
@@ -460,7 +501,8 @@ class MemoryService:
 
         Raises:
             AaestroError: MEMORY/``MEM_001`` if the space is not declared,
-                ``MEM_004`` if the store could not be queried.
+                NETWORK/``ACC_002`` if the registry could not decide,
+                MEMORY/``MEM_004`` if the store could not be queried.
         """
         space = self._admitted(token, alias, op="read", write=False)
         with self._failing(token, alias, op="read"):
@@ -491,7 +533,8 @@ class MemoryService:
 
         Raises:
             AaestroError: MEMORY/``MEM_001`` if the space is not declared,
-                ``MEM_004`` if the store could not be queried.
+                NETWORK/``ACC_002`` if the registry could not decide,
+                MEMORY/``MEM_004`` if the store could not be queried.
         """
         space = self._admitted(token, alias, op="latest", write=False)
         with self._failing(token, alias, op="latest"):
@@ -775,5 +818,6 @@ __all__ = [
     "MemoryService",
     "MemorySpace",
     "access_denied",
+    "access_undecided",
     "build_token",
 ]

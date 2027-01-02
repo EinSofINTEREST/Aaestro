@@ -2640,7 +2640,13 @@ In registry mode:
   Service refuses.
 - **A NUL character in `content` or in a search `query` is refused** (`400` with `VAL_002`, the value is not echoed; the check comes after the space decision, so a request denied there stays `MEM_001`) — PostgreSQL text cannot hold it, so the same input would otherwise store on SQLite and fail as a storage error on PostgreSQL. Tags, source ids and `supersedes` already refuse it as unprintable.
 - **While the registry is unreachable**, decisions already cached keep working and anything not
-  yet decided is denied. A cached decision is still dropped at its `valid_until`.
+  yet decided is denied. A cached decision is still dropped at its `valid_until`. That refusal is `503`
+  with `ACC_002` (`network`, retryable), not `MEM_001` (#1319) — for an identity or a space the registry
+  could not decide, and for an unresolved alias when the request's run could not be looked up. A named
+  search that also hits a confirmed denial stays `MEM_001`. An unscoped search answers from the spaces
+  that are allowed, and is `ACC_002` only when none is and some could not be decided. The audit line of an undecided space is
+  `denied` with `decision_source: unreachable`. Auto-recall treats `ACC_002` as a failed recall (the
+  task continues); `memory_search` and skills get it as a failed tool call.
 - **Run scope spaces are selected by the `X-Aaestro-Run` header** (#609) — on every route
   (search, append, read, latest, spaces). The header is a selector, not a secret: the service asks
   the registry (`POST /v1/access/runs`) whether the identity is a node of that run and which

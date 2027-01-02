@@ -407,7 +407,7 @@ Memoryset 은 memory space 의 정책을 고정합니다: scope (`run | local | 
 태스크마다 최대 네 번 호출합니다. 그 밖의 status 로 거절하는 endpoint 와 상한이 250자 미만인 모델은 `max_input_chars` 를 선언합니다.
 태스크 입력의 짝 없는 surrogate 는 auto-recall 질의에서 `?` 로 치환하고, 그것이 든 명시적 검색은 거절합니다 (`VAL_002`).
 auto-recall 이 실패해도 태스크는 실패하지 않습니다: 회상 없이 진행하고 경고 로그를 남기며, 실행 맥락 블록 바로 뒤에 `memory_search` 를 가리키는 고정 안내가 실립니다.
-예외는 `MEM_001` (권한 거부 · 미선언 space) 로, 지금처럼 태스크가 실패합니다. 부착 위치는 scope 와 일치해야 합니다: manifest(local),
+예외는 `MEM_001` (권한 거부 · 미선언 space) 로, 지금처럼 태스크가 실패합니다. 레지스트리에 닿지 못해 판정하지 못한 접근 (`ACC_002`) 은 거부가 아니라서 회상만 건너뜁니다. 부착 위치는 scope 와 일치해야 합니다: manifest(local),
 그래프(run), `groups/<name>.yaml`(group), `groups/global.yaml`(global).
 배포 검증이 이를 강제합니다 (불일치는 `MOD_003`, 해석되지 않는 그룹 · 그래프 space 는 `MOD_001`).
 또한 `service` 그래프가 `curation` 없는 run scope memoryset 을 부착하면 거절하고, 영구 스코프 (local · group · global) 도 `curation` 이 필수입니다.

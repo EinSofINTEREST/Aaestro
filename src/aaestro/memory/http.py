@@ -586,7 +586,8 @@ def create_app(
         신원은 ``AdmitFirstRoute`` 가 본문을 읽기 전에 이미 확인했다.
 
         별칭을 지정하지 않으면(검색 전체) 지금 허용된 것만 대상이다 — 회수된 space 하나가
-        검색 전체를 실패시키지 않는다. 지정했으면 거부된 별칭이 그대로 ``MEM_001`` 로 간다.
+        검색 전체를 실패시키지 않는다. 지정했으면 거부된 별칭이 그대로 ``MEM_001`` 로, 판정하지
+        못한 별칭은 ``ACC_002`` 로 간다.
         """
         declared: AccessToken = request.state.declared
         presented: str | None = request.state.presented

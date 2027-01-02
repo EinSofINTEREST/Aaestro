@@ -2362,7 +2362,12 @@ Memory Service 는 환경에 아래 둘이 **모두** 있으면 **레지스트�
   먼저 (또는 같이) 올린다 — 새 agentd 가 보내는 필드를 옛 Memory Service 가 거절한다.
 - **`content` 와 검색 `query` 의 NUL 문자는 거절한다** (`400` + `VAL_002`, 받은 값은 싣지 않는다. 검색 `query` 의 거절은 space 판정 뒤에 오므로 판정에서 거부된 요청은 `MEM_001` 그대로) — PostgreSQL text 는 NUL 을 담지 못해, 거절하지 않으면 같은 입력이 SQLite 에서는 저장되고 PostgreSQL 에서는 저장 장애가 된다. 태그 · 출처 id · `supersedes` 는 출력 불가 문자라 이미 거절된다.
 - **레지스트리에 닿지 않는 동안** 이미 캐시된 판정은 계속 동작하고, 아직 판정하지 않은 것은
-  거부된다. 캐시된 판정도 `valid_until` 이 지나면 버린다.
+  거부된다. 캐시된 판정도 `valid_until` 이 지나면 버린다. 이 거부는 `MEM_001` 이 아니라 `503` + `ACC_002`
+  (`network`, retryable) 다 (#1319) — 레지스트리가 판정하지 못한 신원 · space, 그리고 요청의 run 을 조회하지
+  못했을 때 해석되지 않는 별칭이 그렇다. 별칭을 지정한 검색에 확정된 거부가 섞이면 `MEM_001` 이다. 지정하지 않은
+  검색은 허용된 space 로 답하고, 허용된 것이 없고 판정하지 못한 것이 있을 때만 `ACC_002` 다. 판정하지 못한 space 의 감사 줄은
+  `denied` 이고 `decision_source` 가 `unreachable` 이다. auto-recall 은 `ACC_002` 를 회상 실패로 다루고 (태스크는
+  계속된다), `memory_search` 와 skill 은 도구 호출 실패로 받는다.
 - **run scope space 는 `X-Aaestro-Run` 헤더로 고른다** (#609) — 모든 라우트 (search · append · read ·
   latest · spaces) 가 같다. 헤더는 비밀이 아니라 선택자다: 서비스는 레지스트리 (`POST /v1/access/runs`)
   에 이 신원이 그 run 의 노드인지와 run 시작 시점 스냅샷이 선언한 run scope 별칭을 묻고, 그 별칭을

@@ -986,6 +986,7 @@ class Executor:
 
         Raises:
             AaestroError: ``MEM_001`` if recall is denied — 권한이 어긋난 채 조용히 돌지 않게.
+                판정 불가 (``ACC_002``) 는 거부가 아니라 회상 실패다 (#1319).
         """
         today = self._services.clock().astimezone(UTC).date().isoformat()
         head = TASK_CONTEXT.format(agent=self._label, date=today, turns=self._max_turns(task))

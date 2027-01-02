@@ -111,7 +111,7 @@ curl -X POST -H "Authorization: Bearer $AAESTRO_CONTROL_TOKEN" -H 'content-type:
 
 | 판정 | 동작 |
 |---|---|
-| 아직 캐시에 없음 | **거부** (`MEM_001`, `A2A_004`, 프록시는 `ACC_002` / `503`) |
+| 아직 캐시에 없음 | **거부** (`ACC_002` — 프록시와 Memory Service 는 `503`. 태스크 진입의 auto-recall 은 태스크를 실패시키지 않고 WARN 과 함께 건너뛴다) |
 | 선언이 근거인 캐시된 허용 | 계속 동작 |
 | 부여가 근거인 캐시된 허용 | `valid_until` 까지 동작하고, 그 뒤로는 장애가 끝날 때까지 거부 |
 | 기한부 회수가 근거인 캐시된 거부 | `valid_until` 까지 거부이고, 그 뒤로도 장애 동안은 거부 |

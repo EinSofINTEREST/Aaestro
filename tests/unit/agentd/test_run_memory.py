@@ -78,6 +78,21 @@ async def test_a_node_tasks_memory_search_reaches_its_runs_scratch():
         ), found
 
 
+async def test_memory_search_returns_an_undecided_access_to_the_model():
+    """레지스트리가 멈춘 동안의 검색은 도구 실패다 — 태스크를 끝내지 않는다 (#1319)."""
+    async with watched() as stack:
+        shared = stack.agent(PLANNER, run_id=None).access
+        await stack.settled()
+        stack.registry_down = True
+
+        model = FakeModel([search_call(), text("done")])
+        result = await executor_for(shared, model).execute(make_task())
+
+        assert result.status.value == "completed"
+        error = json.loads(tool_result(model))["error"]
+        assert (error["code"], error["retryable"]) == ("ACC_002", True)
+
+
 async def test_task_recall_carries_the_tasks_run():
     async with watched() as stack:
         run = stack.start()
