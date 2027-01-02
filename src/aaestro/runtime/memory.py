@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.memory.entry import draft_from, search_filter_from
 from aaestro.memory.recall import AutoRecall, render_context
+from aaestro.memory.service import SPACES_PROBLEM
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -76,7 +77,8 @@ class ServiceMemoryAccess:
             raise
         requested: Sequence[str] | None = kwargs.get("spaces")
         if requested is not None and (
-            not isinstance(requested, (list, tuple))
+            not requested
+            or not isinstance(requested, (list, tuple))
             or not all(isinstance(a, str) for a in requested)
         ):
             # 받은 값은 싣지 않는다 — 형태가 틀린 인자도 본문 검증 거절과 같은 기록
@@ -84,7 +86,7 @@ class ServiceMemoryAccess:
             raise AaestroError(
                 category=ErrorCategory.VALIDATION,
                 code=ErrorCode.VAL_002,
-                message="memory search spaces must be a list of strings",
+                message=SPACES_PROBLEM,
                 agent=self.token.agent,
                 details={"field": "spaces"},
             )

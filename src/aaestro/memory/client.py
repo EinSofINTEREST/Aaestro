@@ -436,12 +436,16 @@ class HttpMemoryAccess:
         )
         return MemoryEntry.model_validate(found) if found is not None else None
 
-    async def spaces(self, *, run_id: str | None = None) -> Sequence[dict[str, str]]:
+    async def spaces(
+        self, *, run_id: str | None = None, modes: bool = True
+    ) -> Sequence[dict[str, str]]:
         """이 에이전트가 닿을 수 있는 space 의 참조 (``space``) · 스코프 · mode.
 
         fork run 이면 이어받은 space 도 ``run:<원본 run id>:<별칭>`` 으로 실린다.
+        ``modes=False`` 는 mode 를 묻지 않는다 — 서비스가 쓰기 판정을 하지 않는다.
         """
-        listed: list[dict[str, str]] = await self._request("GET", "/v1/spaces", run_id=run_id)
+        path = "/v1/spaces" if modes else "/v1/spaces?modes=false"
+        listed: list[dict[str, str]] = await self._request("GET", path, run_id=run_id)
         return listed
 
 

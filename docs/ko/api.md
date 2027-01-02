@@ -2464,11 +2464,17 @@ space 를 지목하는 모든 자리 — `/v1/append` · `/v1/read` · `/v1/late
 
 - 참조는 다른 스코프의 space 에 닿지 않는다: 그 스코프에 그 space 가 없으면, 다른 스코프가 같은 별칭을 써도
   `MEM_001` 이다. 요청의 run 을 조회하지 못하는 동안 `run:` 참조는 `ACC_002` 다.
-- 맨 별칭 · 모르는 스코프 · 빈 별칭 · `run` 이 아닌 스코프의 소유자는 `400` + `VAL_002` 이고 값은 싣지 않는다.
-  자기 run id 를 적으면 (`run:<자기 run id>:scratch`) `MEM_001` 이다.
+- 맨 별칭 · 모르는 스코프 · 빈 별칭 · `run` 이 아닌 스코프의 소유자는 `400` + `VAL_002` 다. message 가 형식을 알려 주고
+  `details.field` 가 필드를 가리키며 값은 싣지 않는다. 자기 run id 를 적으면 (`run:<자기 run id>:scratch`) `MEM_001` 이다.
+- 허용된 space 전부를 보는 검색은 `spaces` 를 생략할 때뿐이다. 빈 목록이나 목록이 아닌 값은 `VAL_002` 이고, 같은 참조를
+  두 번 적으면 한 번만 검색한다.
 - `GET /v1/spaces` 는 `[{"space": "local::longterm", "scope": "local", "mode": "rw"}, …]` 로 답하고 이어받은 space 도
   싣는다. 검색 결과, 회상 기억의 출처 표시 (`[memory:local::longterm 2026-08-01]`), 감사 로그의 `memory_space` 도 같은
   형식이다. 저장된 항목 자신의 `space`, 권한 대상, 메트릭 라벨, 운영자 라우트는 space id 를 쓴다.
+- `GET /v1/spaces?modes=false` 는 `mode` 를 빼고 레지스트리에 읽기 판정만 묻는다. agentd 가 이것을 쓰므로 쓸 수 없는
+  space 의 쓰기 거부가 태스크마다 남지 않는다.
+- 목록 (`GET /v1/spaces`, `memory_search` 설명) 은 선언한 space 와 이어받은 space 만 싣는다. 선언 없이
+  [부여받은](#post-v1accessgrants--권한-에이전트) space 는 부를 수 있지만 목록에 나오지 않는다.
 - agentd 는 태스크가 부를 수 있는 참조를 `memory_search` 설명에 싣는다 — 태스크마다 `GET /v1/spaces` 를 한 번 묻는다.
   실패하거나 5초를 넘으면 경고를 남기고 목록 없는 설명으로 간다.
 

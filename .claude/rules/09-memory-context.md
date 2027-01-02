@@ -266,7 +266,9 @@ space 를 부르는 유일한 형식은 `<스코프>:<소유자>:<별칭>` 이�
 4. 자기 run 의 id 를 적은 참조 (`run:<자기 run id>:scratch`) 는 해석되지 않는다 (`MEM_001`) — space 하나에 참조는 하나다
 5. 선언 밖의 space 를 부여받았으면 (01 Access Control) 같은 형식으로 부른다 — 자기 · 소속 그룹 · 전역의 것만 부를 수 있다
 6. 모델은 `memory_search` 의 설명에서 이 태스크가 부를 수 있는 참조를 본다 — agentd 가 태스크마다 `GET /v1/spaces` 를 한 번 물어 싣는다.
-   얻지 못하면 (실패 · 5초 초과) WARN 을 남기고 목록 없는 설명으로 간다 — 태스크를 막지 않는다
+   얻지 못하면 (실패 · 5초 초과) WARN 을 남기고 목록 없는 설명으로 간다 — 태스크를 막지 않는다. agentd 는 `?modes=false` 로 읽기 판정만 묻는다 —
+   하지 않은 쓰기의 거부가 태스크마다 로그 · 메트릭에 남지 않게
+7. 목록 (`GET /v1/spaces`, `memory_search` 설명) 은 선언한 space 와 이어받은 space 만 싣는다 — 선언 없이 부여받은 space 는 부를 수 있지만 목록에 나오지 않는다
 
 ## Index Design — 컨텍스트 탐색 최적화
 
@@ -347,6 +349,7 @@ results = await ctx.memory.search(
 # filters: kinds 는 항목 kind 가 그중 하나, tags 는 지정한 태그를 전부 포함 (AND). 비우면 그 축은 거르지 않는다.
 # 필터는 k 개를 고르기 전에 인덱스 단계에서 적용된다 — 필터 때문에 결과가 k 보다 조용히 줄지 않는다.
 # 형식 위반 (모르는 kind · 태그 규칙 위반 · 모르는 키) 과 spaces · k · filters 밖의 인자는 VAL_002.
+# 전체 검색은 spaces 를 생략할 때 (None) 뿐이다 — 빈 목록은 VAL_002, 같은 참조를 두 번 적으면 한 번만 본다.
 
 # 저장 — 내용만 싣는다. id · 시각 · 출처의 신원은 서비스가 발급한다 (Entry Rules 4 · 5)
 stored = await ctx.memory.append(

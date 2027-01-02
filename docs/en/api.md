@@ -2762,11 +2762,18 @@ name of the declaration.
   `MEM_001`, even when another scope uses the same alias. While the request's run cannot be looked up, a
   `run:` reference is `ACC_002`.
 - A bare alias, an unknown scope, an empty alias and an owner on a scope other than `run` are `400` with
-  `VAL_002`; the value is not echoed. Writing one's own run id (`run:<own run id>:scratch`) is `MEM_001`.
+  `VAL_002`; the message states the form, `details.field` names the field, and the value is not echoed.
+  Writing one's own run id (`run:<own run id>:scratch`) is `MEM_001`.
+- A search covers every allowed space only when `spaces` is omitted. An empty list or a value that is not a
+  list is `VAL_002`; a reference named twice is searched once.
 - `GET /v1/spaces` answers `[{"space": "local::longterm", "scope": "local", "mode": "rw"}, …]`, inherited
   spaces included. Search results, the provenance of a recalled memory (`[memory:local::longterm 2026-08-01]`)
   and the audit log's `memory_space` carry the same form. A stored entry's own `space`, permission targets,
   metric labels and the operator routes use the space id.
+- `GET /v1/spaces?modes=false` leaves `mode` out and asks the registry for read decisions only. agentd uses it, so a
+  space the agent cannot write does not leave a write denial per task.
+- The list — `GET /v1/spaces` and the `memory_search` description — holds declared and inherited spaces only. A space
+  [granted](#post-v1accessgrants--permission-agent) without a declaration can be called but is not listed.
 - agentd lists the references a task may use in the `memory_search` description, asking `GET /v1/spaces`
   once per task. If that fails or takes more than five seconds it logs a warning and the description
   has no list.

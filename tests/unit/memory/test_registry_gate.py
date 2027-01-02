@@ -29,6 +29,7 @@ from aaestro.memory.client import HttpMemoryAccess
 from aaestro.memory.gate import RegistryGate
 from aaestro.memory.service import AccessToken
 from aaestro.modules.memoryset import MemoryKind
+from aaestro.observability.metrics import Metrics
 from aaestro.orchestrator.control import create_app as control_app
 from aaestro.orchestrator.runstore import InMemoryRunStore
 from tests.fixtures.keys import PERMISSION_AGENT, PLANNER, RESEARCHER, WRITER
@@ -199,6 +200,50 @@ async def test_searching_everything_skips_a_revoked_space_instead_of_failing(sta
 
     assert "group::knowledge" not in listed and "local::longterm" in listed
     await researcher.search("태그")  # 전체 검색이 회수된 space 하나로 실패하지 않는다
+
+
+async def test_listing_without_modes_leaves_no_write_denial(stack):
+    """agentd 가 태스크마다 묻는 목록 — 하지 않은 쓰기의 거부를 남기지 않는다 (#1324)."""
+    researcher = stack.agent(stack.registry.issue_identity(RESEARCHER, "dep-1"))
+    stack.registry.metrics = Metrics()
+
+    def denied() -> float | None:
+        return stack.registry.metrics.registry.get_sample_value(
+            "aaestro_access_decisions_total",
+            {"resource": "memory", "decision": "deny", "source": "fresh"},
+        )
+
+    with structlog.testing.capture_logs() as logs:
+        bare = await researcher.spaces(modes=False)
+    assert {"space": "global::org", "scope": "global"} in bare
+    assert not [e for e in logs if e["event"] == "memory access denied by registry"]
+    assert not denied()
+
+    with_modes = await researcher.spaces()
+    assert [s["space"] for s in with_modes] == [s["space"] for s in bare]
+    assert {s["space"]: s["mode"] for s in with_modes}["global::org"] == "ro"
+    assert denied(), "대조군 — mode 를 물으면 쓰기 판정이 거부로 남는다"
+
+
+@pytest.mark.parametrize("op", ["search", "append", "read", "latest"])
+async def test_a_malformed_reference_is_audited_as_one_failed_line(stack, op):
+    """레지스트리 입구도 형식 거절을 감사에 남긴다 — 입구 (narrow) 의 거절에는 감사 줄이 없다."""
+    credential = stack.registry.issue_identity(RESEARCHER, "dep-1")
+    body = {
+        "search": {"query": "q", "spaces": ["zzmark"]},
+        "append": {"space": "zzmark", "entry": {"kind": "fact", "content": "c"}},
+        "read": {"space": "zzmark"},
+        "latest": {"space": "zzmark", "entry_id": "e"},
+    }[op]
+    with structlog.testing.capture_logs() as logs:
+        response = await stack.memory_http.post(
+            f"/v1/{op}", json=body, headers={"authorization": f"Bearer {credential}"}
+        )
+
+    assert (response.status_code, response.json()["code"]) == (400, "VAL_002")
+    lines = [e for e in logs if e.get("op") == op and "memory_space" in e]
+    assert [(e["status"], e["memory_space"]) for e in lines] == [("failed", "undeclared")]
+    assert "zzmark" not in repr(logs) + response.text
 
 
 # --- 레지스트리 장애 -------------------------------------------------------------

@@ -48,6 +48,8 @@ from aaestro.memory.gate import Gate, TokenGate, unauthorized
 from aaestro.memory.service import (
     OP_DELETE,
     OP_REINDEX,
+    SPACE_REF_PROBLEM,
+    SPACES_PROBLEM,
     access_undecided,
     parse_space_ref,
 )
@@ -124,6 +126,22 @@ def _space_ref(value: str) -> str:
 SpaceRef = Annotated[str, AfterValidator(_space_ref)]
 
 
+def _space_problem(err: RequestValidationError) -> tuple[str, str] | None:
+    """``space`` · ``spaces`` 형식 거절의 필드와 고정 문구 — 누락 · 모르는 키는 아니다.
+
+    도구 실패로 모델에 가는 것은 message 뿐이라, 일반 문구로는 고칠 수 없다 (02 Loop Rules 8).
+    """
+    for problem in err.errors():
+        if problem["type"] in {"missing", "extra_forbidden"}:
+            continue
+        match problem["loc"]:
+            case ("body", "spaces"):
+                return "spaces", SPACES_PROBLEM
+            case ("body", "space" | "spaces" as name, *_):
+                return name, SPACE_REF_PROBLEM
+    return None
+
+
 def _encodable(value: str) -> str:
     """짝 없는 surrogate 가 든 문자열 거절 — 임베더 · 저장소에서 500 이 되지 않게 입구에서 거른다.
 
@@ -160,7 +178,7 @@ class SearchRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     query: EncodableText
-    spaces: tuple[SpaceRef, ...] | None = None
+    spaces: tuple[SpaceRef, ...] | None = Field(default=None, min_length=1)
     k: int = Field(default=6, ge=1, le=MAX_SEARCH_K)
     filters: MemoryFilter | None = None
 
@@ -542,6 +560,14 @@ def create_app(
         if declared is not None and op in RECORDED_OPS:
             await on_worker(pool, service.record_malformed, declared, op=op)
         problem = request_validation_error(err)
+        # 운영자 라우트의 ``space`` 는 참조가 아니라 space id 다 (``declared`` 가 없다)
+        if declared is not None and (at := _space_problem(err)) is not None:
+            problem = AaestroError(
+                category=ErrorCategory.VALIDATION,
+                code=ErrorCode.VAL_002,
+                message=at[1],
+                details={"field": at[0], **problem.details},
+            )
         return JSONResponse(
             status_code=status_for(problem), content=problem.payload().model_dump(mode="json")
         )
@@ -606,9 +632,9 @@ def create_app(
 
         선언되지 않은 space 요청은 참조 해석에서 ``MEM_001`` 로 거부됩니다.
         """
-        token, refs = await granted(
-            http_request, list(request.spaces) if request.spaces else None, write=False
-        )
+        # 같은 참조를 두 번 넘겨도 한 번만 본다 — 한 호출이 한 결과다 (in-process 와 같다)
+        named = None if request.spaces is None else list(dict.fromkeys(request.spaces))
+        token, refs = await granted(http_request, named, write=False)
 
         def run() -> list[ScoredEntry]:
             resolved = service.searchable(token, refs)
@@ -672,7 +698,7 @@ def create_app(
         return found.model_dump(mode="json") if found is not None else None
 
     @app.get("/v1/spaces")
-    async def spaces(http_request: Request) -> list[dict[str, str]]:
+    async def spaces(http_request: Request, modes: bool = True) -> list[dict[str, str]]:
         """이 토큰이 닿을 수 있는 space — 에이전트가 자기 범위를 확인한다.
 
         광고하는 mode 는 **실제 권한**이다 (`may_write`). global 은 권한이
@@ -680,11 +706,16 @@ def create_app(
         내보내면 쓸 수 없는 space 가 rw 로 보인다 — 에이전트가 그것을 믿고
         쓰기를 시도하면 401 을 받는다.
 
+        ``modes=false`` 는 읽기 판정만 묻고 mode 를 싣지 않는다 — 참조만 쓰는 호출자 (agentd) 가
+        태스크마다 하지 않은 쓰기의 거부를 로그 · 메트릭에 남기지 않게 (#1324).
+
         허용된 것이 없고 판정하지 못한 것이 있으면 검색과 같이 ``ACC_002`` 다 (#1319).
         """
         readable, refs = await granted(http_request, None, write=False)
         if not readable.spaces and readable.undecided:
             raise access_undecided(agent=readable.agent)
+        if not modes:
+            return [{"space": s.ref, "scope": str(s.scope)} for s in readable.spaces]
         writable, _ = await granted(http_request, refs, write=True)
         can_write = {s.ref for s in writable.spaces if s.may_write(writable.agent)}
         return [

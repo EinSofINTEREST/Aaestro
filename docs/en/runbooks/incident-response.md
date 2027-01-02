@@ -222,7 +222,8 @@ the callee, not an outage of the registry: every inbound call to that `callee` f
 ### AccessGrantRefusalsSpike
 
 The registry refused many grants in ten minutes: requests above an expansion ceiling, a
-permission agent granting to itself, or a worker agent calling the grant API directly.
+permission agent granting to itself, a worker agent calling the grant API directly, or a grant of a
+memory space the agent has no reference for (not its own, its group's or global, #1324).
 
 1. Group the refusals by requester in the logs (`decided_by`, `resource`, `target`).
 2. A single worker agent behind most refusals is likely being steered by untrusted input.

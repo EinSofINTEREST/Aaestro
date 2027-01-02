@@ -763,7 +763,9 @@ def _task_spaces(memory: Any) -> Callable[[TaskRequest], Awaitable[Sequence[str]
         return None
 
     async def spaces(task: TaskRequest) -> list[str]:
-        return [found["space"] for found in await memory.spaces(run_id=task.memory_run_id)]
+        # mode 는 쓰지 않는다 — 물으면 쓸 수 없는 space 마다 태스크 수만큼 거부가 남는다
+        listed = await memory.spaces(run_id=task.memory_run_id, modes=False)
+        return [found["space"] for found in listed]
 
     return spaces
 

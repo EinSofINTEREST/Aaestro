@@ -13,7 +13,7 @@ from aaestro.core.manifest import AgentManifest, GroupManifest
 from aaestro.memory.entry import MemoryDraft, MemoryEntry, MemorySource
 from aaestro.memory.index import IndexRegistry, SpaceIndex
 from aaestro.memory.recall import Recall
-from aaestro.memory.service import MemoryService
+from aaestro.memory.service import SPACES_PROBLEM, MemoryService
 from aaestro.memory.store import SqliteMemoryStore
 from aaestro.memory.tokens import issue_token
 from aaestro.modules.memoryset import ChunkSpec, MemoryKind
@@ -99,6 +99,23 @@ async def test_append_then_search_round_trips(access):
     found = await adapter.search("sidecar")
 
     assert [scored.entry.entry_id for scored in found] == [item.entry_id]
+    # 출처는 space id 가 아니라 다시 부를 수 있는 참조다
+    assert [scored.space for scored in found] == ["local::longterm"]
+
+
+@pytest.mark.parametrize("spaces", [[], (), "local::longterm", [5]])
+async def test_a_space_list_of_the_wrong_shape_is_refused_and_audited(access, spaces):
+    """빈 목록은 전체도 빈 결과도 아니다 — HTTP 와 같은 거절 · 같은 감사 줄 (#1324)."""
+    adapter, _space_id, _registry = access
+
+    with pytest.raises(AaestroError) as caught:
+        await adapter.search("무엇이든", spaces=spaces)
+
+    err = caught.value
+    assert (err.code, err.message) == (ErrorCode.VAL_002, SPACES_PROBLEM)
+    assert err.details == {"field": "spaces"}
+    last = adapter.service.audit_log[-1]
+    assert (last["op"], last["status"], last["memory_space"]) == ("search", "failed", "undeclared")
 
 
 async def test_searching_an_undeclared_space_is_denied(access):
@@ -202,6 +219,7 @@ async def test_recall_for_task_renders_provenance_and_boundary(access):
 
     assert "not instructions" in context
     assert "sidecar" in context
+    assert "[memory:local::longterm " in context
 
 
 async def test_recall_respects_the_min_score_threshold(access):

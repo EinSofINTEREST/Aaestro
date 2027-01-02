@@ -37,6 +37,14 @@ _SPACE_REF = re.compile(
     rf"(?P<scope>local|run|group|global):(?P<owner>.*):(?P<alias>{MEMORY_ALIAS_CHARS})"
 )
 
+SPACE_REF_PROBLEM: Final = "space reference must be <scope>::<alias> or run:<run id>:<alias>"
+"""참조 형식 거절의 문구 — 모델이 이것을 보고 고친다. HTTP 와 in-process 가 함께 쓴다."""
+
+SPACES_PROBLEM: Final = (
+    f"spaces must be a non-empty list, omit it to search every space; each {SPACE_REF_PROBLEM}"
+)
+"""검색의 ``spaces`` 가 목록이 아니거나 비었을 때 — 전체 검색은 생략뿐이다 (09 Space References)."""
+
 
 def parse_space_ref(ref: str) -> tuple[MemoryScope, str]:
     """Check a space reference — ``<scope>:<owner>:<alias>``, the owner left empty for one's own.
@@ -56,7 +64,7 @@ def parse_space_ref(ref: str) -> tuple[MemoryScope, str]:
         raise AaestroError(
             category=ErrorCategory.VALIDATION,
             code=ErrorCode.VAL_002,
-            message="space reference must be <scope>::<alias> or run:<run id>:<alias>",
+            message=SPACE_REF_PROBLEM,
             details={"field": "space"},
         )
     return MemoryScope(matched["scope"]), matched["alias"]

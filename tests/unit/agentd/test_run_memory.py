@@ -215,12 +215,12 @@ async def test_a_fork_task_learns_and_searches_the_inherited_space():
 
 
 async def test_the_space_list_carries_no_unconfirmed_run():
-    seen: list[str | None] = []
+    seen: list[tuple[str | None, bool]] = []
 
     class Memory:
-        async def spaces(self, *, run_id=None):
-            seen.append(run_id)
-            return [{"space": "local::longterm", "scope": "local", "mode": "rw"}]
+        async def spaces(self, *, run_id=None, modes=True):
+            seen.append((run_id, modes))
+            return [{"space": "local::longterm", "scope": "local"}]
 
     spaces = agentd._task_spaces(Memory())
     for task in (
@@ -228,7 +228,8 @@ async def test_the_space_list_carries_no_unconfirmed_run():
         make_task(run_id="run-a", caller=RESEARCHER, caller_in_run=False),
     ):
         assert await spaces(task) == ["local::longterm"]
-    assert seen == ["run-a", None]
+    # mode 를 묻지 않는다 — 쓸 수 없는 space 마다 거부가 태스크 수만큼 남는다
+    assert seen == [("run-a", False), (None, False)]
     assert agentd._task_spaces(None) is None
 
 

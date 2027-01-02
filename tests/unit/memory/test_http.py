@@ -18,8 +18,9 @@ from aaestro.memory.entry import MemoryEntry, MemorySource
 from aaestro.memory.http import TokenRegistry, create_app
 from aaestro.memory.index import IndexRegistry
 from aaestro.memory.recall import Recall
-from aaestro.memory.service import MemoryService, build_token
+from aaestro.memory.service import SPACE_REF_PROBLEM, SPACES_PROBLEM, MemoryService, build_token
 from aaestro.memory.store import SqliteMemoryStore
+from aaestro.memory.tool import run_memory_search
 from aaestro.modules.memoryset import MemoryKind
 from tests.fixtures.keys import RESEARCHER as RESEARCHER_KEY
 from tests.fixtures.keys import WRITER as WRITER_KEY
@@ -881,6 +882,62 @@ async def test_a_malformed_alias_is_refused_as_val_002_without_the_value(served,
         (op, "failed", "undeclared")
     ]
     assert "zzmark" not in repr(added)
+
+
+@pytest.mark.parametrize(
+    ("op", "body", "field", "message"),
+    [
+        ("search", {"query": "q", "spaces": ["zzmark"]}, "spaces", SPACE_REF_PROBLEM),
+        ("search", {"query": "q", "spaces": "local::longterm"}, "spaces", SPACES_PROBLEM),
+        ("search", {"query": "q", "spaces": []}, "spaces", SPACES_PROBLEM),
+        ("read", {"space": "zzmark"}, "space", SPACE_REF_PROBLEM),
+        ("read", {"space": 5}, "space", SPACE_REF_PROBLEM),
+        # 누락과 모르는 키는 형식 거절이 아니다
+        ("read", {"limit": 5}, None, "request failed validation"),
+        ("search", {"query": "q", "space": "zzmark"}, None, "request failed validation"),
+    ],
+)
+async def test_a_space_reference_refusal_says_how_to_fix_it(served, op, body, field, message):
+    """도구 실패로 모델에 가는 것은 message 뿐이다 — 형식을 알려 줘야 고친다 (#1324)."""
+    access, service, *_ = served
+
+    response = await access.client.post(
+        f"{BASE_URL}/v1/{op}", headers={"authorization": f"Bearer {access.token}"}, json=body
+    )
+
+    error = response.json()
+    assert response.status_code == 400
+    assert (error["message"], error["details"].get("field")) == (message, field)
+    assert error["code"] == ("VAL_001" if op == "read" and not field else "VAL_002")
+    assert "zzmark" not in response.text
+    last = service.audit_log[-1]
+    assert (last["op"], last["status"], last["memory_space"]) == (op, "failed", "undeclared")
+
+
+async def test_naming_a_space_twice_searches_it_once(served):
+    access, service, *_, indexer, _tokens = served
+    for content in ("sidecar one", "sidecar two"):
+        await access.append("local::longterm", **fact(content))
+    indexer.drain()
+    before = len(service.audit_log)
+
+    found = await access.search("sidecar", spaces=["local::longterm"] * 2, k=2)
+
+    assert {hit.entry.content for hit in found} == {"sidecar one", "sidecar two"}
+    assert [(r["op"], r["memory_space"]) for r in service.audit_log[before:]] == [
+        ("search", "local::longterm")
+    ]
+
+
+async def test_the_search_tool_refuses_an_empty_space_list(served):
+    """빈 목록은 전체 검색이 아니다 — 생략만 전체다 (#1324)."""
+    access, *_ = served
+
+    with pytest.raises(AaestroError) as caught:
+        await run_memory_search(access, {"query": "q", "spaces": []})
+
+    assert (caught.value.code, caught.value.message) == (ErrorCode.VAL_002, SPACES_PROBLEM)
+    assert await run_memory_search(access, {"query": "q", "spaces": None}) == []
 
 
 @pytest.mark.parametrize("op", list(_BAD_ALIAS_BODIES))
