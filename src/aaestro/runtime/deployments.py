@@ -1544,13 +1544,19 @@ class DeploymentManager:
         self._release_ports(deployment_id, provisions, manifests)
         # 되감긴 배포의 신원이 살아 있으면 존재하지 않는 컨테이너 이름으로 강제 지점을 통과한다
         self._revoke_identities(deployment_id)
-        left = list(dict.fromkeys([*await self._left_behind(deployment_id, attempted), *survivors]))
+        unlisted = False
+        try:
+            left = await self._left_behind(deployment_id, attempted)
+        except Exception as check_err:  # noqa: BLE001 — 확인 실패가 원래 기동 실패와 기록 쓰기를 가리지 않는다
+            left, unlisted = [], True  # 남았을 수 있다 — LOST 로 두고 다음 해체가 다시 본다 (#1300)
+            bound.warning("rollback leftovers could not be checked", error_code=_code(check_err))
+        left = list(dict.fromkeys([*left, *survivors]))
 
         async def settle_record() -> None:
-            if left:
+            if left or unlisted:
                 # 되감기가 지우지 못한 레플리카가 남았다 — FAILED 면 teardown 이 바로 반환해 다시
                 # 지울 길이 없다. 다시 해체할 수 있게 LOST 로 남긴다 (#623)
-                reason = f"agent containers not removed: {', '.join(left)} (deploy failed: {err})"
+                reason = f"{_left_reason(left)} (deploy failed: {err})"
                 if not await self._mark_lost(record, reason, [], over=own):
                     await self._mark_lost_over_ended(record, reason)
             else:
@@ -1778,10 +1784,13 @@ class DeploymentManager:
             self._revoke_identities(record.deployment_id)
         # 제거에 실패하거나 정지가 넘어진 레플리카는 launcher 에 남는다 — STOPPED 로 적으면
         # teardown 이 바로 반환해 다시 지울 길이 없다. 예외를 올리기 **전에** LOST 로 남긴다
-        left = list(
-            dict.fromkeys([*await self._left_behind(record.deployment_id, names), *survivors])
-        )
         unlisted = False
+        try:
+            left = await self._left_behind(record.deployment_id, names)
+        except Exception as err:  # noqa: BLE001 — LOST 를 적은 뒤 아래에서 올린다
+            failures.append(err)
+            left, unlisted = [], True  # 남았을 수 있다 — 다음 해체가 다시 본다 (#1300)
+        left = list(dict.fromkeys([*left, *survivors]))
         if record.status == DeploymentStatus.LOST:
             # 기록이 모르는 에이전트는 위가 찾지 못한다 — launcher 가 쥔 것과 라벨로 본다. READY 는
             # 재부착의 선예약도 세므로 보지 않는다 (그 기록의 레플리카는 위가 찾는다)
@@ -1795,12 +1804,13 @@ class DeploymentManager:
             record = _with_names(record, held)
         touched: list[DeploymentRecord] = []
         if left or unlisted:
-            reason = (
-                f"agent containers not removed: {', '.join(left)}"
-                if left
-                else "deployment containers could not be listed"
-            )
-            await self._mark_lost(record, reason, touched)
+            try:
+                await self._mark_lost(record, _left_reason(left), touched)
+            except Exception as err:
+                if not failures:
+                    raise
+                # 올릴 것은 먼저 난 실패다 (#1300)
+                self._bind_log(record).error("deployment not marked lost", error_code=_code(err))
         if failures:
             raise failures[0]
         if touched:
@@ -3645,6 +3655,13 @@ class DeploymentManager:
 
     def _bind_log(self, record: DeploymentRecord) -> Any:
         return log.bind(deployment_id=record.deployment_id, graph=record.graph)
+
+
+def _left_reason(left: Sequence[str]) -> str:
+    """해체 · 되감기가 LOST 로 남기는 사유 — 남은 이름을 모르면 확인하지 못했다고 적는다."""
+    if left:
+        return f"agent containers not removed: {', '.join(left)}"
+    return "deployment containers could not be listed"
 
 
 def _with_names(record: DeploymentRecord, names: set[str]) -> DeploymentRecord:
