@@ -321,8 +321,10 @@ async def test_a_run_with_a_live_lease_is_not_resumed(path):
 async def test_two_resumes_of_a_dead_run_have_one_winner(path):
     checkpointer = MemorySaver()
     dead, _ = await died_mid_iteration(path, checkpointer)
+    # 이긴 쪽은 첫 회차에서 멈춰 둔다 — 끝까지 돌면 진 쪽이 임대가 살아 있는 run 이 아니라 이미
+    # 끝난 run 을 보고, 이긴 구동은 services 에서 빠진다
     resumers = [
-        process(path, Watcher(), checkpointer, owner=name, clock=Clock(AFTER_EXPIRY))
+        process(path, Watcher(block_at=1), checkpointer, owner=name, clock=Clock(AFTER_EXPIRY))
         for name in ("b", "c")
     ]
 
@@ -334,7 +336,8 @@ async def test_two_resumes_of_a_dead_run_have_one_winner(path):
     errors = [o for o in outcomes if isinstance(o, AaestroError)]
     assert [e.code for e in errors] == [ErrorCode.GRAPH_006]
     winner = resumers[outcomes.index(next(o for o in outcomes if not isinstance(o, Exception)))]
-    await winner.services["svc"]
+    await asyncio.wait_for(winner.runtime.blocked.wait(), timeout=5)
+    await bury(winner)
     await bury(dead)
 
 
