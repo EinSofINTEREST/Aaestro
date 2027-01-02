@@ -1556,7 +1556,8 @@ class DeploymentManager:
             if left or unlisted or unrevoked:
                 # 되감기가 지우지 못한 레플리카가 남았다 — FAILED 면 teardown 이 바로 반환해 다시
                 # 지울 길이 없다. 다시 해체할 수 있게 LOST 로 남긴다 (#623)
-                reason = f"{_left_reason(left, unlisted=unlisted)} (deploy failed: {err})"
+                left_reason = _left_reason(left, unlisted=unlisted, unrevoked=unrevoked)
+                reason = f"{left_reason} (deploy failed: {err})"
                 if not await self._mark_lost(record, reason, [], over=own):
                     await self._mark_lost_over_ended(record, reason)
             else:
@@ -1806,7 +1807,7 @@ class DeploymentManager:
             record = _with_names(record, held)
         touched: list[DeploymentRecord] = []
         if left or unlisted or unrevoked is not None:
-            reason = _left_reason(left, unlisted=unlisted)
+            reason = _left_reason(left, unlisted=unlisted, unrevoked=unrevoked is not None)
             try:
                 await retrying(
                     UNWIND_WRITE_RETRY,
@@ -3667,13 +3668,16 @@ class DeploymentManager:
         return log.bind(deployment_id=record.deployment_id, graph=record.graph)
 
 
-def _left_reason(left: Sequence[str], *, unlisted: bool) -> str:
-    """해체 · 되감기가 LOST 로 남기는 사유 — 둘 다 아니면 신원을 회수하지 못한 것뿐이다."""
+def _left_reason(left: Sequence[str], *, unlisted: bool, unrevoked: bool) -> str:
+    """해체 · 되감기가 LOST 로 남기는 사유 — 신원 회수 실패는 컨테이너 쪽 사유에 덧붙인다."""
+    reasons = []
     if left:
-        return f"agent containers not removed: {', '.join(left)}"
-    if unlisted:
-        return "deployment containers could not be listed"
-    return "agent identities not revoked"
+        reasons.append(f"agent containers not removed: {', '.join(left)}")
+    elif unlisted:
+        reasons.append("deployment containers could not be listed")
+    if unrevoked:
+        reasons.append("agent identities not revoked")
+    return "; ".join(reasons)
 
 
 def _with_names(record: DeploymentRecord, names: set[str]) -> DeploymentRecord:

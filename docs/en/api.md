@@ -931,7 +931,7 @@ ready replica. Peer display names (`metadata.display_name`) travel separately in
 | `degraded` | the deployment is `ready`, but at least one replica is not right now (see `state` below) |
 | `failed` | a step failed; **everything this deployment started was stopped again** |
 | `stopped` | torn down through `DELETE` |
-| `lost` | after a restart, at least one container was gone — or a container could not be removed, or a rolled-back start was still being cleaned up by the engine, or the deployer's limits row could not be decoded at reattach, or the deployment record row itself is damaged, or a teardown could not list the deployment's containers; tear it down again to finish |
+| `lost` | after a restart, at least one container was gone — or a container could not be removed, or a rolled-back start was still being cleaned up by the engine, or the deployer's limits row could not be decoded at reattach, or the deployment record row itself is damaged, or a teardown could not list the deployment's containers, or a teardown or rolled-back start could not revoke the deployment's identities or read its name table in the final check; tear it down again to finish |
 
 `degraded` is never stored. It is computed when the deployment is read, from the supervision
 state of its replicas, and turns back into `ready` by itself once they recover. Everything that
@@ -1038,7 +1038,7 @@ names for the next one. If the names cannot be read or written before the cleanu
 revoked: nothing is removed, the deployment stays `lost` and the request fails with `STOR_003`. A name table that becomes
 unreadable during the cleanup fails the request with the same code after containers were removed; the deployment ends `lost`,
 whatever its status was (`ready` and `starting` included). Identities that cannot be revoked end the same way
-(`error` `agent identities not revoked`), and the next teardown revokes them again.
+(`error` `agent identities not revoked`, appended after `; ` when another reason is recorded too), and the next teardown revokes them again.
 If that `lost` write keeps failing too (three attempts for a transient store error), the record keeps its earlier status;
 the request still fails and tearing down again retries. At the end the teardown looks at the held agents
 and the labels again; whatever is left is added to the record and named in `error` (`agent containers not removed: <agents>`). When an undamaged record's
