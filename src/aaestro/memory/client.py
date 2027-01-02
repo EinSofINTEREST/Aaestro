@@ -23,6 +23,7 @@ from aaestro.core.errors import (
     ErrorCategory,
     ErrorCode,
     raise_detached,
+    require_encodable,
 )
 from aaestro.core.identifiers import target_is_valid
 from aaestro.core.startup import bearer_headers, refuse_unsendable_credential
@@ -273,6 +274,8 @@ class HttpMemoryAccess:
                         details={"kind": "not_encodable", "field": MEMORY_RUN_HEADER},
                     )
                 )
+        # 본문의 짝 없는 surrogate 는 httpx 인코딩에서 날 UnicodeEncodeError 가 된다 (#1328)
+        require_encodable(payload, message="memory request is not encodable", agent=self.agent)
         try:
             response = await http.request(
                 method,

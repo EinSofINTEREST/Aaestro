@@ -167,3 +167,38 @@ async def test_a_run_id_that_cannot_be_encoded_is_val_002_before_any_request():
     assert error.details == {"kind": "not_encodable", "field": memory_client.MEMORY_RUN_HEADER}
     assert error.__cause__ is None and error.__context__ is None
     assert sent == []
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda access: access.search("\ud800"),
+        lambda access: access.search("q", spaces=["local::\ud800"]),
+        lambda access: access.append("\ud800", kind="fact", content="c"),
+        lambda access: access.read("\ud800"),
+        lambda access: access.read("s", kinds=["\ud800"]),
+        lambda access: access.latest("\ud800", "e"),
+        lambda access: access.latest("s", "\ud800"),
+    ],
+    ids=["query", "spaces", "append-space", "read-space", "read-kinds", "latest-space", "entry-id"],
+)
+async def test_a_body_that_cannot_be_encoded_is_val_002_before_any_request(call):
+    """본문의 짝 없는 surrogate 도 날 UnicodeEncodeError 가 아니라 전송 전 VAL_002 다 (#1328)."""
+    sent: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json=[])
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        access = HttpMemoryAccess(base_url="http://memory:8090", token="t", client=http, agent="a")
+        with pytest.raises(AaestroError) as exc_info:
+            await call(access)
+
+    error = exc_info.value
+    assert error.code == ErrorCode.VAL_002
+    assert error.agent == "a"
+    assert not error.retryable
+    assert error.details == {"kind": "not_encodable"}
+    assert error.__cause__ is None and error.__context__ is None
+    assert sent == []
