@@ -1028,8 +1028,9 @@ process is killed before they finish, the deployment is not recorded as `stopped
 restart it is reattached or shown as `lost`, and tearing it down again removes what is left —
 containers are found by their agent label. A container whose `aaestro.deployment` label names
 another deployment is left alone; one without the label (started before it existed) is removed
-only if no other live deployment declares that agent. A container whose labels cannot be read is
-not removed either: the deployment stays `lost` and the next teardown looks again. The teardown of a `lost`
+only if no other live deployment declares that agent. A container whose labels cannot be read,
+or an unlabeled one for which the deployment store cannot answer that, is
+not removed either: the identities are revoked, the deployment stays `lost` and the next teardown looks again. The teardown of a `lost`
 deployment, damaged record or not, does not rely on the recorded agent names alone: it adds the agents the
 control plane still holds for that deployment (containers it failed to remove, starts still being cleaned up,
 sidecar shares), those of the containers labeled `aaestro.deployment=<id>` and those in the readable `container_names` rows.
@@ -1040,7 +1041,8 @@ unreadable during the cleanup fails the request with the same code after contain
 whatever its status was (`ready` and `starting` included). Identities that cannot be revoked end the same way
 (`error` `agent identities not revoked`, appended after `; ` when another reason is recorded too), and the next teardown revokes them again.
 If that `lost` write keeps failing too (three attempts for a transient store error), the record keeps its earlier status;
-the request still fails and tearing down again retries. At the end the teardown looks at the held agents
+the request still fails and tearing down again retries. The final `stopped` write behaves the same
+(the containers are already gone by then). At the end the teardown looks at the held agents
 and the labels again; whatever is left is added to the record and named in `error` (`agent containers not removed: <agents>`). When an undamaged record's
 containers or labels cannot be read at the end, or one has no `aaestro.agent` label, the teardown still removes what
 it knows and the deployment stays `lost`; if nothing else is known to be left, `error` is
