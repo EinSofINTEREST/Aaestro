@@ -110,7 +110,9 @@ UNWIND_WRITE_RETRY = RetryPolicy(
     max_delay_s=2.0,
     retryable_categories=(ErrorCategory.STORAGE,),
 )
-"""되감기의 FAILED · LOST, 해체의 LOST 쓰기 재시도 — 일시 저장소 오류 (`STOR_003` retryable) 만."""
+"""되감기의 FAILED · LOST, 해체의 LOST · STOPPED 쓰기 재시도.
+
+일시 저장소 오류 (`STOR_003` retryable) 만 다시 시도한다."""
 
 OPERATOR_DEPLOYER: Final = "@operator"
 """운영자 주체 — `aaestro.orchestrator.owners.OPERATOR` 와 같은 값 (runtime 은 orchestrator 를
@@ -1827,7 +1829,12 @@ class DeploymentManager:
         stopped = DeploymentRecord(
             **{**record.__dict__, "status": DeploymentStatus.STOPPED, "updated_at": _now()}
         )
-        await _settle(self._put, stopped)
+        await retrying(
+            UNWIND_WRITE_RETRY,
+            functools.partial(_settle, self._put, stopped),
+            sleep=self.sleep,
+            deployment_id=record.deployment_id,
+        )
         self._forget(record.deployment_id)
         await _settle(self.store.drop_names, record.deployment_id)
         self._bind_log(stopped).info("deployment stopped", agents=len(record.agents))
@@ -1855,8 +1862,9 @@ class DeploymentManager:
 
         다른 배포의 라벨을 단 컨테이너는 건드리지 않는다 (#676). 배포 라벨이 없는 컨테이너
         (라벨 도입 전에 뜬 것) 는 그 에이전트 이름을 쥔 다른 살아 있는 배포가 없을 때만 이 배포의
-        것으로 보고 지운다 (#476 — 이름 점유가 풀려 둘 이상일 수 있다). 라벨을 읽지 못한 컨테이너는
-        남의 것일 수 있어 지우지 않고 True 를 돌려준다 — 해체가 LOST 로 남아 다음 해체가 다시 본다.
+        것으로 보고 지운다 (#476 — 이름 점유가 풀려 둘 이상일 수 있다). 라벨이나 주인을
+        읽지 못한 컨테이너는 남의 것일 수 있어 지우지 않고 True 를 돌려준다 —
+        해체가 LOST 로 남아 다음 해체가 다시 본다.
         목록 조회 실패와 제거 실패도 True 다.
         조회 실패는 신원 회수와 남은 이름의 정리를 막지 않는다 — `McpSidecars.stop` 과 같은 규칙.
         정지·제거 실패의 로그는 `engine.stop` 이 남긴다.
@@ -2278,9 +2286,10 @@ class DeploymentManager:
                 del reserved[(deployment_id, name)]
 
     async def _mine(self, container_id: str, deployment_id: str, *, agent: str) -> bool | None:
-        """이 배포의 컨테이너인가 — 라벨이 없으면 다른 holder 가 없을 때만 True, 읽지 못하면 None.
+        """이 배포의 컨테이너인가 — 라벨이 없으면 다른 holder 가 없을 때만 True.
 
-        None 은 남의 것일 수도 있다는 뜻이다 — 호출자는 지우지도, 사라졌다고 보지도 않는다.
+        라벨이나 다른 holder 를 읽지 못하면 None — 남의 것일 수도 있다는 뜻이다.
+        호출자는 지우지도, 사라졌다고 보지도 않는다.
         """
         try:
             labels = await asyncio.to_thread(self.launcher.engine.client.labels_of, container_id)
@@ -2295,9 +2304,20 @@ class DeploymentManager:
             )
             return None
         owner = labels.get(DEPLOYMENT_LABEL)
-        if owner is None:
+        if owner is not None:
+            return owner == deployment_id
+        try:
             return await self._sole_holder(deployment_id, agent)
-        return owner == deployment_id
+        except Exception as err:  # noqa: BLE001 — 저장소 실패가 신원 회수와 LOST 쓰기를 건너뛰지 않게 (#1310)
+            log.warning(
+                "container owner could not be checked; left for the next teardown",
+                deployment_id=deployment_id,
+                agent=agent,
+                container_id=container_id[:12],
+                image="unknown",
+                error_code=_code(err),
+            )
+            return None
 
     async def _sole_holder(self, deployment_id: str, name: str) -> bool:
         """라벨 없는 옛 컨테이너는 그 이름을 쥔 다른 살아 있는 배포가 없을 때만 이 배포의 것이다."""

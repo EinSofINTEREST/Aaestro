@@ -2115,6 +2115,91 @@ async def test_a_failed_lost_write_alone_is_raised_and_never_ends_stopped(
     assert store.get(record.deployment_id).status == DeploymentStatus.READY
 
 
+class UnlistableStore(RefusingStore):
+    """``broken`` 인 동안 배포 목록 조회가 저장소 오류로 실패한다 (#1310)."""
+
+    broken = False
+
+    def list(self):
+        if self.broken:
+            raise AaestroError(ErrorCategory.STORAGE, ErrorCode.STOR_003, "deployments locked")
+        return super().list()
+
+
+async def test_a_teardown_that_cannot_tell_who_owns_an_unlabeled_container_ends_lost(
+    workspace, docker, healthy
+):
+    """소유를 가르지 못한 컨테이너는 남기되 신원 회수와 `lost` 쓰기는 건너뛰지 않는다 (#1310)."""
+    store = UnlistableStore()
+    first = _manager_on(workspace, docker, store)
+    registry = with_access(first)
+    record = await first.deploy(TWO)
+    credentials = [a.access_credential for a in record.agents]
+    for created in docker.created:
+        created["labels"].pop(DEPLOYMENT_LABEL, None)
+    alive = running(docker)
+    # 재시작한 control plane — launcher 가 컨테이너를 모르므로 라벨로 찾는다
+    manager = _manager_on(workspace, docker, store)
+    manager.access = registry
+    store.broken = True
+
+    with structlog.testing.capture_logs() as logs:
+        left = await manager.teardown(record.deployment_id)
+
+    assert left.status == store.get(record.deployment_id).status == DeploymentStatus.LOST
+    assert left.error == f"agent containers not removed: {', '.join(record.declared)}"
+    assert running(docker) == alive
+    for credential in credentials:
+        with pytest.raises(AaestroError):
+            registry.identify(credential)
+    unchecked = [e for e in logs if e["event"].startswith("container owner could not be checked")]
+    assert {e["agent"] for e in unchecked} == set(record.declared)
+    assert {e["error_code"] for e in unchecked} == {ErrorCode.STOR_003}
+
+    store.broken = False
+    assert (await manager.teardown(record.deployment_id)).status == DeploymentStatus.STOPPED
+    assert running(docker) == []
+
+
+async def test_a_transient_stopped_write_of_a_teardown_is_retried(workspace, docker, healthy):
+    """해체의 `stopped` 쓰기도 `lost` 처럼 일시 저장소 오류에 다시 시도한다 (#1310)."""
+    store = RefusingStore(DeploymentStatus.STOPPED, times=1)
+    manager = _manager_on(workspace, docker, store)
+    record = await manager.deploy(TWO)
+
+    stopped = await manager.teardown(record.deployment_id)
+
+    assert len(store.errors) == 1
+    assert stopped.status == store.get(record.deployment_id).status == DeploymentStatus.STOPPED
+    assert store.names_of(record.deployment_id) == []
+
+
+@pytest.mark.parametrize(("retryable", "attempts"), [(True, 3), (False, 1)])
+async def test_a_stopped_write_that_keeps_failing_is_raised_and_the_next_teardown_ends_it(
+    workspace, docker, healthy, monkeypatch, retryable, attempts
+):
+    """일시 오류만 3회까지 시도하고, 끝내 실패하면 기록은 이전 상태로 남는다 (#1310)."""
+    store = InMemoryDeploymentStore()
+    manager = _manager_on(workspace, docker, store)
+    record = await manager.deploy(TWO)
+    refused: list[DeploymentStatus] = []
+
+    def refuse(written: DeploymentRecord) -> None:
+        refused.append(written.status)
+        raise AaestroError(
+            ErrorCategory.STORAGE, ErrorCode.STOR_003, "store down", retryable=retryable
+        )
+
+    with monkeypatch.context() as patched:
+        patched.setattr(store, "upsert", refuse)
+        with pytest.raises(AaestroError, match="store down"):
+            await manager.teardown(record.deployment_id)
+
+    assert refused == [DeploymentStatus.STOPPED] * attempts
+    assert store.get(record.deployment_id).status == DeploymentStatus.READY
+    assert (await manager.teardown(record.deployment_id)).status == DeploymentStatus.STOPPED
+
+
 async def test_shutdown_lets_a_teardown_in_flight_finish_before_the_lifespan_ends(
     manager, monkeypatch
 ):
