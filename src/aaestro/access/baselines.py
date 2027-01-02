@@ -363,6 +363,10 @@ def legacy_egress_target(kind: ResourceKind, target: str) -> str | None:
     return None
 
 
+_COLONS = str.maketrans("：﹕", "::")
+"""nameprep 이 ``:`` 로 바꾸는 글자 — 먼저 바꿔야 이름에 콜론이 남지 않는다 (#1301)."""
+
+
 def egress_target(host: str, port: int = HTTPS_PORT) -> str:
     """판정 대상 이름 — 443 은 생략한다. 선언과 CONNECT 가 같은 이름을 쓰게 한 곳에서 정한다."""
     host = host.lower().rstrip(".")
@@ -370,7 +374,7 @@ def egress_target(host: str, port: int = HTTPS_PORT) -> str:
 
 
 def declared_egress_target(value: str) -> str:
-    """``host[:port]`` 선언 · 운영자 규칙을 판정 대상 이름으로 — ``:443`` 을 뗀다.
+    """``host[:port]`` 선언 · 운영자 규칙을 판정 대상 이름으로 — ``:443`` · 빈 포트를 뗀다.
 
     비ASCII 이름은 ``url_target`` 과 같은 ASCII 이름이 된다 (#1249) — URL 에 적힌 대로 회수한 규칙이
     조용히 비껴가지 않게.
@@ -378,6 +382,7 @@ def declared_egress_target(value: str) -> str:
     Raises:
         ValueError: 포트가 수가 아니거나 바꿀 수 없는 비ASCII 이름.
     """
+    value = value.translate(_COLONS)
     # CONNECT 의 _split_authority 와 같게 대괄호를 벗긴다 — 닫는 대괄호가 없는 깨진 값은 아래로 둔다
     if value.startswith("[") and "]" in value:
         host, _, port = value[1:].partition("]")
@@ -387,11 +392,10 @@ def declared_egress_target(value: str) -> str:
         host, port, bare = value, "", value  # 대괄호 없는 IPv6 — 끝 조각은 포트가 아니다
     else:
         host, _, port = value.rpartition(":") if ":" in value else (value, "", "")
-        bare = value
+        bare = host or value  # 콜론이 남으면 규칙이 어떤 판정과도 맞지 않는다 (#1301)
     if not host.isascii():
         # 포트를 뗀 이름만 바꾼다 — url_target 과 같은 순서다 (대괄호 안의 zone 이름 포함)
-        host = ascii_host(host)
-        bare = host if port else f"{host}{bare[len(bare.rstrip(':')) :]}"
+        host = bare = ascii_host(host)
     return egress_target(host, int(port)) if port else egress_target(bare)
 
 

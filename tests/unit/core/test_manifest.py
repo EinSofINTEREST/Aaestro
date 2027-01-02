@@ -1351,6 +1351,17 @@ def test_env_allowlist_refuses_the_access_ask_timeout_wiring_key():
 # --- 해석 · 연결하는 호스트 이름 (#1249) ------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    "host", ["x.inv\\097lid", "ev\\105l.example", "evi\\l.example", "ev＼105l.a", "ev﹨105l.a"]
+)
+def test_a_host_with_a_dns_escape_is_refused(host):
+    """해석기는 IDNA 뒤에 ``\\DDD`` 를 한 번 더 푼다 — 다른 이름이 질의된다 (#1301)."""
+    with pytest.raises(UnicodeError):
+        ascii_host(host)
+    with pytest.raises(UnicodeError):
+        with_ascii_host(urlsplit(f"https://{host}/x"))
+
+
 @pytest.mark.parametrize("host", [None, "", ".", "\u00ad", "a..b", "a" * 64, "a…b.example"])
 def test_a_host_the_resolver_cannot_look_up_is_refused(host):
     """해석기는 None · 빈 이름에 루프백을 돌려준다 — ``…`` 은 바꾼 뒤에야 빈 레이블이 된다."""

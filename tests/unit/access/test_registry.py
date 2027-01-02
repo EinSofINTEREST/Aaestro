@@ -347,6 +347,56 @@ def test_a_rule_on_the_connected_name_covers_every_spelling_of_it(
         registry.lift(rule.rule_id)
 
 
+@pytest.mark.parametrize(
+    "written",
+    ["evil.example:", "EVIL.example.:", "ｅvil.example:",
+     "evil.example：", "evil.example：443", "ｅvil.example﹕４４３"],
+)  # fmt: skip
+@pytest.mark.parametrize("record", ["ask", "revoke"])
+def test_a_rule_with_an_empty_port_covers_the_declared_url(registry, workspace, written, record):
+    """콜론이 남은 대상은 어떤 판정과도 맞지 않는다 — 회수가 기록되고 막지 못한다 (#1301)."""
+    registry.baselines = {
+        ResourceKind.EGRESS: declare_mcp(workspace, "https://evil.example/mcp"),
+    }
+    assert registry.decide(WORKER, ResourceKind.EGRESS, "evil.example").outcome is Outcome.ALLOW
+
+    rule = getattr(registry, record)(WORKER, ResourceKind.EGRESS, written, reason="r")
+
+    assert rule.target == "evil.example"
+    decision = registry.decide(WORKER, ResourceKind.EGRESS, "evil.example")
+    assert decision.outcome is (Outcome.ASK if record == "ask" else Outcome.DENY)
+
+
+def test_a_grant_with_an_empty_port_opens_the_default_https_target(registry, steward):
+    rule = registry.grant(
+        steward, WORKER, ResourceKind.EGRESS, "api.search.example.com:",
+        ttl_s=300, reason="r", requested_by=WORKER,
+    )  # fmt: skip
+
+    assert rule.target == "api.search.example.com"
+    assert registry.decide(WORKER, ResourceKind.EGRESS, "api.search.example.com").allowed
+
+
+@pytest.mark.parametrize(
+    ("written", "target"),
+    [
+        ("[::1]:", "::1"),
+        ("2001:db8::", "2001:db8::"),  # 대괄호 없는 IPv6 의 끝 콜론은 주소의 일부다
+        ("evil.example::", "evil.example::"),
+        ("한글.example::", "xn--bj0bj06e.example::"),
+        (":", ":"),  # 빈 호스트 — 어떤 판정과도 맞지 않는다
+        (":443", ""),
+        ("evil.example：8443", "evil.example:8443"),
+        ("[::1]：8443", "::1:8443"),
+        ("：", ":"),
+        # 글자 하나가 콜론 여럿이 되는 것은 포트 구분자가 아니다 — 어떤 URL 도 이 이름을 대지 못한다
+        ("evil.example⩴443", "evil.example::=443"),
+    ],
+)
+def test_only_the_empty_port_of_a_host_is_dropped(written, target):
+    assert declared_egress_target(written) == target
+
+
 def test_a_rule_and_a_url_name_the_same_host_for_every_bmp_character():
     """한쪽만 소문자로 바꾸면 그 글자가 든 호스트의 회수가 비껴간다 (#1249)."""
     differing = []
@@ -369,6 +419,22 @@ def test_a_rule_and_a_url_name_the_same_host_for_every_bmp_character():
 )
 def test_a_non_ascii_egress_rule_that_is_not_a_name_is_not_encoded(registry, written, target):
     assert registry.revoke(WORKER, ResourceKind.EGRESS, written, reason="r").target == target
+
+
+@pytest.mark.parametrize("record", ["ask", "revoke"])
+@pytest.mark.parametrize("written", ["ev\\105l.example", "ｅv\\105l.example"])
+def test_an_escaped_spelling_is_neither_declared_nor_a_name_for_another_host(
+    registry, workspace, written, record
+):
+    """``evil.example`` 의 회수를 비껴가던 표기 — 선언이 아무 목적지도 열지 않는다 (#1301)."""
+    baseline = declare_mcp(workspace, "https://ev\\105l.example/mcp")
+    registry.baselines = {ResourceKind.EGRESS: baseline}
+
+    assert baseline.declared_for(WORKER) == []
+    decision = registry.decide(WORKER, ResourceKind.EGRESS, "ev\\105l.example")
+    assert decision.outcome is Outcome.DENY
+    rule = getattr(registry, record)(WORKER, ResourceKind.EGRESS, written, reason="r")
+    assert rule.target == written
 
 
 def test_an_egress_target_with_a_non_numeric_port_is_kept_as_given(registry):

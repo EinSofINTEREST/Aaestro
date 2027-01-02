@@ -282,6 +282,7 @@ def test_declarations_decide_remote_mcp_tools(tmp_path, who, target, allowed, wh
         ("https://a［evil.example/s", None),
         ("https://a［］x/s", None),
         ("https://a..b/s", None),
+        ("https://ev\\105l.example/s", None),  # 해석기는 evil.example 을 찾는다 (#1301)
         ("https://[broken/s", None),
         ("https://x:99999/", None),
         ("https:///nohost", None),

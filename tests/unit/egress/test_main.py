@@ -184,6 +184,7 @@ def refused(environ: dict[str, str]) -> AaestroError:
                 "1" * 64,
                 "a［］x",
                 "a［b.example",
+                "ev\\105l.example",  # 해석기가 이스케이프를 풀어 다른 이름을 찾는다 (#1301)
             )
         ),
         # httpx 가 이름을 IDNA 2008 로 다시 읽는 https 에서만 실패한다 — 평문은 해석한 주소로 간다
@@ -222,6 +223,21 @@ def test_an_upstream_url_no_request_can_use_is_not_blamed_on_its_host_name(where
     assert err.details == {"settings": [UPSTREAM_SETTING[where]]}
     assert "not a URL that requests can be sent to" in err.message
     assert "host name" not in err.message
+    assert "leaked" not in chain_text(err)
+
+
+@pytest.mark.parametrize("where", UPSTREAM_SETTING)
+@pytest.mark.parametrize(
+    "url",
+    ["https://leaked.example?", "https://leaked.example/p?", "https://leaked.example#",
+     "http://leaked.example?"],
+)  # fmt: skip
+def test_an_upstream_with_an_empty_query_or_fragment_refuses_to_start(where, url):
+    """뒤에 붙인 API 경로가 쿼리 · 조각이 되어 키가 다른 경로로 나간다 (#1301)."""
+    err = refused(upstream_settings(where, url))
+
+    assert err.details == {"settings": [UPSTREAM_SETTING[where]]}
+    assert "query or fragment" in err.message
     assert "leaked" not in chain_text(err)
 
 
