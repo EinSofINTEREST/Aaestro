@@ -414,7 +414,12 @@ RICH_MEMORYSET: dict[str, Any] = {
     "spec": {
         "scope": "local",
         "index": {
-            "embedding": {"provider": "openai-compatible", "model": "m", "dimensions": 8},
+            "embedding": {
+                "provider": "openai-compatible",
+                "model": "m",
+                "dimensions": 8,
+                "max_input_chars": 512,
+            },
             "chunk": {"max_tokens": 400, "overlap_tokens": 40},
             "hybrid": {"vector_weight": 0.6, "lexical_weight": 0.4},
         },
