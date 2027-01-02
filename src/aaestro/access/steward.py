@@ -27,7 +27,7 @@ import httpx
 import structlog
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from aaestro.access.client import ACCESS_URL_ENV, registry_headers
+from aaestro.access.client import ACCESS_URL_ENV
 from aaestro.access.model import (
     ACCESS_CREDENTIAL_ENV,
     Mode,
@@ -45,6 +45,7 @@ from aaestro.core.errors import (
 )
 from aaestro.core.events import DoneEvent, ErrorEvent
 from aaestro.core.identifiers import target_is_valid
+from aaestro.core.startup import bearer_headers
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -177,7 +178,7 @@ class PermissionAgent:
             response = await self._http.post(
                 "/v1/access/grants",
                 json=body,
-                headers=registry_headers(self._credential),
+                headers=bearer_headers(self._credential),
             )
         except httpx.TransportError as err:
             raise self._unreachable(task, caller, asked) from err

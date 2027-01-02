@@ -18,6 +18,7 @@ import httpx
 import structlog
 
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, require_encodable
+from aaestro.core.startup import bearer_headers, refuse_unsendable_credential
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -162,9 +163,9 @@ class OpenAICompatibleEmbedder:
         """요청에 쓸 클라이언트 — 주입하지 않으면 모듈 기본을 쓴다."""
         return self.client or httpx
 
-    def _headers(self) -> dict[str, str]:
+    def _headers(self) -> httpx.Headers | None:
         """인증 헤더 — 키가 없으면 붙이지 않는다 (대역은 무인증)."""
-        return {"authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        return bearer_headers(self.api_key) if self.api_key else None
 
 
 def build_embedder(spec: EmbeddingSpec | None) -> Embedder | None:
@@ -182,7 +183,8 @@ def build_embedder(spec: EmbeddingSpec | None) -> Embedder | None:
     Raises:
         AaestroError: MEMORY/``MEM_003`` if the provider is declared but this
             build has no binding for it — 조용히 대역으로 떨어지면 운영에서
-            의미 없는 벡터로 검색하게 됩니다.
+            의미 없는 벡터로 검색하게 됩니다. CONFIG/``CFG_001`` if a request header
+            cannot carry the API key.
     """
     if spec is None:
         return None
@@ -207,11 +209,13 @@ def build_embedder(spec: EmbeddingSpec | None) -> Embedder | None:
         )
         return None
 
+    api_key = os.environ.get(API_KEY_ENV, "")
+    refuse_unsendable_credential(api_key, [API_KEY_ENV])
     return OpenAICompatibleEmbedder(
         model=spec.model,
         dimensions=spec.dimensions,
         base_url=base_url,
-        api_key=os.environ.get(API_KEY_ENV, ""),
+        api_key=api_key,
     )
 
 

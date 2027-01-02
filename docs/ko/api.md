@@ -1900,6 +1900,11 @@ SHA-256 해시만 저장하며, 값은 어떤 API 응답에도 실리지 않는�
 않게 된다. 요청 헤더에 실을 수 없는 신원 (latin-1 밖의 글자 · 제어 문자 · 양끝 공백) 이면 에이전트는 기동을
 거부한다 (`CFG_001`, 설정 이름만 싣는다).
 
+프레임워크 프로세스가 요청 헤더에 싣는 모든 자격이 같은 규칙이다: 메모리 토큰, 모델 provider 키, 직접 접속하는 MCP
+서버의 `auth.token_env`, 임베딩 · 정리 키, 운영자 · 채널 토큰, 채널의 플랫폼 토큰. 보낼 수 없는 자격은 프로세스 기동
+(CLI 는 명령 시작) 에서 설정 이름만 싣고 거절하고, 받아들인 자격은 latin-1 바이트로 나간다. Telegram 봇 토큰만 다르다 — 기동 규칙은 같지만 헤더가 아니라
+URL 경로에 퍼센트 인코딩으로 실린다.
+
 ### 요청 판정 순서
 
 위에서부터, 먼저 맞는 것이 이긴다:
@@ -2466,8 +2471,8 @@ CLI: `aaestro memory-deactivate <entry_id> --reason …`, `memory-restore <entry
 - control plane 은 Memory Service 주소와 운영자 자격을 자기 프로세스 env `AAESTRO_MEMORY_URL` ·
   `AAESTRO_MEMORY_ADMIN_TOKEN` 에서 읽는다. 둘 중 하나가 없으면 중계는 `503` `CFG_001` 이고
   `details.settings` 에 빠진 변수 이름이 실린다. Memory Service 가 자격을 거절해도 `CFG_001` 이다.
-  관리 토큰이 출력 가능한 ASCII (공백 · 제어 문자 없음) 가 아니어도 `503` `CFG_001` 이고
-  `details.setting` 에 변수 이름만 실린다.
+  요청 헤더에 실을 수 없는 관리 토큰 (latin-1 밖의 글자 · 제어 문자 · 양끝 공백) 이면 control plane 이
+  기동을 거부한다 (`CFG_001`, 변수 이름만 싣는다).
 - Memory Service 의 거절 중 닫힌 집합 — `VAL_001` · `VAL_002` · `NF_001` · `MEM_002` · `MEM_004` — 만
   옮기고 문구는 control plane 이 고정한다. `VAL_002` 의 `details.reason` 은 닫힌 집합에 있을 때만
   (지금은 delete 의 `supersedes_stored_entry`) 옮기고 아니면 details 가 없다. 닿지 못함 · 알아볼 수 없는 답 · 집합 밖의 코드는 고정

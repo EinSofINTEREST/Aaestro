@@ -116,7 +116,7 @@ class MemoryEntry(BaseModel):
    운영자 CLI (`memory-deactivate` · `memory-restore` · `memory-delete` · `memory-curate --dry-run`, #1238) 는 control plane
    운영자 라우터의 중계 (`/v1/memory/entries/{entry_id}/deactivate|restore` · `DELETE …/{entry_id}` · `POST /v1/memory/curation/preview`) 를
    거치고 운영자 토큰 · operator 세션만 받는다. 관리 비밀은 control plane env (`AAESTRO_MEMORY_URL` ·
-   `AAESTRO_MEMORY_ADMIN_TOKEN`) 에서 읽고, 없거나 거절되거나 출력 가능한 ASCII 가 아니면 `CFG_001` (`details.setting` 은 변수 이름만), 닫힌 집합 (`VAL_001` · `VAL_002` · `NF_001` · `MEM_002` · `MEM_004`)
+   `AAESTRO_MEMORY_ADMIN_TOKEN`) 에서 읽고, 없거나 (`details.settings`) Memory Service 가 거절하면 (`details.setting`) `CFG_001` (변수 이름만) 이며, 헤더에 실을 수 없는 비밀 (latin-1 밖의 글자 · 제어 문자 · 양끝 공백) 은 control plane 이 기동에서 `CFG_001` (`details.settings`, 값 없음) 로 거절한다 (#1308). 닫힌 집합 (`VAL_001` · `VAL_002` · `NF_001` · `MEM_002` · `MEM_004`)
    밖의 실패와 요청과 맞지 않는 `2xx` 본문 (다른 `entry_id` · `state` · `space`, 빠진 필드) 은 고정 `MEM_004` 이다. 미리보기 (Memory Service `POST /v1/admin/curation/preview`) 는 판정 기록 · 비활성화 · 삭제 · 회차 메트릭 없이
    회차를 돌려 보기만 한다 (`status` 는 `below_trigger` · `unavailable` · `halted` · `completed` — 저장된 항목이 `trigger_entries` 이하면 적용될 것이 없다)
 2. **Kind 는 고정 enum**: 자유 문자열 금지 — 검색 필터의 일관성 보장

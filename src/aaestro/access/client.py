@@ -29,6 +29,7 @@ import structlog
 
 from aaestro.access.model import AskStatus, Mode, ResourceKind
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.startup import bearer_headers
 
 if TYPE_CHECKING:
     from aaestro.observability.metrics import Metrics
@@ -734,7 +735,7 @@ class AccessClient:
         return self.wait_http
 
     def _headers(self) -> httpx.Headers:
-        return registry_headers(self.enforcer_token)
+        return bearer_headers(self.enforcer_token)
 
     def _reachable(self, reachable: bool) -> None:
         if self.metrics is not None:
@@ -770,14 +771,6 @@ def _hash(credential: str) -> str:
     return hashlib.sha256(credential.encode()).hexdigest()
 
 
-def registry_headers(credential: str) -> httpx.Headers:
-    """The headers every registry call authenticates with.
-
-    httpx 기본은 ASCII 다 — 기동이 받아들인 latin-1 자격이 요청마다 터지지 않게 한다 (#1292).
-    """
-    return httpx.Headers({"Authorization": f"Bearer {credential}"}, encoding="latin-1")
-
-
 def ticket_hash(ticket: str) -> str:
     """The hash the registry keys a ticket by — 레지스트리 ``credential_hash`` 와 같은 값.
 
@@ -794,5 +787,4 @@ __all__ = [
     "AskOutcome",
     "DecisionSource",
     "Verdict",
-    "registry_headers",
 ]

@@ -16,9 +16,9 @@ from typing import Any
 
 import httpx
 
-from aaestro.access.client import registry_headers
 from aaestro.core.body_caps import DELIVER_BODY_MAX_BYTES, refuse_oversized
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.startup import bearer_headers
 
 DELIVER_PATH = "/v1/access/a2a/deliver"
 """control plane 라우트 — ``orchestrator.bodies.DELIVER_ROUTE`` 와 같다."""
@@ -66,7 +66,7 @@ class ResponseDelivery:
         # 짝 없는 surrogate 는 응답 인코딩 (``encode_result``) 과 같이 치환한다 — 보내지 못해
         # 실패하지 않게
         content = json.dumps(body, ensure_ascii=False).encode("utf-8", "replace")
-        headers = registry_headers(self.credential)
+        headers = bearer_headers(self.credential)
         headers["Content-Type"] = "application/json"
         try:
             response = await self._client().post(

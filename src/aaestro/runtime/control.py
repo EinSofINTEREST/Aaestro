@@ -37,6 +37,7 @@ from aaestro.core.errors import (
 )
 from aaestro.core.events import TaskEvent
 from aaestro.core.identifiers import identifier_problem
+from aaestro.core.startup import bearer_headers
 from aaestro.resilience import retrying
 
 if TYPE_CHECKING:
@@ -196,12 +197,12 @@ class ControlClient:
         """컨텍스트 종료 시 transport 정리."""
         await self.aclose()
 
-    def _headers(self, *, authenticated: bool = True) -> dict[str, str]:
+    def _headers(self, *, authenticated: bool = True) -> httpx.Headers:
         """요청 헤더 — 토큰은 인증이 필요한 경로에만 싣는다."""
         # agentd 는 압축하지 않는다 — 압축 응답은 풀지 않고 거절한다 (_require_identity)
-        headers = {"content-type": "application/json", "accept-encoding": "identity"}
+        headers = httpx.Headers({"content-type": "application/json", "accept-encoding": "identity"})
         if authenticated and self._token is not None:
-            headers["authorization"] = f"Bearer {self._token}"
+            headers.update(bearer_headers(self._token))
         return headers
 
     async def invoke(self, task: TaskRequest, *, timeout_s: float | None = None) -> TaskResult:

@@ -293,7 +293,7 @@ STOR_003: Registry 저장소 오류 — sqlite 저장소 (권한 · 재료 · �
          저장소 전체 장애 (열 수 없음 · 잠김 · 쿼리 실패 — 기동을 막고 아무것도 `lost` 로 만들지 않는다) 를 이것으로 가른다.
          배포 기록 행의 손상은 에러가 아니라 그 배포의 `lost` 다 (배포 id 를 읽지 못하는 행만 `STOR_003`, 02 Lifecycle Rules 5, #1261)
 
-CFG_001: 설정 파싱/검증 실패 — 이그레스 프록시의 인코딩할 수 없는 provider upstream 호스트 · 요청을 만들 수 없는 upstream URL (기동 거절, #1249) · 헤더에 실을 수 없는 (latin-1 밖의 글자 · 제어 문자 · 양끝 공백) 레지스트리 자격 (이그레스 프록시 · Memory Service · agentd 기동 거절, #1292) · 평문 http 거절 · 원격 MCP 서버의 프록시 자격 되비침 (HTTP 502) 포함
+CFG_001: 설정 파싱/검증 실패 — 이그레스 프록시의 인코딩할 수 없는 provider upstream 호스트 · 요청을 만들 수 없는 upstream URL (기동 거절, #1249) · 헤더에 실을 수 없는 (latin-1 밖의 글자 · 제어 문자 · 양끝 공백) 레지스트리 자격 (이그레스 프록시 · Memory Service · agentd 기동 거절, #1292) 과 요청 헤더에 싣는 그 밖의 자격 (메모리 토큰 · 모델 · 임베딩 · 정리 키 · MCP `token_env` · 운영자 · 채널 · 플랫폼 토큰 — 기동 거절, CLI 는 명령 시작, 설정 이름만, #1308) · 평문 http 거절 · 원격 MCP 서버의 프록시 자격 되비침 (HTTP 502) 포함
 CFG_002: 그룹 정의 오류 / 스코프 해석 실패 (secrets 미해석 포함)
 
 ACC_001: 권한 판정 거부 — 이그레스 목적지·원격 MCP 도구·모델 provider·결정 provider (category: forbidden, HTTP 403).

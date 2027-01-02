@@ -25,6 +25,7 @@ from aaestro.core.errors import (
     raise_detached,
 )
 from aaestro.core.identifiers import target_is_valid
+from aaestro.core.startup import bearer_headers, refuse_unsendable_credential
 from aaestro.core.tools import encode_run_header
 from aaestro.memory.entry import MemoryEntry, draft_from, search_filter_from
 from aaestro.memory.recall import (
@@ -256,7 +257,7 @@ class HttpMemoryAccess:
         http = self._http()
         if run_id is not None and run_id.startswith(DIRECT_RUN_PREFIX):
             run_id = None
-        headers = {"authorization": f"Bearer {self.token}"}
+        headers = bearer_headers(self.token)
         if run_id is not None:
             try:
                 headers[MEMORY_RUN_HEADER] = encode_run_header(run_id)
@@ -451,7 +452,8 @@ def reindex_space(base_url: str, space: str, *, token: str) -> dict[str, Any]:
 
     Raises:
         AaestroError: VALIDATION/``VAL_002`` for a space id outside the target rule,
-            CONFIG/``CFG_001`` for a base URL that is not a plain http(s) URL,
+            CONFIG/``CFG_001`` for a base URL that is not a plain http(s) URL or a token no
+            request header can carry,
             NETWORK/``NET_001`` if the service is unreachable, NOT_FOUND/``NF_001`` with
             ``details.kind == "no_route"`` if the service predates the route, or the service's
             own error.
@@ -464,6 +466,7 @@ def reindex_space(base_url: str, space: str, *, token: str) -> dict[str, Any]:
             message="space id is not a valid identifier",
             details={"field": "space"},
         )
+    refuse_unsendable_credential(token, [MEMORY_ADMIN_TOKEN_ENV])
     base = base_url.rstrip("/")
     url = admin_url(base, "/v1/admin/reindex")
     try:
@@ -471,7 +474,7 @@ def reindex_space(base_url: str, space: str, *, token: str) -> dict[str, Any]:
             url,
             json={"space": space},
             timeout=httpx.Timeout(None, connect=DEFAULT_TIMEOUT_S),
-            headers={"authorization": f"Bearer {token}"},
+            headers=bearer_headers(token),
         )
     except httpx.HTTPError as err:
         raise AaestroError(

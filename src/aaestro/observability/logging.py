@@ -109,30 +109,29 @@ STANDARD_FIELDS: Final[frozenset[str]] = frozenset(
 _SECRET_NAMES: Final = r"secret|token|password|passwd|api[_-]?key|credential|private[_-]?key|ticket"  # noqa: S105 — 이름 목록이지 비밀값이 아니다
 
 # 값이 secret 인 것으로 간주할 키 패턴 — 이름으로 판정해 값 형태에 의존하지 않는다
-# (`authorization` 은 값이 `Bearer …` 라 문자열 쪽은 아래 _BEARER_PATTERN 이 맡는다)
+# (`authorization` 은 값이 `Bearer …` 라 문자열 쪽은 아래 _SCHEME_CUE · _SCHEME_VALUE 가 맡는다)
 _SECRET_KEY_PATTERN: Final = re.compile(rf"({_SECRET_NAMES}|authorization)", re.IGNORECASE)
 
 _MAX_REDACT_DEPTH: Final = 6
 
 # 문자열 안에 섞여 들어온 secret — `token=sk-...`, `"api_key": "..."`, `Bearer ...`
 # 형태를 값째로 가린다. 예외 메시지/트레이스백은 키 이름이 없는 자유 문자열이라
-# 이름 기반 판정만으로는 잡히지 않는다.
-_SECRET_VALUE_PATTERN: Final = re.compile(
+# 이름 기반 판정만으로는 잡히지 않는다. 단서와 값을 따로 찾는다 — 값이 다른 단서일 수 있다
+# (`token=Bearer x`, `bearer token: x`, #1308).
+_NAME_CUE: Final = re.compile(
     rf"""
-    (?P<prefix>
-        (?:{_SECRET_NAMES})
-        ["']?            # JSON 형태의 닫는 따옴표: "password":
-        \s* [=:] \s*
-        ["']?            # 값을 여는 따옴표
-    )
-    (?P<value>[^\s"',;)}}\]]+)
+    (?:{_SECRET_NAMES})
+    ["']?            # JSON 형태의 닫는 따옴표: "password":
+    \s* [=:] \s*
+    ["']?            # 값을 여는 따옴표
     """,
     re.IGNORECASE | re.VERBOSE,
 )
-_BEARER_PATTERN: Final = re.compile(
-    r"\b(?P<scheme>bearer|basic)\s+(?P<value>[A-Za-z0-9._\-+/=]+)",
-    re.IGNORECASE,
-)
+_NAME_VALUE: Final = re.compile(r"""[^\s"',;)}\]]+""")
+_SCHEME_CUE: Final = re.compile(r"\b(?:bearer|basic)\s+", re.IGNORECASE)
+# 값은 공백 · 따옴표 (JSON 문자열 안의 `\"` 포함) · 쉼표 · repr 된 줄바꿈 (`\r` `\n` `\t`) 앞까지다
+# (#1308). 공백은 ASCII 만 센다 — latin-1 자격에 올 수 있는 \xa0 에서 멈추면 나머지가 남는다
+_SCHEME_VALUE: Final = re.compile(r"""(?:[^ \t\r\n\f\v"',\\]|\\(?!["'rnt]))+""")
 
 # provider 키 형태 — 키 이름이 없는 자유 문자열 (예외 메시지 · traceback) 에서도 가린다.
 # 알려진 접두사는 앞 문자를 보지 않는다 (`MY_sk-ant-…` · `key-sk-proj-…`). 접두사 없는 일반
@@ -159,9 +158,22 @@ def _redact_text(text: str) -> str:
     예외 메시지와 트레이스백은 키-값 구조가 아니므로 이름 기반 판정으로는
     잡히지 않는다 — 값 패턴으로 한 번 더 훑는다.
     """
-    redacted = _SECRET_VALUE_PATTERN.sub(lambda m: f"{m.group('prefix')}{REDACTED}", text)
-    redacted = _BEARER_PATTERN.sub(lambda m: f"{m.group('scheme')} {REDACTED}", redacted)
-    return _PROVIDER_KEY_PATTERN.sub(REDACTED, redacted)
+    # 가릴 구간을 전부 원문에서 찾은 뒤 한 번에 가린다 — 차례로 치환하면 앞 패턴이 뒤 패턴의
+    # 단서를 지워, 순서를 어떻게 정해도 한쪽 값이 남는다
+    spans = [match.span() for match in _PROVIDER_KEY_PATTERN.finditer(text)]
+    for cue, value in ((_NAME_CUE, _NAME_VALUE), (_SCHEME_CUE, _SCHEME_VALUE)):
+        end = 0
+        for found in cue.finditer(text):
+            # 앞 값 안에서 시작하는 값은 같은 자리에서 끝난다 — 다시 훑으면 길이의 제곱이 든다
+            if found.end() >= end and (match := value.match(text, found.end())):
+                end = match.end()
+                spans.append(match.span())
+    parts, kept = [], 0
+    for start, end in sorted(spans):
+        if start >= kept:
+            parts += [text[kept:start], REDACTED]
+        kept = max(kept, end)
+    return "".join([*parts, text[kept:]])
 
 
 def _redact(value: Any, depth: int = 0) -> Any:

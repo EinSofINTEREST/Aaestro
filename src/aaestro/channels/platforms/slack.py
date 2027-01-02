@@ -28,6 +28,7 @@ from aaestro.core.errors import (
     ErrorCode,
     require_encodable,
 )
+from aaestro.core.startup import bearer_headers
 from aaestro.resilience import retrying
 
 if TYPE_CHECKING:
@@ -269,7 +270,7 @@ class SlackAdapter:
     async def _call(
         self, method: str, token: str, body: Mapping[str, Any] | None
     ) -> dict[str, Any]:
-        headers = {"authorization": f"Bearer {token}"}
+        headers = bearer_headers(token)
         content = None
         if body is not None:
             require_encodable(body, message="slack request body cannot be encoded")

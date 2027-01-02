@@ -2132,6 +2132,13 @@ replaces a container, and stop working the moment the deployment is torn down or
 An agent refuses to start (`CFG_001`, naming only the setting) with an identity a request header cannot
 carry — a character outside latin-1, a control character, or leading or trailing whitespace.
 
+The same rule holds for every credential a framework process sends in a request header: the memory
+token, a model provider key, a direct MCP server's `auth.token_env`, the embedding and curation keys,
+the operator and channel tokens and the channels' platform tokens. One that cannot be sent is refused
+when the process starts (for the CLI, when the command starts), naming only the setting; one that is
+accepted goes out as its latin-1 bytes. A Telegram bot token is the exception: it is held to the same
+startup rule, but it travels percent-encoded in the URL path, not in a header.
+
 ### How a request is decided
 
 In order, first match wins:
@@ -2757,8 +2764,9 @@ the other operator commands; `memory-reindex` is unchanged and still calls the M
 - The control plane reads the Memory Service address and operator credential from its own process
   environment, `AAESTRO_MEMORY_URL` and `AAESTRO_MEMORY_ADMIN_TOKEN`. When either is missing the relay
   answers `503` `CFG_001` with `details.settings` naming the missing variable; a Memory Service that
-  refuses the credential is also `CFG_001`. An admin token that is not printable ASCII (no spaces or
-  control characters) is `503` `CFG_001` too, with `details.setting` holding the variable name only.
+  refuses the credential is also `CFG_001`. An admin token no request header can carry (a character outside
+  latin-1, a control character, or leading or trailing whitespace) stops the control plane from starting
+  (`CFG_001`, with the variable name only).
 - Only a closed set of Memory Service refusals is carried over — `VAL_001`, `VAL_002`, `NF_001`,
   `MEM_002`, `MEM_004` — with the control plane's fixed wording. A `VAL_002` carries its
   `details.reason` over only when it is in a closed set (today delete's `supersedes_stored_entry`);
