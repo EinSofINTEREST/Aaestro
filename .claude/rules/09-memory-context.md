@@ -417,24 +417,31 @@ agentd 가 태스크 프롬프트를 구성할 때:
          + (루프 진행 중) tool 결과
 ```
 
-실제 순서도 이렇다 — 실행 맥락 블록, 렌더된 태스크 프롬프트, 회상 블록. 회상 블록은 렌더 **뒤** 에 온다:
+실제 순서도 이렇다 — 실행 맥락 블록, 렌더된 태스크 프롬프트, 회상 블록 (회상이 실패하면 그 자리에 안내, 아래 1). 회상 블록은 렌더 **뒤** 에 온다:
 경계 안내가 렌더의 맨 앞에 오고 기억 속 위조 안내가 그 자리를 차지하지 못하게 (시스템 자리의 프레임워크
 지시가 그 자리를 가리킨다, #446).
 
 1. **Auto-recall**: 태스크 진입 시 task input 기반 1회 자동 검색 — memoryset 의
    `recall` 설정 (k, min_score, budget_tokens) 적용. 검색 질의는 태스크 입력의 JSON 이고 (짝 없는
    surrogate 는 도구 결과와 같이 `?` 로 치환한다, #1295 — 명시적 검색의 `query` 는 그대로 `VAL_002`) 앞 2000자
-   (`RECALL_QUERY_MAX_CHARS`) 까지만 쓴다 — 큰 입력이 Memory Service 의 본문 상한을 넘어 태스크를 실패시키지
+   (`RECALL_QUERY_MAX_CHARS`) 까지만 쓴다 — 큰 입력이 Memory Service 의 본문 상한을 넘어 회상이 실패하지
    않게 (#1269). 값이 본문 상한보다 훨씬 작은 것은 질의를 나누지 않고 통째로 임베딩하기 때문이다 (임베딩 입력 상한 약 8k 토큰). 자르면 WARN `recall query truncated` (`original_chars` · `limit`, 질의 내용은 싣지 않는다)
    - **임베딩 입력 상한** (#1295): manifest 가 부착한 memoryset 이 `index.embedding.max_input_chars` 를 선언하면 2000 과
      선언값 중 가장 작은 것으로 자른다 (선언 없는 space 는 제한 없음). agentd 가 보는 것은 manifest 의 space 뿐이라
      group · global · run space 의 선언은 반영되지 않는다. 그래도 임베딩 endpoint 가 질의를 거절하면 (`MEM_003`,
      `details.status` 400 · 413 · 422) 반으로 줄여 최대 3번 다시 검색하고 (WARN, `attempt` · `max_attempts` 와 길이만), 그래도
-     실패하면 마지막 실패를 올린다. 입력을 바꾸는 축소라 05 의 재시도 (backoff) 가 아니다. 명시적 검색
+     실패하면 회상 실패다 (아래). 입력을 바꾸는 축소라 05 의 재시도 (backoff) 가 아니다. 명시적 검색
      (`memory_search` · HTTP) 은 자르지도 줄이지도 않는다. 거절된 시도마다 Memory Service 의 search `failed` 메트릭과
      감사 줄이 하나씩 남는다 (축소로 성공한 회상도 `failed` 가 남는다) — `aaestro_memory_recall_injected_tokens` 는 성공한
      태스크당 1회 그대로다. 한계: 입력 탓이 아닌 거절 (모델 이름 오류 등) 에서도 태스크마다 최대 4번 호출한다.
      그 밖의 status 로 거절하는 endpoint 와 상한이 250자 미만인 모델은 `max_input_chars` 를 선언해야 한다
+   - **회상 실패는 태스크 실패가 아니다** (#1305): 회상이 실패하면 (Memory Service 도달 불가 · `MEM_003` · `MEM_004` ·
+     `VAL_002` · 예상 밖 예외) 회상 없이 진행하고 WARN `auto-recall failed, task continues without recalled memory`
+     (`agent` · `task_id` · `error_code`, 구조화 에러가 아니면 `INTERNAL_001` + `exception_type` — 질의 · 예외 문자열은
+     싣지 않는다) 를 한 번 남긴다. 회상 블록 자리에는 고정 안내 (`modules/boundary.py` `RECALL_FAILED_NOTICE`) 가 놓여
+     기억을 불러오지 못했고 `memory_search` 로 찾을 수 있다고 알린다 — 사유는 싣지 않고, `memory_search` 가 광고되지
+     않으면 안내도 없다. 모델 요청은 그 밖에는 회상하지 않은 실행과 같다. 예외는 `MEM_001` 이다 — 권한 거부 · 미선언
+     space 는 태스크 실패다. 취소와 태스크 마감 (`TO_001`) 은 회상 도중이어도 그대로다
    - **회상 필터** (선택, manifest `spec.decision.recall_filter`): 검색 상위 k 를 결정 모델에
      "이 기억이 지금 태스크에 직접 쓸모가 있는가"(predicate) 로 **한 요청에** 묻고, `reject`
      는 뺀다. `uncertain` 은 `keep`(기본) — 검색 점수가 이미 통과시킨 것을 결정 모델이

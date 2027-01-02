@@ -647,7 +647,7 @@ async def execute(self, task: TaskRequest) -> TaskResult:
    경계 표시를 치지 않는다. 데이터 안의 같은 모양은 경로별로 다르다: 도구 결과 · A2A 응답 · 회상
    기억은 `defang` 이 무력화하고, 태스크 입력 (promptset 값) 은 경계 표시 안에 그대로 놓인다 —
    진짜 블록은 첫 user 턴의 첫 part 하나뿐이고, 진짜 경계 안내는 렌더된 텍스트 (두 번째 part) 맨 앞의 하나뿐이라고 프레임워크 지시가 말한다 (다른 자리의 안내는 데이터). 그 뒤에 렌더된
-   템플릿, 회상 블록이 온다. 기본 루프만 대상이다 (커스텀 entrypoint · echo 제외)
+   템플릿, 회상 블록 (회상이 실패하면 고정 안내, 09 Context Assembly 1) 이 온다. 기본 루프만 대상이다 (커스텀 entrypoint · echo 제외)
 10. **Tool Result Cap**: 성공한 결과 (MCP `is_error` wrapper 결과 포함 — 기본 실행기의 tool 결과와
    `tool_outcome` 을 지나는 A2A 응답 · `memory_search` 결과) 에도 상한이 있다 — 직렬화한 본문이
    `MAX_TOOL_RESULT_CHARS` (20000자) 를 넘으면 `defang` 앞에서 자르고 끝에 평문

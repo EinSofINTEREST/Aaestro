@@ -108,7 +108,13 @@ from aaestro.decision.uses import (
     recall_task_text,
     screen_memories,
 )
-from aaestro.modules.boundary import DELIVERY_NOTICE, PEER_DELIVERY_NOTICE, TASK_CONTEXT
+from aaestro.memory.tool import MEMORY_SEARCH_TOOL
+from aaestro.modules.boundary import (
+    DELIVERY_NOTICE,
+    PEER_DELIVERY_NOTICE,
+    RECALL_FAILED_NOTICE,
+    TASK_CONTEXT,
+)
 from aaestro.modules.skill_view import SKILL_VIEW_TOOL, SkillDocument
 from aaestro.observability.logging import mask_secrets
 from aaestro.protocols.a2a.tool import ASK_PEER_TOOL
@@ -974,6 +980,11 @@ class Executor:
 
         회상은 **태스크당 1회**입니다 — tool loop 가 N 턴 돌아도 다시 검색하지 않습니다 (09 Rule 7).
         추가 탐색은 모델이 ``memory_search`` 를 명시 호출합니다.
+
+        회상이 실패하면 회상 없이 진행하고 그 자리에 안내를 둡니다 (#1305).
+
+        Raises:
+            AaestroError: ``MEM_001`` if recall is denied — 권한이 어긋난 채 조용히 돌지 않게.
         """
         today = self._services.clock().astimezone(UTC).date().isoformat()
         head = TASK_CONTEXT.format(agent=self._label, date=today, turns=self._max_turns(task))
@@ -989,17 +1000,24 @@ class Executor:
             return UserTurn(parts=(head, *prompt_parts))
 
         refine = self._recall_refine(task, binding)
+        current = asyncio.current_task()
+        before = current.cancelling() if current is not None else 0
+        failure: Exception | None = None
         try:
             if refine is None:
                 context = await self._services.recall(task)
             else:
                 context = await self._services.recall(task, refine=refine)
-        except asyncio.CancelledError:
-            raise
-        except AaestroError:
-            raise
-        except Exception as err:
-            raise self._recall_failure(err) from err
+        except Exception as err:  # noqa: BLE001 — 회상은 선택 단계다. 취소 · 마감은 잡히지 않는다
+            failure = err
+        # 회상이 취소 · 마감을 다른 예외로 가리거나 삼키고 정상 반환해도 취소는 잃지 않는다 — 여기서
+        # 진행하면 마감 없는 태스크가 된다
+        if current is not None and current.cancelling() > before:
+            raise asyncio.CancelledError from failure
+        if failure is not None:
+            if isinstance(failure, AaestroError) and failure.code == ErrorCode.MEM_001:
+                raise failure
+            context = self._recall_skipped(task, binding, failure)
         if not context:
             return UserTurn(parts=(head, *prompt_parts))
         # 순서는 맥락 블록 → 렌더 → 회상이다: 프레임워크가 쓴 글이 데이터보다 앞서고, 렌더 맨 앞의
@@ -1034,7 +1052,7 @@ class Executor:
                     )
                     hits = [hit for hit, keep in zip(hits, kept, strict=True) if keep]
                 except Exception as err:
-                    # 결정 계층의 결함이 회상 실패 (MEM_004) 로 태스크를 끝내지 않게 — 원래 경로로
+                    # 결정 계층의 결함으로 회상 전체를 잃지 않게 — 원래 경로로
                     self._decision_use_failed(task, "recall_filter", err)
             if screen is None:
                 return hits
@@ -1702,15 +1720,24 @@ class Executor:
             details={"cause": type(err).__name__},
         )
 
-    def _recall_failure(self, err: Exception) -> AaestroError:
-        """회상 호출의 비구조화 실패를 ``MEM_004`` 로 만든다 — 회상 자리에서만 부른다."""
-        return AaestroError(
-            category=ErrorCategory.MEMORY,
-            code=ErrorCode.MEM_004,
-            message="auto-recall failed",
+    def _recall_skipped(self, task: TaskRequest, binding: ModuleBinding, err: Exception) -> str:
+        """회상 실패를 WARN 으로 남기고 회상 블록 자리에 둘 안내를 돌려준다 (#1305).
+
+        예외 문자열은 싣지 않는다 — 질의 (태스크 입력) 가 섞일 수 있다.
+        ``memory_search`` 가 광고되지 않으면 부를 수 없는 도구를 가리키므로 안내는 빈 글이다.
+        """
+        if isinstance(err, AaestroError):
+            fields = {"error_code": err.code}
+        else:
+            fields = {"error_code": ErrorCode.INTERNAL_001, "exception_type": type(err).__name__}
+        log.warning(
+            "auto-recall failed, task continues without recalled memory",
             agent=self._agent,
-            details={"cause": type(err).__name__},
+            task_id=task.task_id,
+            **fields,
         )
+        names = {getattr(schema, "name", None) for schema in binding.tool_schemas}
+        return RECALL_FAILED_NOTICE if MEMORY_SEARCH_TOOL in names else ""
 
     def _timeout_event(self, task: TaskRequest, tally: _UsageTally) -> TaskEvent:
         """태스크 상한 초과를 종료 이벤트로 만든다 — decision 태스크는 uncertain 의 done."""

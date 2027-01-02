@@ -51,6 +51,10 @@ iteration checkpoint 를 남기지 않은 run 은 재개할 수 없다 (`STOR_00
 
 `MEM_003` (인덱싱 적체, 또는 임베딩 실패 — 색인 · 질의 시점, provider 응답을 해석하지 못한 경우 포함) 또는 `MEM_004` (조회 · 검색 실패 / 인덱스 손상).
 
+태스크 진입의 auto-recall 이 이 코드로 실패하면 태스크 실패로 보이지 않는다: 태스크는 회상 없이 진행하고, 에이전트 쪽
+흔적은 agentd 의 WARN `auto-recall failed, task continues without recalled memory` (`agent`, `task_id`, `error_code`)
+뿐이다. 영향을 받은 태스크는 에이전트 로그에서 이 메시지로 찾는다.
+
 1. `aaestro_memory_index_lag_seconds` 를 확인한다. 지연이 지속되면 인덱싱 큐가
    빠지지 않는 것이며 대개 embedding provider 가 원인이다.
 2. 한 space 의 손상된 인덱스를 재구축한다 (`space` 는 space id — 예 `local:<agent>:<alias>`,

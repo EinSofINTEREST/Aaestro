@@ -53,6 +53,10 @@ never merged.
 
 `MEM_003` (indexing backlog, or an embedding failure — at indexing or query time, including an embedding response that could not be interpreted) or `MEM_004` (query or search failure / corrupt index).
 
+These codes do not show up as failed tasks when the task-entry auto-recall hits them: the task continues without recalled
+memory, and the only trace in the agent is the agentd warning `auto-recall failed, task continues without recalled memory`
+(`agent`, `task_id`, `error_code`). Search the agent logs for it to find the affected tasks.
+
 1. Check `aaestro_memory_index_lag_seconds`. Sustained lag means the indexing queue is
    not draining — usually the embedding provider.
 2. Rebuild a corrupt index of one space (`space` is the space id, e.g. `local:<agent>:<alias>` or

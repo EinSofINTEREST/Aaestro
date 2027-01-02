@@ -1900,27 +1900,6 @@ async def test_unexpected_model_error_is_internal_001_in_stream_too():
     assert events[-1].error.details == invoked.error.details
 
 
-async def test_only_the_recall_step_fails_as_mem_004_in_both_paths():
-    async def failing_recall(task) -> str:
-        raise RuntimeError("index corrupt")
-
-    executor = Executor(
-        agent="researcher",
-        model=FakeModel([text("done")]),
-        tools=FakeTools(),
-        render=async_render(lambda task: "prompt"),
-        services=ExecutorServices(recall=failing_recall),
-    )
-
-    invoked = await executor.execute(make_task())
-    events = [e async for e in executor.stream(make_task(task_id="other"))]
-
-    assert invoked.error.code == "MEM_004"
-    assert isinstance(events[-1], ErrorEvent)
-    assert events[-1].error.code == "MEM_004"
-    assert events[-1].error.details == invoked.error.details == {"cause": "RuntimeError"}
-
-
 async def test_cancellation_cleanup_call_count_is_pinned():
     """취소 경로의 정리 횟수를 고정한다 — 호출자는 정리가 한 번이라고 기대한다."""
     count = 0
