@@ -167,8 +167,10 @@ async def test_any_other_answer_passes_through_untouched(app, content_type, chun
     sent = []
 
     async def downstream(scope, receive, send):
-        for message in answered:
+        for n, message in enumerate(answered, start=1):
             await send(message)
+            if content_type == b"text/event-stream":
+                assert sent == answered[:n]  # 스트림은 모으지 않는다 — 조각마다 바로 나간다
 
     async def receive():
         body = json.dumps(_request()).encode()
