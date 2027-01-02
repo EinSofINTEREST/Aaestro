@@ -1928,7 +1928,7 @@ def _mount_deployments(
 
     @user_api.delete("/v1/deployments/{deployment_id}")
     async def delete_deployment(http: Request, deployment_id: str) -> dict[str, Any]:
-        require_deployment_owner(http.state.principal, await deployments.fetch(deployment_id))
+        require_deployment_owner(http.state.principal, await deployments.stored(deployment_id))
         return _deployment_view(deployments, await deployments.teardown(deployment_id))
 
 

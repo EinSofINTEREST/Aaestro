@@ -1004,6 +1004,10 @@ deployment already `stopped` or `failed` is returned unchanged.
 A second request for a deployment that is still being torn down (a retry, a double click)
 joins the teardown in progress and gets the same record — the agents are drained and stopped
 once. A caller that gives up (client timeout) does not stop the teardown; it runs to the end.
+If supervision replaced a container since the record was last written, the teardown first updates the
+record to the new id and port. A failure of that write does not stop the teardown: a transient store
+error (`STOR_003`, retryable) is tried up to 3 times, and if it still fails the teardown logs the WARN
+`deployment record not refreshed; teardown continues` and goes on with the current containers.
 Tearing down a deployment that this control plane is still starting cancels the start first, waits
 for its rollback, then tears down as usual — the record ends `stopped` (or `lost` if something could
 not be removed). What the deploy request gets depends on where the start was: if the teardown cut it

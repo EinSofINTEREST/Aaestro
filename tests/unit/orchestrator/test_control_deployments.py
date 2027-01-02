@@ -105,6 +105,9 @@ class FakeManager:
     async def fetch(self, deployment_id: str) -> DeploymentRecord:
         return self.get(deployment_id)
 
+    async def stored(self, deployment_id: str) -> DeploymentRecord:
+        return self.get(deployment_id)
+
     async def fetch_all(self):
         return self.deployments()
 
