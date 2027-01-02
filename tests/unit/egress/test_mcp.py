@@ -1419,13 +1419,14 @@ async def test_an_encodable_non_ascii_server_host_is_sent_by_its_ascii_name(tmp_
 @pytest.mark.parametrize(
     ("url", "host"),
     [
-        (" https://mcp.corp.example/mcp", "mcp.corp.example"),
-        ("https://mcp.corp.example/mcp\n", "mcp.corp.example"),
-        ("\thttps://mcp.corp\n.example/mcp", "mcp.corp.example"),
+        # 공백 · 제어 문자가 든 url 은 선언이 거절한다 (#1303)
+        ("https://mcp.corp.example/mcp", "mcp.corp.example"),
         ("https://MCP.corp.example:443/mcp", "MCP.corp.example:443"),
     ],
 )
-async def test_a_url_with_stray_whitespace_reaches_the_decided_server(tmp_path, url, host):
+async def test_a_declared_url_reaches_the_decided_server_with_its_written_authority(
+    tmp_path, url, host
+):
     """``httpx.URL`` 로 다시 풀면 호스트가 비거나 거절된다 — 빈 이름의 해석은 루프백이다 (#1249)."""
     registry, server = Identities(), Server()
     resolved = []
@@ -1466,7 +1467,7 @@ async def test_a_name_httpx_cannot_read_back_still_reaches_the_server(tmp_path, 
 async def test_a_declared_path_httpx_refuses_is_a_502(tmp_path):
     registry, server = Identities(), Server()
     target = termination(
-        tmp_path, registry, server, corp={"url": "https://mcp.corp.example/a\x01b"}
+        tmp_path, registry, server, corp={"url": "https://mcp.corp.example/" + "a" * 65536}
     )
     async with client_for(target) as client:
         response = await post(client)

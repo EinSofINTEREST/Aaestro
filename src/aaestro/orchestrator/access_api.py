@@ -22,6 +22,7 @@ import structlog
 from fastapi import APIRouter, Body, FastAPI, HTTPException, Query, Request, Response, status
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from aaestro.access.baselines import declared_egress_target
 from aaestro.access.model import (
     MAX_CREDENTIAL_CHARS,
     MAX_TARGET_CHARS,
@@ -626,6 +627,24 @@ def _enforcer_or_agent(registry: AccessRegistry, enforcer_token: str | None) -> 
     return check
 
 
+def _egress_names(egress: tuple[str, ...]) -> dict[str, dict[str, str | None]]:
+    """아무것도 덮지 않는 상한 항목 → 대신 적을 이름 (#1303).
+
+    부여 대상은 정규화되고 상한은 적힌 그대로 비교된다 (``registry._ceiling_covers``) — 정규형이
+    아닌 항목은 어떤 부여와도 맞지 않는다.
+    """
+    names: dict[str, str | None] = {}
+    for written in egress:
+        try:
+            name = declared_egress_target(written)
+        except ValueError:
+            names[written] = None
+            continue
+        if name != written:
+            names[written] = name
+    return {"egress_connects_to": names} if names else {}
+
+
 def _mount_operator(api: APIRouter, registry: AccessRegistry) -> None:
     @api.get("/v1/access/agents/{name}")
     async def agent_rules(name: str) -> dict[str, Any]:
@@ -649,7 +668,11 @@ def _mount_operator(api: APIRouter, registry: AccessRegistry) -> None:
                 for target, mode in entries
             ],
             "ceilings": [
-                {"group": group, **ceiling.model_dump(mode="json")}
+                {
+                    "group": group,
+                    **ceiling.model_dump(mode="json"),
+                    **_egress_names(ceiling.egress),
+                }
                 for group, ceiling in registry.ceilings(name).items()
             ],
             "denials": [

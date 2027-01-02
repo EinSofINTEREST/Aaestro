@@ -14,6 +14,38 @@ const el = (tag, props = {}, children = []) => {
 const problemItem = (p) => el("li", { textContent: `${p.path}: ${p.code} ${p.message}${p.reason ? ` (${p.reason})` : ""}` },
   (p.errors || []).length ? [el("ul", {}, p.errors.map((e) => el("li", { textContent: `${e.field}: ${e.problem}` })))] : []);
 
+// 보이지 않거나 글 방향 · 줄을 바꾸는 문자를 \u202e 같은 표기로 — 적힌 값이 화면을 흉내 내지 못하게 (#1303)
+const visibleText = (text) => text.replace(/[\p{C}\p{Zl}\p{Zp}\p{DI}]/gu, (c) => {
+  const hex = c.codePointAt(0).toString(16);
+  return hex.length > 4 ? `\\u{${hex}}` : `\\u${hex.padStart(4, "0")}`;
+});
+// 외부 접속 대상 — 서버가 다르다고 알린 실제 연결 이름은 적힌 값과 다른 블록에 그린다:
+// 같은 글 흐름에 두면 URL 에 적은 문구가 진짜 표시로 읽힌다
+const targetItem = (t) => el("li", {}, [`${t.kind}${t.server ? ` · ${t.server}` : ""} · `,
+  el("code", { className: "target-written", textContent: visibleText(t.target) }),
+  ...(t.connects_to === undefined ? [] : [el("div", { className: "target-actual" }, t.connects_to === null
+    ? [el("strong", { textContent: "연결할 수 없는 호스트 이름입니다" })]
+    : [el("strong", { textContent: "실제 연결" }), el("code", { textContent: t.connects_to })])])]);
+// 선언 문서의 외부 접속 대상을 비교할 키로 — 서버의 external_targets 와 같은 항목이다. 이름은 이 대상만으로
+// 정해지므로 키가 같으면 이름도 같다 (metadata.version 은 같은 버전의 다른 내용을 놓친다)
+const targetsKey = (targets) => JSON.stringify(targets.map((t) => JSON.stringify([t.kind, t.server || "", t.target])).sort());
+const declaredKey = ({ spec }) => targetsKey([
+  ...(spec.runtime?.egress || []).map((target) => ({ kind: "egress", target })),
+  ...(spec.mcp?.servers || []).flatMap((s) => [
+    ...(s.url ? [{ kind: "mcp", server: s.name, target: s.url }] : []),
+    ...(s.sidecar ? [{ kind: "sidecar", server: s.name, target: s.sidecar.image }] : []),
+  ]),
+]);
+// 선언 전문 (JSON) 아래에는 표기와 실제 이름이 다른 대상만 적는다. 서버의 지금 선언이 화면의 doc 과
+// 다르면 null — 다른 선언의 이름을 옆에 두지 않는다
+async function renamedTargets(name, doc) {
+  const { targets } = await api.agentExternalAccess(name);
+  return targetsKey(targets) === declaredKey(doc)
+    ? targets.filter((t) => t.connects_to !== undefined).map(targetItem) : null;
+}
+const staleTargets = () => [el("li", { className: "target-stale",
+  textContent: "서버의 외부 접속 선언이 이 화면과 다릅니다 — 에이전트를 다시 불러와 실제 연결 이름을 확인하세요" })];
+
 // 모든 클라이언트가 같은 401 처리를 쓴다 — 세션이 끝나면 어느 호출이든 로그인 양식을 되살린다
 // 교체된 옛 클라이언트의 늦은 401 은 무시한다 — 새로 로그인한 세션 화면을 지우지 않게.
 // Bearer 토큰 거부는 세션 만료가 아니다 — 토큰이 있으면 서버가 쿠키를 보지 않으므로 (control.py
@@ -293,7 +325,8 @@ async function loadCatalog() {
 
   fill("#catalog-agents", agents.items, (a) => `${agentShown(a.name)}@${a.version} — ${a.model.provider}/${a.model.name}`, (a) => api.agent(a.name),
     (a) => a.external_access?.state === "pending" ? "외부 접속 승인 대기"
-      : a.external_access?.state === "approved" ? "외부 접속 승인됨" : null);
+      : a.external_access?.state === "approved" ? "외부 접속 승인됨" : null,
+    async (a, doc) => await renamedTargets(a.name, doc) || staleTargets());
   fill("#catalog-graphs", graphs.items, (g) => `${graphShown(g.name)}@${g.version} (${g.mode}, ${g.nodes} nodes)`, (g) => api.graph(g.name));
   fill("#catalog-groups", groups.items, (g) => g.name, (g) => Promise.resolve(g));
   const modules = Object.entries(catalog.modules).flatMap(([type, items]) => items.map((m) => ({ type, ...m })));
@@ -322,13 +355,18 @@ function versionsOf(type) {
   return (catalog.modules[type] || []).flatMap((m) => m.versions.map((v) => [moduleRef(type, m.name, v), moduleRef(type, m.name, v)]));
 }
 
-function fill(selector, items, label, detail, badge = () => null) {
+function fill(selector, items, label, detail, badge = () => null, names = () => []) {
   $(selector).replaceChildren(
     ...items.map((item) => {
       const state = item.external_access?.state;
       const badgeText = badge(item);
       return el("li", { onclick: async () => {
-      try { $("#catalog-detail").textContent = JSON.stringify(await detail(item), null, 2); $("#catalog-detail").className = "detail"; }
+      try {
+        const shown = await detail(item);
+        const shownNames = await names(item, shown);
+        $("#catalog-detail").textContent = JSON.stringify(shown, null, 2); $("#catalog-detail").className = "detail";
+        $("#catalog-detail-names").replaceChildren(...shownNames);
+      }
       catch (err) { report(err); }
       } }, [el("span", { textContent: label(item) }), ...(badgeText ? [el("span", {
         className: `external-badge external-badge-${state}`, textContent: badgeText,
@@ -694,20 +732,27 @@ function showAgent(doc) {
 // 폼에 없는 선언과 모델 변경 경고 — 저장이 쓰는 원본(agentBase 와 같은 규칙)과 지금 폼 값으로 다시 그린다 (#388).
 // 이름 입력이 다른 기존 에이전트를 가리키면 그 선언이 원본이다. 조회가 비동기라 마지막 호출만 반영한다.
 let hiddenSeq = 0;
+let hiddenNames = { key: null, names: [] }; // 이름은 원본의 대상이 바뀔 때만 다시 읽는다 — 폼 입력마다 조회하지 않는다
 async function refreshAgentHidden() {
   const f = agentForm;
   const form = { name: f.name.value.trim(), provider: f.provider.value.trim(), model: f.model.value.trim(),
     memorysets: selected(f.memorysets) };
   const seq = ++hiddenSeq;
-  let base = null, failure = null;
+  let base = null, key = null, names = [], failure = null;
   // 이름이 비었거나 패턴에 어긋난 입력 중간값은 조회하지 않는다 — 서버가 400 을 내 상태줄을 더럽힌다
   if (form.name && !f.name.validity.patternMismatch) {
-    try { base = await agentBase(form.name); } catch (err) { failure = err; }
+    try {
+      base = await agentBase(form.name);
+      key = base && declaredKey(base);
+      if (base) names = key === hiddenNames.key ? hiddenNames.names : await renamedTargets(form.name, base);
+    } catch (err) { failure = err; }
   }
   if (seq !== hiddenSeq) return;
+  hiddenNames = { key: failure || !names ? null : key, names: names || staleTargets() }; // 못 읽었거나 다른 선언이면 다음에 다시
   const hidden = hiddenDeclarations(base, form);
   $("#agent-hidden").hidden = !hidden;
   $("#agent-hidden-json").textContent = hidden ? JSON.stringify(hidden, null, 2) : "";
+  $("#agent-hidden-names").replaceChildren(...hiddenNames.names);
   $("#agent-notices").replaceChildren(...modelChangeNotices(base, form)
     .map((text) => el("li", { className: "warning", textContent: `경고: ${text}` })));
   if (failure) report(failure); // 오래된 원본을 그대로 두지 않고 비운 뒤 알린다
@@ -1815,9 +1860,7 @@ async function loadExternalAccess(message = "") {
       const name = agentShown(item.agent);
       const heading = name === item.agent ? item.agent : `${name} · ${item.agent}`;
       const state = item.state === "approved" ? "외부 접속 승인됨" : "외부 접속 승인 대기";
-      const targets = (item.targets || []).map((target) => el("li", {
-        textContent: `${target.kind}${target.server ? ` · ${target.server}` : ""} · ${target.target}`,
-      }));
+      const targets = (item.targets || []).map(targetItem);
       const button = el("button", {
         type: "button", className: item.state === "approved" ? "danger" : "",
         textContent: item.state === "approved" ? "승인 회수" : "외부 접속 승인",

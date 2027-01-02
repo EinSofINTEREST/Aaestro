@@ -858,6 +858,33 @@ def test_an_external_mcp_url_must_be_a_valid_http_url(url):
 
 
 @pytest.mark.parametrize(
+    "char",
+    [" ", "\t", "\n", "\r", "\x00", "\x7f", "\xa0", "\xad", "\u200b", "\u2028", "\u202e", "\u3000"],
+)
+@pytest.mark.parametrize(
+    "where", ["{}https://mcp.example/s", "https://m{}cp.example/s", "https://mcp.example/s{}"]
+)
+def test_an_external_mcp_url_refuses_whitespace_and_control_characters(where, char):
+    """파서가 탭 · 개행을 조용히 지워 적힌 호스트와 연결하는 호스트가 달라진다 (#1303)."""
+    from pydantic import ValidationError
+
+    from aaestro.core.errors import field_problems
+    from aaestro.core.manifest import McpServerSpec
+
+    with pytest.raises(ValidationError) as caught:
+        McpServerSpec(name="corp", transport="streamable-http", url=where.format(char))
+
+    assert "example" not in str(field_problems(caught.value))
+
+
+def test_a_percent_encoded_or_non_ascii_mcp_url_is_still_accepted():
+    from aaestro.core.manifest import McpServerSpec
+
+    for url in ("https://mcp.example/a%20b", "https://한글.example/경로"):
+        assert McpServerSpec(name="corp", transport="streamable-http", url=url).url == url
+
+
+@pytest.mark.parametrize(
     ("ref", "expected"),
     [
         ("agents/planner@0.1.0", ("planner", "0.1.0")),
