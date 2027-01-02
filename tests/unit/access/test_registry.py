@@ -404,6 +404,7 @@ def test_only_the_empty_port_of_a_host_is_dropped(written, target):
         # 포트는 ASCII 숫자만 — int() 는 이것을 모두 받는다
         "[::1]8443", "evil.example:4_43", "evil.example: 443", "evil.example:+443",
         "evil.example:４４３",
+        "93.184.216.34.", "1572395042.:8443", "0x5db8d822.", "１.2.3.4。",  # 해석기엔 이름이다
         "evil.example]", "v1.a:b", "[v1.a:b]:8443", "[::1%é]",  # 콜론이 든 호스트는 IPv6 뿐이다
         "evil.example:https", "evil.example:0", "evil.example:65536", "evil.example:-1",
         "https://evil.example/mcp", "evil.example/mcp", "user@evil.example",
@@ -519,7 +520,7 @@ def test_a_spelling_that_reaches_the_same_host_is_the_same_target(
 
 _NAMED_HOSTS = [
     "evil.example", "evil.example.", "ｅvil.example", "a_b.example", "1.2.3.4.example",
-    "93.184.216.34", "1572395042", "1572395042.", "0x5db8d822", "[2001:db8::1]",
+    "93.184.216.34", "1572395042", "0x5db8d822", "[2001:db8::1]",
     "[2001:db8::2:3:4:5]", "[2001:db8:1:2:3:4:5:6]", "[2001:db8:1::]", "[::]", "[::1]",
     "[::ffff:93.184.216.34]", "[64:ff9b::1.2.3.4]", "[2606:2800:220:1::1%0]", "[fe80::1%1]",
     "[::1%.]",  # zone 의 점은 이름의 끝 점이 아니다

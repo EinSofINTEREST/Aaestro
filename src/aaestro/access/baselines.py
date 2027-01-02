@@ -386,15 +386,7 @@ def _standard_address(host: str) -> str:
     """주소면 표준형, 이름이면 그대로 — 같은 호스트에 닿는 표기는 한 이름이 된다."""
     if ":" not in host:
         host = host.rstrip(".")  # 이름의 끝 점만 — IPv6 의 끝 점은 zone 의 글자다
-        # ipaddress 는 숫자 하나 · 16진 · 8진 · 점 셋 미만을 주소로 읽지 않아 해석기와 어긋난다 —
-        # 연결할 때와 같은 해석기에 DNS 질의 없이 묻는다
-        try:
-            found = socket.getaddrinfo(
-                host, None, type=socket.SOCK_STREAM, flags=socket.AI_NUMERICHOST
-            )
-        except (OSError, ValueError):  # 이름이거나 인코딩할 수 없는 값
-            return host
-        return str(found[0][4][0])
+        return _ipv4(host) or host
     try:
         address = ipaddress.IPv6Address(host)
     except ValueError:
@@ -405,19 +397,36 @@ def _standard_address(host: str) -> str:
     return str(address) if address.is_link_local else str(address).partition("%")[0]
 
 
+def _ipv4(host: str) -> str | None:
+    """점 넷 십진 표준형 — 이름이면 None.
+
+    ``ipaddress`` 는 숫자 하나 · 16진 · 8진 · 점 셋 미만을 주소로 읽지 않아 해석기와 어긋난다 —
+    연결할 때와 같은 해석기에 DNS 질의 없이 묻는다.
+    """
+    try:
+        found = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM, flags=socket.AI_NUMERICHOST)
+    except (OSError, ValueError):  # 이름이거나 인코딩할 수 없는 값
+        return None
+    return str(found[0][4][0])
+
+
 def target_host(host: str | None) -> str:
     """해석기가 찾는 이름 (``ascii_host``) — 선언 URL · 운영자 규칙 · CONNECT 가 함께 쓴다 (#1312).
 
     한쪽만 받는 이름은 선언되고도 회수할 수 없다.
 
     Raises:
-        ValueError: 인코딩할 수 없거나, URL 구분자가 들었거나, 콜론이 들었는데 IPv6 가 아니다.
+        ValueError: 인코딩할 수 없거나, URL 구분자가 들었거나, 콜론이 들었는데 IPv6 가 아니거나,
+            숫자 주소 뒤에 끝 점이 붙었다.
     """
     name = ascii_host(host)
     if set(name) & set("/?#@[]"):
         raise ValueError("host has a url delimiter")
     if ":" in name:
         ipaddress.IPv6Address(name)
+    elif name.endswith(".") and _ipv4(name.rstrip(".")) is not None:
+        # 대상은 주소가 되는데 해석기는 DNS 이름으로 묻는다 — 판정한 곳과 다른 곳에 닿을 수 있다
+        raise ValueError("numeric address has a trailing dot")
     return name
 
 

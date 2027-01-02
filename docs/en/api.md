@@ -2485,7 +2485,8 @@ An `egress` target is stored under the name decisions use: `:443` and an empty p
 non-ASCII host becomes its ASCII (`xn--…`) form; the same goes for asks and grants. A host the resolver reads as an
 address becomes its standard form (`1572395042` and `0x5db8d822` → `93.184.216.34`, `2001:db8:0:0::1` → `2001:db8::1`);
 an IPv4-mapped address becomes the IPv4 one (`::ffff:93.184.216.34` → `93.184.216.34`) and a zone is dropped unless the
-address is link-local. A target that does not read as `host[:port]` (`evil.example::`, `evil.example:https`, `evil.example/path`) is `400`
+address is link-local. A target that does not read as `host[:port]` (`evil.example::`, `evil.example:https`, `evil.example/path`),
+or is a numeric address with a trailing dot (`93.184.216.34.` — the resolver would look it up as a name), is `400`
 (`VAL_002`, without the value) and nothing is recorded — it could never match a decision (#1312). An IPv6 address with a port is
 stored and shown in brackets (`[2001:db8::1]:8443`; without brackets on 443), and the port takes ASCII digits only. A target
 shown in `declared` or a log can be sent back as it is.
@@ -3077,7 +3078,8 @@ starts and fails each request with `502`. An upstream URL with a query or fragme
 (`https://h?`, `https://h#`) included — refuses to start as well. In the declared URL of a remote MCP server, which is read
 per request, an unencodable name is `502` (`NET_001`). Other non-ASCII names in provider upstreams and MCP
 URLs work and go out in their ASCII (`xn--…`) form. CONNECT is different: the request line is read as
-latin-1, so a non-ASCII name sent as UTF-8 is refused or decided as another name — send the `xn--…` form. The ASCII form is what CONNECT decides, logs and
+latin-1, so a non-ASCII name sent as UTF-8 is refused or decided as another name — send the `xn--…` form. A numeric address with a trailing dot
+(`93.184.216.34.`) is a malformed destination too (`400`). The ASCII form is what CONNECT decides, logs and
 resolves; an address is decided and logged by its standard form (#1312). A destination whose ASCII form is a
 reserved `.invalid` name (`x.invªlid`) is `403` (`ACC_001`). A malformed setting refuses to start (`CFG_001`), and so does the proxy
 when its registry feed or either listener ends — run it under a restart policy.

@@ -597,6 +597,9 @@ async def test_a_utf8_host_is_never_taken_for_the_name_it_spells(host, status, a
     [
         "93.184\xad.216.34:443",  # 서식 문자가 지워지면 주소다
         "[2001:db8::1%\xad0]:443",
+        "93.184.216.34.:443",  # 판정은 주소인데 해석기는 DNS 이름으로 묻는다
+        "1572395042.:443",
+        "0x5db8d822.:8443",
         "evil.example:8443:443",  # ``evil.example:8443`` 의 허용을 빌린다
         "evil.example/x:443",
         "[v1.a:b]:443",
