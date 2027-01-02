@@ -375,7 +375,8 @@ Agent 컨테이너 (agentd) ──HTTP──▶ Memory Service (강제 지점) �
    `memory` 판정으로 묻는다 ([01-architecture.md](01-architecture.md) Access Control)
 3. **선언이 기본 권한**: 매니페스트(local)·group.yaml(group)·global.yaml(global, `writers`)
    선언이 배포 시점의 권한이다. 운영자는 space 회수와 `rw`→`ro` 강등을 재배포 없이 한다.
-   선언 밖의 space 는 권한 에이전트가 확장 상한 안에서만 부여한다
+   선언 밖의 space 는 권한 에이전트가 확장 상한 안에서만 부여한다. 대상 에이전트의 것 · 소속 그룹의 것 · 전역이 아닌
+   space 는 부를 참조가 없으므로 상한에 있어도 레지스트리가 부여 · 승인 때 거절한다 (`ACC_003`, #1324) — 회수 · 강등은 대상을 가리지 않는다
 4. **신원은 재시작을 넘는다**: Memory Service 를 재시작해도 떠 있는 에이전트의 신원이 무효가
    되지 않는다
 5. 판정 캐시·변경 알림·레지스트리 장애 시 동작은 01 Access Control 을 따른다 — 캐시에 없는

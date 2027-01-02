@@ -1998,8 +1998,10 @@ curl -X POST -H "Authorization: Bearer $AAESTRO_ACCESS_CREDENTIAL" \
 
 거절은 `403` + `ACC_003` 이며 로그와 계측(`aaestro_access_grants_total{op="refuse"}`)에 남는다.
 호출자가 `access_stewards` 에 없을 때, 자기 자신에게 부여할 때, 메모리 권한에 mode 를 빠뜨렸을
-때, 상한이나 `max_ttl_s` 를 넘을 때, 운영자가 회수한 것을 요청할 때 거절한다 — 회수를 되돌리는
-것은 운영자뿐이다. 이 라우트에 닿는 청중의 자격이 없는 호출자 (모르거나 폐기된 신원, enforcer 토큰) 는
+때, 상한이나 `max_ttl_s` 를 넘을 때, 운영자가 회수한 것을 요청할 때 (회수를 되돌리는
+것은 운영자뿐이다), 대상 에이전트가 부를 수 없는 메모리 space 를 적었을 때 거절한다 — 자기 것
+(`local:<에이전트>:…`) · 소속 그룹 (`group:<그룹>:…`) · 전역 (`global:global:…`) 밖의 space 는 부를
+[참조](#메모리-space-참조) 가 없으므로 상한에 적혀 있어도 거절한다. 회수는 어떤 메모리 대상이든 받는다. 이 라우트에 닿는 청중의 자격이 없는 호출자 (모르거나 폐기된 신원, enforcer 토큰) 는
 라우팅 전에 [인증](#인증) 의 `401` 로 거절하고, 없는 에이전트는 `404` 다. 권한
 에이전트가 아닌 호출자는 **본문을 읽기 전에** 거절하므로 무엇을 보내든 `ACC_003` 이고, 거절은
 여전히 로그와 계측에 남는다 — 자원 종류를 적은 본문을 읽지 않으므로 `resource="unknown"` 이다.
@@ -2065,7 +2067,8 @@ curl -X POST -H "Authorization: Bearer $AAESTRO_ACCESS_CREDENTIAL" \
 **부여받은 메모리 space 부르기.** 부여는 space id 를 대상으로 하고, 에이전트는 선언한 space 와 같이
 [참조](#메모리-space-참조) 로 부른다 — `global:global:org` 를 부여받았으면 Memory Service 요청에
 `{"space": "global::org"}` 이고, Memory Service 는 다른 space 와 똑같이 판정한다. 소유자는 신원이 정하므로
-자기 · 소속 그룹 · 전역의 space 만 부를 수 있다: 다른 그룹 · 다른 에이전트의 space 를 부여받아도 쓸 수 없다.
+자기 · 소속 그룹 · 전역의 space 만 부를 수 있다: 다른 그룹 · 다른 에이전트의 space 부여는
+요청할 때 거절한다 (`ACC_003`).
 
 ### `POST /v1/access/decisions` — 강제 지점
 
@@ -2340,7 +2343,7 @@ id 는 `404` (`NF_001`). 결말마다 `aaestro_access_asks_total{resource, outco
 
 대기 중인 부여를 승인한다 (#1183, [위](#사용자-에이전트에-주는-부여는-승인을-기다린다) 참조). 본문 없음. `201` 로
 새 허용 기록을 돌려준다 (rule 모양, `decided_by: "operator"`, 요청자 · 사유는 유지, `expires_at` 은 승인
-시각 + 요청 TTL). 승인 시점에 상한 · TTL · 운영자 회수를 다시 검사하며, 실패하면 `ACC_003` 이고 아무것도
+시각 + 요청 TTL). 승인 시점에 상한 · TTL · 운영자 회수 · 메모리 space 를 부를 수 있는지를 다시 검사하며, 실패하면 `ACC_003` 이고 아무것도
 부여하지 않는다 — `aaestro_access_grants_total{op="refuse"}` 에는 세지 않고 WARN `access grant refused`
 (`decided_by: operator`) 만 남긴다. 없는 id 는 `404` (`NF_001`, `details.missing: "rule"`), 대기 뒤 대상 에이전트가 삭제됐으면 역시 `404` (`NF_001`,
 `details.missing: "agent"` 와 `agent`). 살아 있는 대기가 아니면 (닫힘 · 만료 · 대기 기록이 아님 · 경쟁에서

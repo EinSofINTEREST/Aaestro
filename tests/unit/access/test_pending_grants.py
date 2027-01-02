@@ -16,7 +16,16 @@ from aaestro.access.registry import AccessRegistry
 from aaestro.access.store import InMemoryAccessStore, SqliteAccessStore
 from aaestro.catalog import Catalog
 from aaestro.core.errors import AaestroError, ErrorCode
-from tests.fixtures.access import LONER, PEER, STEWARD, WORKER, access_workspace, group, write
+from tests.fixtures.access import (
+    LONER,
+    PEER,
+    STEWARD,
+    WORKER,
+    access_workspace,
+    agent,
+    group,
+    write,
+)
 
 SEARCH = "api.search.example.com"
 TOOL = "corp-search/query"
@@ -166,6 +175,20 @@ def test_approval_rechecks_the_ceiling_ttl(registry, steward, workspace):
     write(workspace / "groups" / "research.yaml", research_group(max_ttl_s=100))
 
     assert refused(lambda: registry.approve(pending.rule_id)).code == ErrorCode.ACC_003
+
+
+def test_approval_refuses_a_group_space_after_the_agent_left_the_group(
+    registry, steward, workspace
+):
+    """대기하는 동안 그룹을 떠나면 부를 참조가 없어진다 — 상한이 global 에 있어도 (#1324)."""
+    space = "group:research:knowledge"
+    ceiling = {"max_ttl_s": 600, "memory": [{"space": space, "mode": "ro"}]}
+    write(workspace / "groups" / "global.yaml", group("global", {"access": {"ceiling": ceiling}}))
+    pending = grant(registry, steward, kind=ResourceKind.MEMORY, target=space, mode=Mode.RO)
+    write(workspace / "agents" / WORKER / "manifest.yaml", agent(WORKER))
+
+    assert refused(lambda: registry.approve(pending.rule_id)).code == ErrorCode.ACC_003
+    assert not any(r.effect is Effect.ALLOW for r in registry.rules(WORKER))
 
 
 def test_approval_respects_an_operator_revocation_made_meanwhile(registry, steward):

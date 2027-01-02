@@ -2239,8 +2239,11 @@ agent as the target; for a user agent see [below](#grants-to-a-user-agent-wait-f
 A refusal is `403` with `ACC_003`, and it is logged and counted
 (`aaestro_access_grants_total{op="refuse"}`). It is refused when the caller is not listed in
 `access_stewards`, grants to itself, names a memory permission without a mode, exceeds the
-ceiling or its `max_ttl_s`, or asks for something an operator revoked — only an operator
-undoes a revocation. A caller with no credential of an audience that reaches this route
+ceiling or its `max_ttl_s`, asks for something an operator revoked — only an operator
+undoes a revocation — or names a memory space the target agent cannot call: anything but its own
+(`local:<agent>:…`), its group's (`group:<group>:…`) or a global (`global:global:…`) space is refused
+even when a ceiling lists it, because the agent has no [reference](#memory-space-references) for it.
+Revocations accept any memory target. A caller with no credential of an audience that reaches this route
 (unknown, revoked, or the enforcer token) is refused before routing with the `401` of
 [Authentication](#authentication); an unknown agent is `404`. A caller that is not a permission agent is refused **before the body is read**, so it
 is `ACC_003` whatever it sends, and the refusal is still logged and counted — with
@@ -2312,7 +2315,8 @@ only — existing grants run to their expiry and operator revocations keep worki
 [reference](#memory-space-references), like a declared one — a grant on `global:global:org` is
 `{"space": "global::org"}` in a Memory Service request, and the Memory Service decides it like any
 other space. The owner comes from the identity, so only the agent's own, its group's and the global
-spaces can be called: a grant on another group's or another agent's space cannot be used.
+spaces can be called: a grant on another group's or another agent's space is refused when it is
+requested (`ACC_003`).
 
 ### `POST /v1/access/decisions` — enforcement point
 
@@ -2618,8 +2622,8 @@ decision on a call already decided or expired — is `409` (`ACC_004`). An unkno
 
 Approves a pending grant (#1183, see [above](#grants-to-a-user-agent-wait-for-approval)); no body. `201` with
 the new allow record (rule shape; `decided_by: "operator"`, the requester and reason are kept,
-`expires_at` is the approval time plus the requested TTL). The ceiling, the TTL and operator revocations
-are checked again at approval time — a failure is `ACC_003` and nothing is granted; it is not counted in
+`expires_at` is the approval time plus the requested TTL). The ceiling, the TTL, operator revocations
+and whether the agent can call the memory space are checked again at approval time — a failure is `ACC_003` and nothing is granted; it is not counted in
 `aaestro_access_grants_total{op="refuse"}` and only logs the WARN `access grant refused` (`decided_by: operator`). An unknown id is `404`
 (`NF_001`, `details.missing: "rule"`); a pending grant whose agent has since been deleted is also `404` (`NF_001`,
 `details.missing: "agent"` with `agent`). A record that is not a live pending one (closed, expired, not a pending record, or lost the race)

@@ -109,7 +109,7 @@ tests/
 4. **modules/**: ref 파싱/해석, skillset schema 자동 생성, promptset 변수 검증·렌더링,
    memoryset 정책 스키마 검증
 5. **memory/**: space ACL (비멤버 group 접근 / global write / ro append → `MEM_001`),
-   별칭 스코프 해석 (local > group > global), 하이브리드 검색 병합(RRF), recall
+   space 참조 해석 (`<스코프>:<소유자>:<별칭>` — 스코프를 넘지 않음, 맨 별칭 거절), 하이브리드 검색 병합(RRF), recall
    예산/threshold, supersedes 체인 — fake embedder (결정적 해시) 사용,
    실제 embedding API 호출 금지 ([09-memory-context.md](09-memory-context.md))
 6. **agentd/**: tool loop (max turns, 병렬 tool, usage 집계), cancellation 처리,
