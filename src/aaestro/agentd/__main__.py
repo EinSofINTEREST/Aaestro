@@ -615,7 +615,7 @@ def _memory_token(agent: str) -> str | None:
     if not path:
         return None
     try:
-        raw = Path(path).read_text("utf-8").strip()
+        raw = Path(path).read_text("utf-8").removesuffix("\n")
     except OSError as err:
         # 파일이 있어야 붙을 수 있는 배치인데 못 읽었다 — 조용히 넘기면
         # 에이전트가 메모리 없이 떠서 원인이 한참 뒤에 드러난다
@@ -628,6 +628,14 @@ def _memory_token(agent: str) -> str | None:
         token = raw or None
     else:
         token = issued.get(agent) if isinstance(issued, dict) else None
+        if isinstance(issued, dict) and agent in issued and not isinstance(token, str):
+            raise AaestroError(
+                category=ErrorCategory.CONFIG,
+                code=ErrorCode.CFG_001,
+                message="the memory token in the token file is not a string",
+                agent=agent,
+                details={"settings": [MEMORY_TOKEN_FILE_ENV]},
+            )
     if token:
         refuse_unsendable_credential(token, [MEMORY_TOKEN_FILE_ENV])
     return token

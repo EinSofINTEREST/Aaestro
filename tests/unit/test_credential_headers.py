@@ -16,8 +16,11 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from aaestro.access.steward import PermissionAgent
 from aaestro.agentd import __main__ as agentd_main
-from aaestro.agentd.bootstrap import model_factory
+from aaestro.agentd.bootstrap import Bootstrap, model_factory
+from aaestro.agentd.delivery import ResponseDelivery
+from aaestro.agentd.mcp import build_mcp_client
 from aaestro.agentd.messages import UserTurn
 from aaestro.channels.__main__ import build
 from aaestro.channels.control_client import ControlClient as ChannelControlClient
@@ -35,9 +38,11 @@ from aaestro.memory.client import HttpMemoryAccess, reindex_space
 from aaestro.memory.providers import OpenAICompatibleEmbedder, build_embedder
 from aaestro.observability.metrics import Metrics
 from aaestro.orchestrator.memory_admin import MemoryAdmin
+from aaestro.protocols.a2a.tickets import TicketSource
 from aaestro.protocols.mcp.sdk import SdkHttpClient
 from aaestro.protocols.mcp.transport import HttpTransport
 from aaestro.runtime.control import ControlClient as AgentControlClient
+from tests.fixtures.builders import make_manifest, make_task
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
@@ -47,15 +52,16 @@ UNSENDABLE = {"hangul": "토큰-12345678", "control": "tok\n12345678", "edge-spa
 
 
 @contextlib.asynccontextmanager
-async def recorder() -> AsyncIterator[tuple[str, list[bytes]]]:
-    """요청 머리를 바이트 그대로 모으고 400 으로 답하는 로컬 서버."""
+async def recorder(redirects: int = 0) -> AsyncIterator[tuple[str, list[bytes]]]:
+    """요청 머리를 바이트 그대로 모으고 400 으로 (앞의 ``redirects`` 번은 307 로) 답하는 서버."""
     heads: list[bytes] = []
 
     async def answer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         with contextlib.suppress(asyncio.IncompleteReadError, ConnectionError):
             heads.append(await reader.readuntil(b"\r\n\r\n"))
+            status = b"307 R\r\nlocation: /again" if len(heads) <= redirects else b"400 Bad Request"
             writer.write(
-                b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                b"HTTP/1.1 " + status + b"\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
             )
             await writer.drain()
         writer.close()
@@ -121,6 +127,13 @@ def _run(provider: str, *, proxied: bool = False) -> Callable[[str], Awaitable[A
     )
 
 
+async def _grant(url: str) -> None:
+    asked = {"kind": "egress", "target": "a.example.com", "ttl_s": 1, "reason": "r"}
+    await PermissionAgent(base_url=url, credential=LATIN_1).execute(
+        make_task(input={"request": json.dumps(asked)}, caller="worker")
+    )
+
+
 SENDERS: dict[str, Callable[[str], Awaitable[Any]]] = {
     "memory": lambda url: HttpMemoryAccess(base_url=url, token=LATIN_1).spaces(),
     "memory-reindex": lambda url: asyncio.to_thread(
@@ -143,6 +156,11 @@ SENDERS: dict[str, Callable[[str], Awaitable[Any]]] = {
     "slack": lambda url: SlackAdapter(LATIN_1, LATIN_1, api_base=url)._call(  # noqa: SLF001
         "x", LATIN_1, {"a": 1}
     ),
+    "grant": _grant,
+    "delivery": lambda url: ResponseDelivery(agent="a", base_url=url, credential=LATIN_1)(
+        "h", "r", "t", {}
+    ),
+    "ticket": lambda url: TicketSource(agent="a", base_url=url, credential=LATIN_1).ticket_for("b"),
 }
 
 
@@ -160,6 +178,22 @@ async def test_a_latin_1_credential_reaches_the_receiver_as_its_bytes(sender, mo
             await asyncio.wait_for(SENDERS[sender](url), 10)
 
     assert set(_credentials(heads)) == {LATIN_1.encode("latin-1")}
+
+
+# 둘째 값은 latin-1 바이트가 그대로 유효한 UTF-8 이다 — 다시 읽으면 조용히 다른 자격이 된다
+@pytest.mark.parametrize("credential", [LATIN_1, "tok-Ã©-1234"])
+async def test_a_redirected_anthropic_request_carries_the_same_bytes(credential, monkeypatch):
+    for name in ("http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    async with recorder(redirects=1) as (url, heads):
+        monkeypatch.setenv("ANTHROPIC_BASE_URL", url)
+        monkeypatch.setenv("ANTHROPIC_API_KEY", credential)
+        monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+        model = _model("anthropic", url, credential)
+        with contextlib.suppress(Exception):  # 마지막 답은 400 이다
+            await asyncio.wait_for(model.run("", [UserTurn(parts=("hi",))], []), 10)
+
+    assert _credentials(heads) == [credential.encode("latin-1")] * 2
 
 
 CHANNEL_YAML = """\
@@ -195,9 +229,31 @@ def _build_channel(tmp_path: Any, value: str) -> None:
     )
 
 
-def _memory_token_file(tmp_path: Any, value: str) -> None:
+def _memory_token_file(tmp_path: Any, value: Any) -> None:
     (tmp_path / "token").write_text(json.dumps({"a": value}))
     agentd_main._memory_token("a")  # noqa: SLF001
+
+
+def _plain_memory_token_file(tmp_path: Any, value: str) -> str | None:
+    (tmp_path / "token").write_text(f"{value}\n")
+    return agentd_main._memory_token("a")  # noqa: SLF001
+
+
+def _start_mcp(value: str, *, optional: bool) -> None:
+    """agentd 기동의 MCP 몫 — 클라이언트 조립과 기동 시퀀스."""
+    manifest = make_manifest()
+    servers = [_external(optional=optional, **AUTH)]
+    spec = manifest.spec.model_copy(
+        update={"mcp": manifest.spec.mcp.model_copy(update={"servers": servers})}
+    )
+    manifest = manifest.model_copy(update={"spec": spec})
+    loader = SimpleNamespace(load=lambda _ref: None)
+    client = build_mcp_client(manifest, environ={"S_TOKEN": value})
+    asyncio.run(
+        Bootstrap(
+            manifest, promptset_loader=loader, skillset_loader=loader, mcp_launcher=client
+        ).run()
+    )
 
 
 def _curate(value: str) -> None:
@@ -220,6 +276,7 @@ STARTUPS: dict[str, tuple[str, Callable[[Any, str], Any]]] = {
         lambda _tmp, _value: agentd_main._memory_token("a"),  # noqa: SLF001
     ),
     "memory-token-file": ("AAESTRO_MEMORY_TOKEN_FILE", _memory_token_file),
+    "memory-token-plain-file": ("AAESTRO_MEMORY_TOKEN_FILE", _plain_memory_token_file),
     "memory-reindex": (
         "AAESTRO_MEMORY_ADMIN_TOKEN",
         lambda _tmp, value: reindex_space("http://127.0.0.1:1", "agent:a:longterm", token=value),
@@ -236,12 +293,14 @@ STARTUPS: dict[str, tuple[str, Callable[[Any, str], Any]]] = {
         lambda _tmp, value: _model("openai-compat", "http://p", value),
     ),
     "anthropic": ("ANTHROPIC_API_KEY", lambda _tmp, value: _model("anthropic", "http://p", value)),
-    "mcp-token": (
-        "S_TOKEN",
-        lambda _tmp, value: HttpTransport(
-            agent="a", client=SdkHttpClient(), environ={"S_TOKEN": value}
-        ).headers_for(_external(**AUTH)),
+    "anthropic-auth-token": (
+        "ANTHROPIC_AUTH_TOKEN",
+        lambda _tmp, value: model_factory("a", {"ANTHROPIC_AUTH_TOKEN": value})(
+            ModelConfig(provider="anthropic", name="m")
+        ),
     ),
+    "mcp-token": ("S_TOKEN", lambda _tmp, value: _start_mcp(value, optional=False)),
+    "mcp-token-optional": ("S_TOKEN", lambda _tmp, value: _start_mcp(value, optional=True)),
     "curation": ("CURATION_KEY", lambda _tmp, value: _curate(value)),
     "cli-control": (
         "AAESTRO_CONTROL_TOKEN",
@@ -249,6 +308,12 @@ STARTUPS: dict[str, tuple[str, Callable[[Any, str], Any]]] = {
     ),
     "cli-agent": (
         "AAESTRO_AGENT_TOKEN",
+        lambda _tmp, _value: cli_main._control_clients(  # noqa: SLF001
+            argparse.Namespace(agent=["a=http://a"])
+        ),
+    ),
+    "cli-one-agent": (
+        cli_main.agent_token_env("a"),
         lambda _tmp, _value: cli_main._control_clients(  # noqa: SLF001
             argparse.Namespace(agent=["a=http://a"])
         ),
@@ -274,3 +339,23 @@ def test_a_credential_no_header_can_carry_refuses_to_start(startup, value, tmp_p
 
     assert (caught.value.code, caught.value.details) == ("CFG_001", {"settings": [setting]})
     assert value.strip() not in repr(caught.value) + caught.value.message
+
+
+@pytest.mark.parametrize("ending", ["", "\n", "\r\n"])
+def test_a_plain_memory_token_file_may_end_with_one_line_break(ending, tmp_path, monkeypatch):
+    (tmp_path / "token").write_bytes(f"tok-12345678{ending}".encode())
+    monkeypatch.setenv("AAESTRO_MEMORY_TOKEN_FILE", str(tmp_path / "token"))
+
+    assert agentd_main._memory_token("a") == "tok-12345678"  # noqa: SLF001
+
+
+@pytest.mark.parametrize("value", [12345678, 0, None, ["tok-12345678"]])
+def test_a_memory_token_that_is_not_text_refuses_to_start(value, tmp_path, monkeypatch):
+    monkeypatch.setenv("AAESTRO_MEMORY_TOKEN_FILE", str(tmp_path / "token"))
+
+    with pytest.raises(AaestroError) as caught:
+        _memory_token_file(tmp_path, value)
+
+    assert caught.value.code == "CFG_001"
+    assert caught.value.details == {"settings": ["AAESTRO_MEMORY_TOKEN_FILE"]}
+    assert "12345678" not in repr(caught.value) + caught.value.message

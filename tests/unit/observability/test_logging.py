@@ -385,6 +385,35 @@ def test_a_secret_named_field_holding_an_authorization_value_is_redacted_whole()
     assert masked["detail"].endswith(" next")
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "invalid bearer token: abc123SECRET",
+        "bearer token = abc123SECRET",
+        "Basic password: hunter2SECRET",
+        "bearer api_key: 'zSECRET'",
+        "Bearer {token: abcSECRET}",
+        "bearer\ttoken:\nabcSECRET",
+        "token=Bearer abcSECRET",
+        "password: Basic abcSECRET",
+        "token=Bearer token: abcSECRET",
+        "token=password: abcSECRET",
+        "Bearer Basic abcSECRET",
+        "Bearer ab;token=cd;efSECRET",
+    ],
+)
+def test_no_pattern_removes_the_cue_another_one_needs(text):
+    """한 패턴의 값이 다른 패턴의 단서 (키 이름 · scheme) 여도 뒤의 값까지 가린다 (#1308)."""
+    assert "SECRET" not in apply_mask({"detail": text})["detail"]
+
+
+@pytest.mark.parametrize("newline", ["\\r\\n", "\\n", "\\t"])
+def test_an_authorization_value_ends_at_an_escaped_line_break(newline):
+    masked = apply_mask({"detail": f"b'Authorization: Bearer abc{newline}X-Foo: bar'"})
+
+    assert masked["detail"] == f"b'Authorization: Bearer {REDACTED}{newline}X-Foo: bar'"
+
+
 @pytest.mark.parametrize("json_output", [True, False])
 def test_an_authorization_value_never_reaches_the_log(capsys, json_output):
     configure(level="INFO", json_output=json_output)

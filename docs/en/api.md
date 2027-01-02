@@ -2134,7 +2134,8 @@ The same rule holds for every credential a framework process sends in a request 
 token, a model provider key, a direct MCP server's `auth.token_env`, the embedding and curation keys,
 the operator and channel tokens and the channels' platform tokens. One that cannot be sent is refused
 when the process starts (for the CLI, when the command starts), naming only the setting; one that is
-accepted goes out as its latin-1 bytes.
+accepted goes out as its latin-1 bytes. A Telegram bot token is the exception: it is held to the same
+startup rule, but it travels percent-encoded in the URL path, not in a header.
 
 ### How a request is decided
 
