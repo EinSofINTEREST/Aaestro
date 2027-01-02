@@ -498,7 +498,7 @@ v0.1 은 **전달 전용 공유 프록시** 하나로 시작한다. 격리 요�
 | A2A 호출 깊이 초과 | `a2a` | `A2A_005` | 아니오 |
 | A2A 본문 필수 필드 누락 (callee 측 거절) | `validation` | `VAL_001` | 아니오 |
 | A2A 본문 · 식별자 형식 오류 (callee 측 거절) | `validation` | `VAL_002` | 아니오 |
-| 보낼 본문을 인코딩할 수 없음 — A2A 위임 입력 · MCP tool 인자 · 결정 provider 요청 · 모델 요청 · 임베딩 요청 (caller 측 전송 전 거절 — 짝 없는 surrogate · JSON 이 아닌 값, `details.kind: not_encodable`, 값 없음, circuit breaker 에 세지 않음. MCP 는 tool 실패로 모델에 돌아가고 결정 쓰임은 unavailable 로 원래 경로) | `validation` | `VAL_002` | 아니오 |
+| 보낼 본문을 인코딩할 수 없음 — A2A 위임 입력 · MCP tool 인자 · 결정 provider 요청 · 모델 요청 · 임베딩 요청 · Memory 클라이언트 요청 (caller 측 전송 전 거절 — 짝 없는 surrogate · JSON 이 아닌 값, `details.kind: not_encodable`, 값 없음, circuit breaker 에 세지 않음. MCP 는 tool 실패로 모델에 돌아가고 결정 쓰임은 unavailable 로 원래 경로) | `validation` | `VAL_002` | 아니오 |
 | 보낼 본문이 받는 쪽의 상한을 넘음 — 모델 요청 · 원격 MCP `tools/call` (이그레스 프록시), Agent Control API · Memory Service · A2A 위임 · 응답 전달 요청 (caller 측 전송 전 거절, `details.kind: too_large`, 값 없음, 재시도하지 않고 A2A circuit breaker 에 세지 않음. MCP 는 tool 실패로 모델에 돌아감) | `validation` | `VAL_002` | 아니오 |
 | 이그레스 목적지·원격 MCP 도구·모델 provider·결정 provider 판정 거부 | `forbidden` | `ACC_001` | 아니오 |
 | 판정 불가 (레지스트리 도달 불가, 캐시 없음) | `network` | `ACC_002` | 예 |
