@@ -10,15 +10,18 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from structlog.testing import capture_logs
 
 from aaestro.config import load_config
-from aaestro.memory.bootstrap import build_deployment
+from aaestro.memory.bootstrap import _embedding_source, build_deployment
 from aaestro.memory.entry import MemoryDraft
-from aaestro.modules.memoryset import MemoryKind
+from aaestro.modules.memoryset import EmbeddingSpec, IndexSpec, MemoryKind
+from tests.fixtures.builders import make_manifest
 from tests.fixtures.keys import ECHO, KEY_1, KEY_2, RESEARCHER
 
 WITH_SPACE, PLAIN = KEY_1, KEY_2
@@ -128,6 +131,32 @@ def test_bootstrap_refuses_unreadable_declarations(tmp_path, monkeypatch):
     assert any(
         p["path"].endswith("agents/bad/manifest.yaml") for p in excinfo.value.details["problems"]
     )
+
+
+@pytest.mark.parametrize(
+    ("other", "warned"),
+    [({"max_input_chars": 500}, False), ({"max_input_chars": 500, "model": "other"}, True)],
+)
+def test_only_a_different_vector_space_is_warned_about(other, warned):
+    """질의 상한만 다른 memoryset 은 같은 임베딩 공간이다 (#1295)."""
+    declared = {"provider": "openai-compatible", "model": "m", "dimensions": 8}
+    specs = {
+        "memorysets/a@0.1.0": IndexSpec(embedding=EmbeddingSpec(**declared)),
+        "memorysets/b@0.1.0": IndexSpec(embedding=EmbeddingSpec(**(declared | other))),
+    }
+
+    class Loader:
+        def load(self, ref):
+            spec = SimpleNamespace(index=specs[ref])
+            return SimpleNamespace(manifest=SimpleNamespace(spec=spec))
+
+    spaces = [{"ref": ref, "as": ref[11]} for ref in specs]
+    manifest = make_manifest(spec={"memory": {"spaces": spaces}})
+    with capture_logs() as logs:
+        _embedding_source({"researcher": manifest}, {}, Loader())
+
+    events = [line["event"] for line in logs]
+    assert ("memoryset declares a different embedding" in events) is warned
 
 
 # --- 재시작 뒤 인덱스 warm-up (#312) ---------------------------------------------------

@@ -2234,9 +2234,9 @@ def _peer_substitutions(tool: str, result: Any, visible: str | None = None) -> t
         [v for v in output.values() if is_delivered_value(v)] if isinstance(output, dict) else []
     )
     if visible is not None:
-        # 본문과 같은 변환 (_encodable · defang) 을 거친 모양으로 찾는다
+        # 본문과 같은 변환 (encodable · defang) 을 거친 모양으로 찾는다
         values = [
-            v for v in values if defang(_encodable(json.dumps(v, ensure_ascii=False))) in visible
+            v for v in values if defang(encodable(json.dumps(v, ensure_ascii=False))) in visible
         ]
     return len(values), sum("artifact_ref" in v for v in values)
 
@@ -2344,7 +2344,7 @@ def _answered_by(response: ModelResponse, link: ModelLink) -> ModelResponse:
     return replace(response, usage=usage.model_copy(update={"model": model, "provider": provider}))
 
 
-def _encodable(text: str) -> str:
+def encodable(text: str) -> str:
     """짝 없는 surrogate 를 치환한다 — 도구 출력 하나로 다음 모델 호출의 인코딩이 터지지 않게.
 
     A2A 응답 (``encode_result``, #792) 과 같은 치환이다.
@@ -2372,10 +2372,10 @@ def _serialize_result(call: ToolCall, result: Any) -> tuple[ToolOutcome, Any, in
     payload = getattr(result, "content", result) if is_wrapper else result
     value: Any
     if isinstance(payload, str):
-        content = _encodable(payload)
+        content = encodable(payload)
         value = content
     else:
-        content = _encodable(json.dumps(payload, ensure_ascii=False, default=str))
+        content = encodable(json.dumps(payload, ensure_ascii=False, default=str))
         value = json.loads(content)
     original_chars: int | None = None
     # SKILL.md 본문은 MAX_SKILL_BODY_CHARS 로 묶였고 잘리면 지시가 반쪽이 된다 —
@@ -2471,7 +2471,7 @@ def tool_failure(call: ToolCall, error: AaestroError) -> ToolOutcome:
     elif reason:
         body["cause"] = {"type": type(error.__cause__).__name__, "message": _untrusted_text(reason)}
     content = json.dumps({"error": body}, ensure_ascii=False)
-    return ToolOutcome(call_id=call.id, content=defang(_encodable(content)), is_error=True)
+    return ToolOutcome(call_id=call.id, content=defang(encodable(content)), is_error=True)
 
 
 __all__ = [
@@ -2496,6 +2496,7 @@ __all__ = [
     "ToolRegistry",
     "ToolTurn",
     "UserTurn",
+    "encodable",
     "tool_failure",
     "tool_outcome",
 ]
