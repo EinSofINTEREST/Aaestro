@@ -98,7 +98,7 @@ class Memory:
         return MemoryAdmin(url, token, transport=self.transport)
 
     async def remember(self, content: str, kind: MemoryKind = MemoryKind.FACT) -> str:
-        stored = await self.access.append("longterm", kind=kind, content=content)
+        stored = await self.access.append("local::longterm", kind=kind, content=content)
         self.indexer.drain()
         return stored.entry_id
 
@@ -448,7 +448,7 @@ async def test_path_ids_are_percent_encoded_for_the_service(entry_id):
 async def test_supersedes_stored_entry_reason_is_relayed(memory):
     old = await memory.remember("the port is 9000 for the sidecar")
     new = await memory.access.append(
-        "longterm", kind=MemoryKind.FACT, content="the port is 9100", supersedes=old
+        "local::longterm", kind=MemoryKind.FACT, content="the port is 9100", supersedes=old
     )
 
     async with plane(memory.admin()) as api:

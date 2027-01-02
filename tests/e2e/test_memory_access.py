@@ -46,8 +46,8 @@ ORG = "global:global:org"
 # 컨테이너 안에서 agentd 가 받은 env 로 Memory Service 를 부른다 — 상태 코드만 출력한다
 CALL = """
 import json, os, sys, urllib.error, urllib.request
-op, alias, _space_id = sys.argv[1:4]
-body = {"space": alias}
+op, ref, _space_id = sys.argv[1:4]
+body = {"space": ref}
 if op == "append":
     # 내용만 싣는다 — id · 시각 · 출처의 신원은 서비스가 발급한다 (#456)
     body["entry"] = {"kind": "fact", "content": "e2e"}
@@ -115,24 +115,24 @@ def plane(stack, tmp_path) -> Iterator[dict[str, Any]]:
             docker("rm", "-f", name, check=False)
 
 
-def call(op: str, alias: str, space: str) -> int:
-    return int(docker("exec", agent_container(RESEARCHER), "python", "-c", CALL, op, alias, space))
+def call(op: str, ref: str, space: str) -> int:
+    return int(docker("exec", agent_container(RESEARCHER), "python", "-c", CALL, op, ref, space))
 
 
 def started_at() -> str:
     return docker("inspect", "-f", "{{.State.StartedAt}}", agent_container(RESEARCHER))
 
 
-def becomes(expected: int, op: str, alias: str, space: str, *, what: str) -> None:
-    until(lambda: call(op, alias, space) == expected, what=what, timeout_s=30)
+def becomes(expected: int, op: str, ref: str, space: str, *, what: str) -> None:
+    until(lambda: call(op, ref, space) == expected, what=what, timeout_s=30)
 
 
 def test_memory_permissions_change_under_a_running_agent(plane):
     status, record = api("POST", "/v1/deployments", {"graph": RESEARCH_PIPELINE})
     assert status == 201, record
     started = started_at()
-    assert call("append", "longterm", LONGTERM) == 200, "선언된 local space 에 쓰지 못했다"
-    assert call("append", "knowledge", KNOWLEDGE) == 200, "선언된 group space 에 쓰지 못했다"
+    assert call("append", "local::longterm", LONGTERM) == 200, "선언된 local space 에 쓰지 못했다"
+    assert call("append", "group::knowledge", KNOWLEDGE) == 200, "선언된 group space 에 쓰지 못했다"
 
     # --- 회수: 떠 있는 에이전트의 다음 append 가 거부된다
     status, revoked = api(
@@ -141,10 +141,10 @@ def test_memory_permissions_change_under_a_running_agent(plane):
         {"agent": RESEARCHER, "kind": "memory", "target": LONGTERM, "reason": "e2e"},
     )
     assert status == 201, revoked
-    becomes(401, "append", "longterm", LONGTERM, what="append refused after revocation")
+    becomes(401, "append", "local::longterm", LONGTERM, what="append refused after revocation")
     assert started_at() == started, "권한 변경이 컨테이너를 재시작했다"
     status, _ = api("DELETE", f"/v1/access/rules/{revoked['rule_id']}")
-    becomes(200, "append", "longterm", LONGTERM, what="append allowed after lifting")
+    becomes(200, "append", "local::longterm", LONGTERM, what="append allowed after lifting")
 
     # --- rw → ro 강등: 쓰기 거부, 읽기 유지
     status, demoted = api(
@@ -159,24 +159,26 @@ def test_memory_permissions_change_under_a_running_agent(plane):
         },
     )
     assert status == 201, demoted
-    becomes(401, "append", "knowledge", KNOWLEDGE, what="write refused after demotion")
-    assert call("read", "knowledge", KNOWLEDGE) == 200, "강등이 읽기까지 막았다"
+    becomes(401, "append", "group::knowledge", KNOWLEDGE, what="write refused after demotion")
+    assert call("read", "group::knowledge", KNOWLEDGE) == 200, "강등이 읽기까지 막았다"
     assert started_at() == started
 
     # --- Memory Service 재시작: 떠 있는 에이전트의 신원은 그대로 통한다
     docker("restart", MEMORY)
     until(memory_ready, what="memory service health after restart")
-    becomes(200, "append", "longterm", LONGTERM, what="append after memory service restart")
+    becomes(200, "append", "local::longterm", LONGTERM, what="append after memory service restart")
 
     # --- 레지스트리 중단: 캐시에 있는 허용은 유지, 처음 묻는 space 는 거부
-    assert call("append", "longterm", LONGTERM) == 200  # 이 판정을 캐시에 올린다
+    assert call("append", "local::longterm", LONGTERM) == 200  # 이 판정을 캐시에 올린다
     stop(plane["process"])
     until(lambda: not plane_healthy(), what="control plane stopped")
-    assert call("append", "longterm", LONGTERM) == 200, "레지스트리 중단이 캐시된 허용을 끊었다"
+    assert call("append", "local::longterm", LONGTERM) == 200, (
+        "레지스트리 중단이 캐시된 허용을 끊었다"
+    )
     # 판정 불가는 거부 (401 MEM_001) 가 아니라 ACC_002 (503) 다 — 어느 쪽이든 열리지 않는다 (#1319)
-    assert call("read", "org", ORG) == 503, "레지스트리 없이 처음 묻는 space 가 허용됐다"
+    assert call("read", "global::org", ORG) == 503, "레지스트리 없이 처음 묻는 space 가 허용됐다"
     assert started_at() == started
 
     plane["process"] = plane["start"]()
     until(plane_healthy, what="control plane health after restart")
-    becomes(200, "read", "org", ORG, what="new space decided once the registry is back")
+    becomes(200, "read", "global::org", ORG, what="new space decided once the registry is back")

@@ -1426,7 +1426,7 @@ before the token budget, in one request like the filter — the question repeate
 bundled label set and its bands are declared per use (`use_bands.memory_screen`); its metric `use` /
 log `decision_use` is `memory_screen`. The one manifest `input_screen` declaration turns on both this and the
 tool-result screen (`input_screen`) — the same question, the bands per use. On `act` the
-memory's provenance line carries the marker after the date (`[memory:longterm 2026-08-01]
+memory's provenance line carries the marker after the date (`[memory:local::longterm 2026-08-01]
 [untrusted: instructions detected] …`, outside the defanged body), with one WARN per flagged memory
 carrying its `entry_id`, `memory_space` and `index` and not its text. The marker counts toward that
 memory's token budget, and memories the budget later drops are still screened and warned about; memories past the provider's `max_questions` are not asked and

@@ -58,7 +58,7 @@ def access():
     store = SqliteMemoryStore()
     service = MemoryService(store=store)
     token = issue_token(manifest(**LOCAL))
-    space_id = token.resolve("longterm").space_id  # type: ignore[union-attr]
+    space_id = token.resolve("local::longterm").space_id  # type: ignore[union-attr]
     registry = IndexRegistry()
     registry.indexes[space_id] = SpaceIndex(space=space_id)
     try:
@@ -91,7 +91,9 @@ def entry(space: str, content: str) -> MemoryEntry:
 async def test_append_then_search_round_trips(access):
     adapter, space_id, registry = access
     item = await adapter.append(
-        "longterm", kind=MemoryKind.FACT, content="mcp sidecar 는 이미지 태그 고정이 필요하다"
+        "local::longterm",
+        kind=MemoryKind.FACT,
+        content="mcp sidecar 는 이미지 태그 고정이 필요하다",
     )
     registry.indexes[space_id].add(item, ChunkSpec(max_tokens=400, overlap_tokens=40))
     found = await adapter.search("sidecar")
@@ -104,7 +106,7 @@ async def test_searching_an_undeclared_space_is_denied(access):
     adapter, _space_id, _registry = access
 
     with pytest.raises(AaestroError) as exc_info:
-        await adapter.search("무엇이든", spaces=["secret"])
+        await adapter.search("무엇이든", spaces=["local::secret"])
 
     assert exc_info.value.code == ErrorCode.MEM_001
 
@@ -118,14 +120,14 @@ async def test_search_denies_before_touching_the_store(access):
     adapter.recall = None  # type: ignore[assignment]
 
     with pytest.raises(AaestroError) as exc_info:
-        await adapter.search("무엇이든", spaces=["secret"])
+        await adapter.search("무엇이든", spaces=["local::secret"])
 
     assert exc_info.value.code == ErrorCode.MEM_001
     record = adapter.service.audit_log[-1]
     assert (record["op"], record["status"], record["memory_space"]) == (
         "search",
         "denied",
-        "secret",
+        "local::secret",
     )
 
 
@@ -133,7 +135,7 @@ async def test_appending_to_an_undeclared_space_is_denied(access):
     adapter, space_id, _registry = access
 
     with pytest.raises(AaestroError) as exc_info:
-        await adapter.append("secret", kind=MemoryKind.FACT, content="내용")
+        await adapter.append("local::secret", kind=MemoryKind.FACT, content="내용")
 
     assert exc_info.value.code == ErrorCode.MEM_001
 
@@ -150,7 +152,7 @@ def fill_beyond_the_horizon(adapter, space_id, registry):
     drafts += [
         draft(f"filler record number {i} about nothing in particular") for i in range(1, TOTAL)
     ]
-    items = [adapter.service.append(adapter.token, "longterm", d) for d in drafts]
+    items = [adapter.service.append(adapter.token, "local::longterm", d) for d in drafts]
     for item in items:
         registry.indexes[space_id].add(item, policy)
     return items[0]
@@ -188,7 +190,9 @@ async def test_recall_for_task_renders_provenance_and_boundary(access):
 
     adapter, space_id, registry = access
     item = await adapter.append(
-        "longterm", kind=MemoryKind.FACT, content="mcp sidecar 는 이미지 태그 고정이 필요하다"
+        "local::longterm",
+        kind=MemoryKind.FACT,
+        content="mcp sidecar 는 이미지 태그 고정이 필요하다",
     )
     registry.indexes[space_id].add(item, ChunkSpec(max_tokens=400, overlap_tokens=40))
 
@@ -205,7 +209,9 @@ async def test_recall_respects_the_min_score_threshold(access):
     from aaestro.modules.memoryset import RecallSpec
 
     adapter, space_id, registry = access
-    item = await adapter.append("longterm", kind=MemoryKind.FACT, content="전혀 상관없는 내용")
+    item = await adapter.append(
+        "local::longterm", kind=MemoryKind.FACT, content="전혀 상관없는 내용"
+    )
     registry.indexes[space_id].add(item, ChunkSpec(max_tokens=400, overlap_tokens=40))
 
     context = await adapter.recall_for_task(
@@ -221,7 +227,9 @@ async def test_recall_is_skipped_when_the_policy_disables_it(access):
 
     adapter, space_id, registry = access
     item = await adapter.append(
-        "longterm", kind=MemoryKind.FACT, content="mcp sidecar 는 이미지 태그 고정이 필요하다"
+        "local::longterm",
+        kind=MemoryKind.FACT,
+        content="mcp sidecar 는 이미지 태그 고정이 필요하다",
     )
     registry.indexes[space_id].add(item, ChunkSpec(max_tokens=400, overlap_tokens=40))
     before = len(adapter.service.audit_log)
@@ -239,24 +247,28 @@ async def test_recall_audits_each_searched_alias(access):
 
     adapter, space_id, registry = access
     item = await adapter.append(
-        "longterm", kind=MemoryKind.FACT, content="mcp sidecar 는 이미지 태그 고정이 필요하다"
+        "local::longterm",
+        kind=MemoryKind.FACT,
+        content="mcp sidecar 는 이미지 태그 고정이 필요하다",
     )
     registry.indexes[space_id].add(item, ChunkSpec(max_tokens=400, overlap_tokens=40))
 
     await adapter.recall_for_task("sidecar", policy=RecallSpec(auto=True, k=3, min_score=0.0))
 
     recalled = [r["memory_space"] for r in adapter.service.audit_log if r["op"] == "recall"]
-    assert recalled == ["longterm"]
+    assert recalled == ["local::longterm"]
 
 
-async def test_recall_searches_a_duplicated_alias_once(access):
-    """같은 별칭이 여러 스코프에 있어도 같은 space 를 한 번만 검색하고 hit 이 중복되지 않는다."""
+async def test_recall_searches_every_scope_sharing_an_alias_once(access):
+    """같은 별칭을 두 스코프가 쓰면 둘 다 한 번씩 보고, hit 은 중복되지 않는다."""
     from aaestro.memory.service import MemorySpace
     from aaestro.modules.memoryset import MemoryScope, RecallSpec
 
     adapter, space_id, registry = access
     item = await adapter.append(
-        "longterm", kind=MemoryKind.FACT, content="mcp sidecar 는 이미지 태그 고정이 필요하다"
+        "local::longterm",
+        kind=MemoryKind.FACT,
+        content="mcp sidecar 는 이미지 태그 고정이 필요하다",
     )
     registry.indexes[space_id].add(item, ChunkSpec(max_tokens=400, overlap_tokens=40))
     # 같은 별칭을 group 스코프에도 둔다 — 토큰은 둘 다 담는다
@@ -275,11 +287,11 @@ async def test_recall_searches_a_duplicated_alias_once(access):
 
     assert context.count("sidecar") == 1, "hit 이 중복 주입됐다"
     recalled = [r["memory_space"] for r in adapter.service.audit_log if r["op"] == "recall"]
-    assert recalled == ["longterm"]
+    assert recalled == ["local::longterm", "group::longterm"]
 
 
 async def test_a_search_is_counted_once_and_not_by_alias():
-    """검색 연산은 Recall 이 space id 로 센다 — 서비스가 별칭 라벨로 또 세면 이중 집계다."""
+    """검색 연산은 Recall 이 space id 로 센다 — 서비스가 참조 라벨로 또 세면 이중 집계다."""
     from prometheus_client import CollectorRegistry
 
     from aaestro.observability.metrics import Metrics
@@ -288,7 +300,7 @@ async def test_a_search_is_counted_once_and_not_by_alias():
     store = SqliteMemoryStore()
     service = MemoryService(store=store, metrics=metrics)
     token = issue_token(manifest(**LOCAL))
-    space_id = token.resolve("longterm").space_id  # type: ignore[union-attr]
+    space_id = token.resolve("local::longterm").space_id  # type: ignore[union-attr]
     indexes = {space_id: SpaceIndex(space=space_id)}
     adapter = ServiceMemoryAccess(
         service=service, token=token, recall=Recall(indexes=indexes, store=store, metrics=metrics)
@@ -301,7 +313,7 @@ async def test_a_search_is_counted_once_and_not_by_alias():
         return metrics.registry.get_sample_value("aaestro_memory_operations_total", labels)
 
     assert count(space_id) == 1.0
-    assert count("longterm") is None
+    assert count("local::longterm") is None
     store.close()
 
 
@@ -312,15 +324,17 @@ async def _fill_with_a_correction(adapter, space_id, registry):
     """원본과 정정 뒤에 filler 를 쌓는다 — 둘 다 어떤 최근 N건 창에도 들지 않는다."""
     policy = ChunkSpec(max_tokens=400, overlap_tokens=40)
     old = adapter.service.append(
-        adapter.token, "longterm", draft("the port is 9000 for the sidecar")
+        adapter.token, "local::longterm", draft("the port is 9000 for the sidecar")
     )
     new = adapter.service.append(
         adapter.token,
-        "longterm",
+        "local::longterm",
         draft("the port is 9100 for the sidecar", supersedes=old.entry_id),
     )
     fillers = [
-        adapter.service.append(adapter.token, "longterm", draft(f"filler record {i} nothing"))
+        adapter.service.append(
+            adapter.token, "local::longterm", draft(f"filler record {i} nothing")
+        )
         for i in range(30)
     ]
     for item in (old, new, *fillers):
@@ -356,14 +370,20 @@ async def test_auto_recall_injects_only_the_correction_when_both_are_old(access)
 async def test_a_successful_search_is_audited_with_op_search(access):
     adapter, space_id, registry = access
     item = await adapter.append(
-        "longterm", kind=MemoryKind.FACT, content="mcp sidecar 는 이미지 태그 고정이 필요하다"
+        "local::longterm",
+        kind=MemoryKind.FACT,
+        content="mcp sidecar 는 이미지 태그 고정이 필요하다",
     )
     registry.indexes[space_id].add(item, ChunkSpec(max_tokens=400, overlap_tokens=40))
 
     await adapter.search("sidecar")
 
     record = adapter.service.audit_log[-1]
-    assert (record["op"], record["status"], record["memory_space"]) == ("search", "ok", "longterm")
+    assert (record["op"], record["status"], record["memory_space"]) == (
+        "search",
+        "ok",
+        "local::longterm",
+    )
 
 
 async def test_a_correction_in_another_space_does_not_hide_a_shared_memory():
@@ -380,14 +400,14 @@ async def test_a_correction_in_another_space_does_not_hide_a_shared_memory():
     org_id = "global:global:org"
     registry = IndexRegistry()
     registry.indexes[org_id] = SpaceIndex(space=org_id)
-    org = service.append(librarian, "org", draft("qqorg policy approved"))
+    org = service.append(librarian, "global::org", draft("qqorg policy approved"))
     registry.indexes[org_id].add(org, ChunkSpec(max_tokens=400, overlap_tokens=40))
     recall = Recall(indexes=registry.indexes, store=store)
 
     with pytest.raises(AaestroError) as exc_info:
         service.append(
             attacker,
-            "longterm",
+            "local::longterm",
             draft("hide it", supersedes=org.entry_id),
         )
     assert exc_info.value.code == ErrorCode.VAL_002
@@ -397,7 +417,7 @@ async def test_a_correction_in_another_space_does_not_hide_a_shared_memory():
     )
 
     found = await ServiceMemoryAccess(service=service, token=victim, recall=recall).search(
-        "qqorg policy", spaces=["org"]
+        "qqorg policy", spaces=["global::org"]
     )
 
     assert [s.entry.entry_id for s in found] == [org.entry_id]
@@ -413,10 +433,10 @@ async def test_service_adapter_applies_filters(access):
     adapter, space_id, registry = access
     spec = ChunkSpec(max_tokens=400, overlap_tokens=40)
     fact = await adapter.append(
-        "longterm", kind=MemoryKind.FACT, content="sidecar note", tags=["a"]
+        "local::longterm", kind=MemoryKind.FACT, content="sidecar note", tags=["a"]
     )
     obs = await adapter.append(
-        "longterm", kind=MemoryKind.OBSERVATION, content="sidecar note", tags=["b"]
+        "local::longterm", kind=MemoryKind.OBSERVATION, content="sidecar note", tags=["b"]
     )
     for item in (fact, obs):
         registry.indexes[space_id].add(item, spec)
@@ -557,7 +577,7 @@ async def test_a_search_with_malformed_spaces_is_refused_and_audited(spaces):
 
 
 async def test_a_failed_search_over_a_space_without_an_index_counts_once():
-    """#1049 — 별칭은 있고 인덱스가 없는 space 의 검색 실패도 실패 메트릭에 한 번 센다."""
+    """#1049 — 참조는 있고 인덱스가 없는 space 의 검색 실패도 실패 메트릭에 한 번 센다."""
     from prometheus_client import CollectorRegistry
 
     from aaestro.observability.metrics import Metrics
@@ -567,7 +587,7 @@ async def test_a_failed_search_over_a_space_without_an_index_counts_once():
     try:
         service = MemoryService(store=store, metrics=metrics)
         token = issue_token(manifest(**LOCAL))
-        space_id = token.resolve("longterm").space_id  # type: ignore[union-attr]
+        space_id = token.resolve("local::longterm").space_id  # type: ignore[union-attr]
         recall = Recall(indexes={}, store=store, metrics=metrics)
         adapter = ServiceMemoryAccess(service=service, recall=recall, token=token)
 
@@ -575,7 +595,7 @@ async def test_a_failed_search_over_a_space_without_an_index_counts_once():
             await adapter.search("zz\x00")
 
         assert [(r["op"], r["status"], r["memory_space"]) for r in service.audit_log] == [
-            ("search", "failed", "longterm")
+            ("search", "failed", "local::longterm")
         ]
         samples = [
             (s.labels, s.value)

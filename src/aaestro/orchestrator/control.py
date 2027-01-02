@@ -2166,7 +2166,7 @@ def _mount_runs(api: APIRouter, runs: RunService, channel_runs: APIRouter) -> No
         """Run a new run from a checkpoint of this one, with a state patch (#365).
 
         원본 run 은 건드리지 않는다. 분기 이전 노드가 일으킨 외부 효과는 되돌려지지 않는다.
-        ``inherit_run_memory`` 면 원본의 run space 를 ``origin.<별칭>`` 으로 읽기만 한다.
+        ``inherit_run_memory`` 면 원본의 run space 를 ``run:<원본 run id>:<별칭>`` 으로 읽기만 한다.
         """
         request = _parsed(body, ForkRequest)
         record = runs.store.get(run_id)
@@ -2183,8 +2183,8 @@ def _mount_runs(api: APIRouter, runs: RunService, channel_runs: APIRouter) -> No
             iteration=request.iteration,
             inherit_run_memory=request.inherit_run_memory,
         )
-        # 상속은 fork 응답에만 싣는다 — 노출 별칭 → 원본 space id (요청하지 않았으면 빈 값)
-        inherited = {row.alias: row.space_id for row in runs.store.inherited(forked.run_id)}
+        # 상속은 fork 응답에만 싣는다 — 이어받은 space 의 참조 (요청하지 않았으면 빈 값)
+        inherited = [row.space_id for row in runs.store.inherited(forked.run_id)]
         return {**view_of(forked).model_dump(), "inherited_memory": inherited}
 
 

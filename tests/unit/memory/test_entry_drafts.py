@@ -64,7 +64,7 @@ def stack():
     async def post(agent: str, entry: dict) -> httpx.Response:
         return await http.post(
             "/v1/append",
-            json={"space": "longterm", "entry": entry},
+            json={"space": "local::longterm", "entry": entry},
             headers={"authorization": f"Bearer {secrets[agent]}"},
         )
 
@@ -182,7 +182,7 @@ async def test_a_client_cannot_name_another_agent_as_the_source(stack):
 
     with pytest.raises(AaestroError) as exc_info:
         await client("researcher").append(
-            "longterm", kind=MemoryKind.FACT, content="c", source={"agent": "librarian"}
+            "local::longterm", kind=MemoryKind.FACT, content="c", source={"agent": "librarian"}
         )
 
     assert exc_info.value.code == ErrorCode.VAL_002
@@ -240,12 +240,14 @@ def test_well_formed_identifiers_pass(value):
 async def test_a_correction_uses_the_id_the_service_returned(stack):
     _post, client, _service = stack
     researcher = client("researcher")
-    original = await researcher.append("longterm", kind=MemoryKind.FACT, content="포트는 8000")
+    original = await researcher.append(
+        "local::longterm", kind=MemoryKind.FACT, content="포트는 8000"
+    )
 
     correction = await researcher.append(
-        "longterm", kind=MemoryKind.FACT, content="포트는 8080", supersedes=original.entry_id
+        "local::longterm", kind=MemoryKind.FACT, content="포트는 8080", supersedes=original.entry_id
     )
-    latest = await researcher.latest("longterm", original.entry_id)
+    latest = await researcher.latest("local::longterm", original.entry_id)
 
     assert correction.supersedes == original.entry_id
     assert latest is not None
@@ -276,8 +278,8 @@ async def test_both_clients_store_the_same_entry_for_the_same_arguments(stack):
     _post, client, service = stack
     local = MemoryService(store=SqliteMemoryStore(), clock=lambda: NOW)
     try:
-        over_http = await client("planner").append("longterm", **ARGS)
-        in_process = await adapter(local, PLANNER).append("longterm", **ARGS)
+        over_http = await client("planner").append("local::longterm", **ARGS)
+        in_process = await adapter(local, PLANNER).append("local::longterm", **ARGS)
     finally:
         local.store.close()
 
@@ -312,9 +314,9 @@ async def test_both_clients_refuse_the_same_arguments_the_same_way(bad):
     args = {"kind": MemoryKind.FACT, "content": "c", **bad}
     try:
         with pytest.raises(AaestroError) as from_http:
-            await over_http.append("longterm", **args)
+            await over_http.append("local::longterm", **args)
         with pytest.raises(AaestroError) as from_adapter:
-            await adapter(local).append("longterm", **args)
+            await adapter(local).append("local::longterm", **args)
     finally:
         local.store.close()
         await http.aclose()
@@ -480,7 +482,7 @@ async def test_tags_round_trip_through_the_store(stack):
     tags = ["mcp", "사이드카", "x" * MAX_TAG_CHARS, *(f"t{i}" for i in range(MAX_TAGS - 3))]
 
     stored = await client("researcher").append(
-        "longterm", kind=MemoryKind.FACT, content="c", tags=tags
+        "local::longterm", kind=MemoryKind.FACT, content="c", tags=tags
     )
 
     assert stored.tags == tuple(tags)
@@ -524,19 +526,21 @@ def test_created_at_never_goes_back_and_latest_follows_the_later_correction():
     ticks = iter([NOW, NOW - timedelta(hours=1), NOW - timedelta(hours=2)])
     service = MemoryService(store=SqliteMemoryStore(), clock=lambda: next(ticks))
     try:
-        v1 = service.append(RESEARCHER, "longterm", MemoryDraft(kind=MemoryKind.FACT, content="v1"))
+        v1 = service.append(
+            RESEARCHER, "local::longterm", MemoryDraft(kind=MemoryKind.FACT, content="v1")
+        )
         v2 = service.append(
             RESEARCHER,
-            "longterm",
+            "local::longterm",
             MemoryDraft(kind=MemoryKind.FACT, content="v2", supersedes=v1.entry_id),
         )
         v3 = service.append(
             RESEARCHER,
-            "longterm",
+            "local::longterm",
             MemoryDraft(kind=MemoryKind.FACT, content="v3", supersedes=v2.entry_id),
         )
 
-        latest = service.latest(RESEARCHER, "longterm", v1.entry_id)
+        latest = service.latest(RESEARCHER, "local::longterm", v1.entry_id)
     finally:
         service.store.close()
 
@@ -550,7 +554,7 @@ def test_a_non_utc_clock_is_normalised_to_utc():
     service = MemoryService(store=SqliteMemoryStore(), clock=lambda: NOW.astimezone(seoul))
     try:
         stored = service.append(
-            RESEARCHER, "longterm", MemoryDraft(kind=MemoryKind.FACT, content="c")
+            RESEARCHER, "local::longterm", MemoryDraft(kind=MemoryKind.FACT, content="c")
         )
     finally:
         service.store.close()
@@ -563,7 +567,9 @@ def test_a_naive_clock_is_a_typed_failure_with_an_audit_line():
     service = MemoryService(store=SqliteMemoryStore(), clock=lambda: NOW.replace(tzinfo=None))
     try:
         with pytest.raises(AaestroError) as exc_info:
-            service.append(RESEARCHER, "longterm", MemoryDraft(kind=MemoryKind.FACT, content="c"))
+            service.append(
+                RESEARCHER, "local::longterm", MemoryDraft(kind=MemoryKind.FACT, content="c")
+            )
         stored = service.store.list_space("local:researcher:longterm")
     finally:
         service.store.close()
@@ -581,7 +587,7 @@ async def test_the_adapter_audits_a_malformed_draft_as_failed():
     try:
         with pytest.raises(AaestroError):
             await adapter(service).append(
-                "longterm", kind=MemoryKind.FACT, content="c", entry_id="x"
+                "local::longterm", kind=MemoryKind.FACT, content="c", entry_id="x"
             )
     finally:
         service.store.close()
@@ -590,7 +596,7 @@ async def test_the_adapter_audits_a_malformed_draft_as_failed():
     assert (record["op"], record["status"], record["memory_space"], record["agent"]) == (
         "append",
         "failed",
-        "longterm",
+        "local::longterm",
         "researcher",
     )
 
@@ -602,10 +608,10 @@ def test_inherited_spaces_resolve_to_the_source_space_read_only():
         group=None,
         run_spaces=[("scratch", "fork-1")],
         run_id="fork-1",
-        inherited_spaces={"origin.scratch": ("src", "scratch")},
+        inherited_spaces=[("src", "scratch")],
     )
 
-    inherited = token.resolve("origin.scratch")
+    inherited = token.resolve("run:src:scratch")
     assert inherited is not None and inherited.space_id == "run:src:scratch"
     assert not inherited.may_write("a")
     assert token.run_id == "fork-1"

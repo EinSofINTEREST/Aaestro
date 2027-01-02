@@ -53,7 +53,7 @@ took. CI installs the browser natively and falls back to the image if that fails
 | orchestrator | config → StateGraph build, routing, state merge, mission & service mode rules |
 | protocols | error mapping to `AaestroError`, A2A allowlist, tool namespacing |
 | modules | ref parsing, schema snapshots (skillsets), render goldens (promptsets) |
-| memory | space ACL, alias resolution (local > group > global), hybrid search merge, recall budget |
+| memory | space ACL, space references (`<scope>:<owner>:<alias>`, no fall-through between scopes), hybrid search merge, recall budget |
 | agentd | tool loop bounds, cancellation cleanup, direct-task handling |
 | runtime | container lifecycle, quota rejection (`RT_006`), drain semantics |
 

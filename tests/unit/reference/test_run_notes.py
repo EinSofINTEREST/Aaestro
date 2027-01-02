@@ -54,7 +54,11 @@ def test_tool_schema_snapshot(remember):
             "type": "object",
             "properties": {
                 "note": {"type": "string", "description": "기록할 메모"},
-                "space": {"type": "string", "description": "run space 별칭", "default": "scratch"},
+                "space": {
+                    "type": "string",
+                    "description": "run space 참조",
+                    "default": "run::scratch",
+                },
             },
             "required": ["note"],
         },
@@ -67,7 +71,7 @@ async def test_remember_appends_the_note_and_returns_the_entry_id(remember):
     result = await remember.fn(context(memory), note="glacier")
 
     assert result == "entry-1"
-    assert memory.calls == [("scratch", {"kind": "observation", "content": "glacier"})]
+    assert memory.calls == [("run::scratch", {"kind": "observation", "content": "glacier"})]
 
 
 async def test_remember_without_memory_access_raises(remember):

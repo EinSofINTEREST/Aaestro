@@ -109,7 +109,7 @@ class TaskSignals(BaseModel):         # frozen, 모르는 키 거절 — core/ag
    - invoke 간 in-memory 상태 유지 금지 — 모든 지속 데이터는 graph state 로 반환
    - 지속 기억이 필요하면 `AgentContext.memory` 로 선언된 space 에 저장
      ([09-memory-context.md](09-memory-context.md)) — 프로세스 메모리/로컬 파일 금지.
-     이 객체는 run 을 모르므로 태스크마다 `TaskMemory(ctx.memory, task.memory_run_id)` 로 묶어 쓴다 —
+     이 객체는 run 을 모르므로 태스크마다 `TaskMemory(ctx.memory, task.memory_run_id)` 로 묶어 쓰고 space 는 참조 (`local::longterm`, 09 Space References) 로 부른다 —
      A2A 로 받은 태스크 (`task.caller` 있음) 는 레지스트리가 호출자의 run 참여를 확인했을 때만 (`caller_in_run`) run 이 실리고, 아니면 peer 가 고른 run 을 읽기 · 쓰기에 싣지 않는다 (#695 · #765)
    - 캐시는 허용하되 correctness 에 영향을 주지 않아야 함 (컨테이너 재시작 시 소실 전제)
 

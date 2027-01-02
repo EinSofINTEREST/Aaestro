@@ -252,7 +252,8 @@ local   ─ 개별 에이전트                (agents/<name>/manifest.yaml)
    그래프 `connections` 선언만 ([03-protocol-integration.md](03-protocol-integration.md)).
    그래프는 서로 다른 그룹의 에이전트를 자유롭게 배선한다 (cross-group wiring 허용)
 4. **해석 순서**: 동일 키/이름의 리소스는 **local > group > global** —
-   가까운 스코프가 우선 (shadowing 허용)
+   가까운 스코프가 우선 (shadowing 허용). memory space 는 예외다: 부를 때 스코프를 적으므로 (`local::<별칭>`)
+   같은 별칭이 서로 가리지 않는다 (09 Space References)
 
 ### Scoped Resources
 
@@ -360,7 +361,7 @@ A2A 에서 피호출자는 통제받는 쪽이 아니라 **보호받는 쪽**이
 
 | 자원 종류 | 대상 | 모드 | 강제 지점 |
 |---|---|---|---|
-| `memory` | space (별칭이 해석된 space id. run scope 는 `run:<run_id>:<alias>` — run 기록으로 판정, fork 가 이어받은 원본 run space 는 상속 표로 `ro` 만, 09 Access Enforcement) | `ro` / `rw` | Memory Service |
+| `memory` | space (참조가 해석된 space id. run scope 는 `run:<run_id>:<alias>` — run 기록으로 판정, fork 가 이어받은 원본 run space 는 상속 표로 `ro` 만, 09 Access Enforcement) | `ro` / `rw` | Memory Service |
 | `egress` | 목적지 `host[:port]` — URL 로 선언된 목적지 (외부 MCP) 는 실제로 해석 · 연결하는 ASCII 이름이다 (`https://ｅvil.example` → `evil.example`, `한글.example` → `xn--bj0bj06e.example`, #1249). 회수 · 부여 · 물어보기의 대상도 기록할 때 같은 이름이 되고 `:443` 과 빈 포트 (`host:`) 를 뗀다 (#1301). 해석기가 주소로 읽는 호스트는 선언 · 규칙 · CONNECT 모두 표준형이다 (`1572395042` · `0x5db8d822` → `93.184.216.34`, `2001:db8:0:0::1` → `2001:db8::1`, `::ffff:93.184.216.34` → `93.184.216.34`). 포트가 붙은 IPv6 대상은 `[주소]:포트` 다 (443 은 대괄호 없는 주소). 표시된 대상을 그대로 규칙에 적으면 같은 대상이다. `host[:port]` 로 읽히지 않는 회수 · 부여 · 물어보기 대상 (`evil.example::`, `evil.example:https`) 은 기록하지 않고 `VAL_002` 로 거절한다 (#1312) | — | Egress Proxy |
 | `mcp_tool` | `server/tool` (원격 MCP 만) | — | Egress Proxy (base URL 종단) |
 | `model` | 모델 provider 이름 (`anthropic`, `openai-compat`) — 선언은 manifest `spec.model` (primary · fallback) 뿐, `runtime.egress` 와 확장 상한은 열지 못한다 (#399) | — | Egress Proxy (base URL 종단, 운영자 키 주입) |
@@ -416,7 +417,7 @@ A2A 에서 피호출자는 통제받는 쪽이 아니라 **보호받는 쪽**이
    싣지 않는다) — 배포 검증은 강제하지 않는다. 업그레이드는 control plane (레지스트리) 먼저다
    fork 의 `inherit_run_memory` (#365) 는 이 선택자에 원본 run 의 space 를 더하지 않는다 — run 저장소의 상속 표가
    fork run 의 노드에게 원본 space id 를 **읽기 전용** 으로 열 뿐이고, 판정은 그 표의 행만 읽는다 (09 Access
-   Enforcement 9). 원본 space 를 보는 창이지 사본이 아니다
+   Enforcement 9). 부르는 참조도 그 space id 다 (`run:<원본 run id>:<별칭>`). 원본 space 를 보는 창이지 사본이 아니다
 
 **웹 UI 로그인 세션의 역할** (#1101 · #1104): 계정 파일 (`orchestrator.login_users_file`) 의 계정은 `operator` 세션 —
 control plane 토큰과 같은 권한이다. 계정 저장소 (`orchestrator.account_store`, 초대 코드 가입) 의 계정은 `user` 세션이고

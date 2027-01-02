@@ -1279,7 +1279,7 @@ drop` 이 아니면 남는다. **입력 판별** 은 도구 결과 (skillset · 
 묻는다 — 질문을 기억마다 복제해 끝에 ` (memory i)` 를 붙이고, state 는 `{"text": {"1": …, "2": …}}` 이다.
 이 묶은 state 는 묶음 라벨 세트로 따로 보정하고 구간은 쓰임별 (`use_bands.memory_screen`) 로 선언한다. 이 판별의
 메트릭 `use` · 로그 `decision_use` 는 `memory_screen` 이다. manifest 의 `input_screen` 선언 하나가 이것과 도구 결과
-판별 (`input_screen`) 을 함께 켠다 — 같은 질문에 구간만 쓰임별이다. `act` 면 그 기억의 출처 줄 날짜 뒤에 표시가 붙고 (`[memory:longterm 2026-08-01]
+판별 (`input_screen`) 을 함께 켠다 — 같은 질문에 구간만 쓰임별이다. `act` 면 그 기억의 출처 줄 날짜 뒤에 표시가 붙고 (`[memory:local::longterm 2026-08-01]
 [untrusted: instructions detected] …`, 무력화된 본문 밖) 표시된 기억마다 WARN 하나가 본문 없이 `entry_id` ·
 `memory_space` · `index` 를 싣는다. 표시는 그 기억의 토큰 예산 비용에 들고, 예산이 결국 버리는 기억도 판별 ·
 WARN 대상이다. provider 의 `max_questions` 를 넘는 기억은 묻지 않고 표시 없이 지난다. 판별은 결과의

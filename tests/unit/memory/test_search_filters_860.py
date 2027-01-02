@@ -16,13 +16,13 @@ async def _seed(served):  # noqa: F811
     access, _service, _token, _space, indexer, _tokens = served
     items = {
         "fact_mcp": await access.append(
-            "longterm", kind=MemoryKind.FACT, content="sidecar note one", tags=["mcp", "a"]
+            "local::longterm", kind=MemoryKind.FACT, content="sidecar note one", tags=["mcp", "a"]
         ),
         "obs_mcp": await access.append(
-            "longterm", kind=MemoryKind.OBSERVATION, content="sidecar note two", tags=["mcp"]
+            "local::longterm", kind=MemoryKind.OBSERVATION, content="sidecar note two", tags=["mcp"]
         ),
         "fact_other": await access.append(
-            "longterm", kind=MemoryKind.FACT, content="sidecar note three", tags=["other"]
+            "local::longterm", kind=MemoryKind.FACT, content="sidecar note three", tags=["other"]
         ),
     }
     indexer.drain()
@@ -58,8 +58,12 @@ async def test_filter_applies_before_k_selection(served):  # noqa: F811
     """k=1 이어도 필터에 맞는 항목이 (점수가 더 높은 다른 항목에 밀려) 사라지지 않는다."""
     access, _service, *_rest, indexer, _tokens = served
     for _ in range(3):
-        await access.append("longterm", kind=MemoryKind.FACT, content="sidecar note", tags=["x"])
-    target = await access.append("longterm", kind=MemoryKind.SUMMARY, content="sidecar", tags=["y"])
+        await access.append(
+            "local::longterm", kind=MemoryKind.FACT, content="sidecar note", tags=["x"]
+        )
+    target = await access.append(
+        "local::longterm", kind=MemoryKind.SUMMARY, content="sidecar", tags=["y"]
+    )
     indexer.drain()
     only_summary = MemoryFilter(kinds=[MemoryKind.SUMMARY])
     found = await access.search("sidecar note", k=1, filters=only_summary)

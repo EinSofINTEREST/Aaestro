@@ -10,12 +10,12 @@ from aaestro.core.skill import SkillContext, skill
 
 
 @skill
-async def remember(ctx: SkillContext, note: str, space: str = "scratch") -> str:
+async def remember(ctx: SkillContext, note: str, space: str = "run::scratch") -> str:
     """이 run 의 run space 에 메모 하나를 기록합니다.
 
     Args:
         note: 기록할 메모
-        space: run space 별칭
+        space: run space 참조
     """
     if ctx.memory is None:
         # 조용히 건너뛰면 모델이 기록됐다고 오해한다

@@ -719,12 +719,16 @@ class MemoryAccess(Protocol):
     async def search(self, query: str, **kwargs: Any) -> list[Any]:
         """하이브리드 검색 — 접근 가능한 space 로 한정된다.
 
-        ``kwargs`` 의 ``run_id`` 는 검색하는 태스크의 run 이다 — 그 run 의 space 를 고른다 (#610).
+        ``kwargs`` 의 ``spaces`` 는 space 참조 (``local::longterm``) 의 목록이고, ``run_id`` 는
+        검색하는 태스크의 run 이다 — 그 run 의 space 를 고른다 (#610).
         """
         ...
 
     async def append(self, space: str, **kwargs: Any) -> Any:
         """항목 추가 — rw 권한이 있는 space 만 허용된다.
+
+        ``space`` 는 참조 ``<스코프>:<소유자>:<별칭>`` 이다 — 자기 것은 소유자를 비운다
+        (``run::scratch``).
 
         ``kwargs`` 는 내용만 싣는다 (``kind`` · ``content`` · ``tags`` · ``importance`` ·
         ``supersedes`` · ``source`` 의 run · task · node). id 와 출처의 신원은 서비스가 발급하고,

@@ -578,8 +578,8 @@ _MEMORY_ALIAS_PATTERN = re.compile(MEMORY_ALIAS_CHARS)
 class MemorySpaceRef(BaseModel):
     """A memory space attachment.
 
-    Memory space 부착 선언. ``as`` 별칭은 에이전트 관점의 논리 이름이며,
-    충돌 시 해석 순서는 local > group > global 이다.
+    Memory space 부착 선언. ``as`` 별칭은 선언의 논리 이름이며, 코드와 모델은
+    스코프를 붙인 참조 (``local::<별칭>``) 로 부른다.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid", populate_by_name=True)

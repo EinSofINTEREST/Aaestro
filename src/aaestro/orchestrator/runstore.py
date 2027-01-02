@@ -58,16 +58,19 @@ CREATE TABLE IF NOT EXISTS runs (
 """
 
 _INHERITED_SCHEMA = """
-CREATE TABLE IF NOT EXISTS inherited_spaces (
+CREATE TABLE IF NOT EXISTS inherited_run_spaces (
     run_id       TEXT NOT NULL,
-    alias        TEXT NOT NULL,
     origin_run   TEXT NOT NULL,
     origin_alias TEXT NOT NULL,
     space_id     TEXT NOT NULL,
-    PRIMARY KEY (run_id, alias)
+    PRIMARY KEY (run_id, space_id)
 )
 """
-"""fork 가 이어받은 run space (#365) — 행은 fork 기록과 한 트랜잭션에서만 생기고 바뀌지 않는다."""
+"""fork 가 이어받은 run space (#365) — 행은 fork 기록과 한 트랜잭션에서만 생기고 바뀌지 않는다.
+
+노출 별칭 열이 있던 ``inherited_spaces`` 와 모양이 달라 이름이 다르다 — 옛 저장소 파일에서도 fork 가
+기록된다 (#1324).
+"""
 
 _DECISIONS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS run_decisions (
@@ -99,7 +102,7 @@ _ADDED_DECISION_COLUMNS: dict[str, tuple[str, Any]] = {
 """결정 이력 표에 더해진 컬럼 — `_ADDED_COLUMNS` 와 같은 규칙."""
 
 _INHERITED_INDEX = (
-    "CREATE INDEX IF NOT EXISTS inherited_spaces_by_space ON inherited_spaces (space_id)"
+    "CREATE INDEX IF NOT EXISTS inherited_run_spaces_by_space ON inherited_run_spaces (space_id)"
 )
 
 _ADDED_COLUMNS: dict[str, tuple[str, Any]] = {
@@ -377,12 +380,11 @@ class InheritedSpace:
 
     run_id: str
     """이어받은 run (fork)."""
-    alias: str
-    """fork 의 노드가 부르는 별칭 — ``origin.<원본 별칭>``."""
     origin_run: str
     origin_alias: str
     space_id: str
-    """원본 space id — ``run:<origin_run>:<origin_alias>``. 판정 대상이 이것이다."""
+    """원본 space id — ``run:<origin_run>:<origin_alias>``. 판정 대상이고, fork 의 노드가
+    부르는 참조와 같다."""
 
 
 LIVE_STATUSES = frozenset({"running", "draining"})
@@ -881,7 +883,7 @@ class SqliteRunStore:
                 )
                 self._conn.row_factory = sqlite3.Row
                 # 옛 DB 에는 상속 · 결정 표가 없다 — 읽기 전용은 만들지 못하므로 빈 값으로 읽는다
-                self._has_inherited = self._has_table("inherited_spaces")
+                self._has_inherited = self._has_table("inherited_run_spaces")
                 self._has_decisions = self._has_table("run_decisions")
                 return
             self._conn = sqlite3.connect(
@@ -999,9 +1001,9 @@ class SqliteRunStore:
                     created = cursor.rowcount > 0
                     if created:
                         self._conn.executemany(
-                            "INSERT INTO inherited_spaces VALUES (?, ?, ?, ?, ?)",
+                            "INSERT INTO inherited_run_spaces VALUES (?, ?, ?, ?)",
                             [
-                                (r.run_id, r.alias, r.origin_run, r.origin_alias, r.space_id)
+                                (r.run_id, r.origin_run, r.origin_alias, r.space_id)
                                 for r in inherited
                             ],
                         )
@@ -1023,7 +1025,6 @@ class SqliteRunStore:
             return tuple(
                 InheritedSpace(
                     run_id=_expect(row["run_id"], str),
-                    alias=_expect(row["alias"], str),
                     origin_run=_expect(row["origin_run"], str),
                     origin_alias=_expect(row["origin_alias"], str),
                     space_id=_expect(row["space_id"], str),
@@ -1049,7 +1050,7 @@ class SqliteRunStore:
         try:
             with self._lock:
                 return self._conn.execute(
-                    f"SELECT * FROM inherited_spaces WHERE {where} ORDER BY alias",  # noqa: S608 — 상수
+                    f"SELECT * FROM inherited_run_spaces WHERE {where} ORDER BY space_id",  # noqa: S608 — 상수
                     (value,),
                 ).fetchall()
         except sqlite3.Error as err:

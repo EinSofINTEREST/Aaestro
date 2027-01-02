@@ -391,7 +391,7 @@ async def test_run_participation_cache_is_bounded(monkeypatch):
     client = AccessClient(base_url="http://cp", enforcer_token="t", component="memory")
 
     async def answer(path: str, body: dict) -> dict:
-        return {"node": False, "spaces": {}, "version": 1}
+        return {"node": False, "spaces": {}, "inherited": [], "version": 1}
 
     monkeypatch.setattr(client, "_post", answer)
     for i in range(50):
@@ -413,13 +413,13 @@ def _answering(monkeypatch, body: dict) -> AccessClient:
 
 
 async def test_run_participation_returns_the_inherited_spaces(monkeypatch):
-    """fork 가 이어받은 run space 를 별칭 → (원본 run, 원본 별칭) 으로 돌려준다 (#365)."""
+    """fork 가 이어받은 run space 를 ``(원본 run, 별칭)`` 으로 돌려준다 (#365)."""
     client = _answering(
         monkeypatch,
         {
             "node": True,
             "spaces": {"scratch": "memorysets/run-scratch@0.2.0"},
-            "inherited": {"origin.scratch": {"run_id": "src", "alias": "scratch"}},
+            "inherited": [{"run_id": "src", "alias": "scratch"}],
             "version": 1,
         },
     )
@@ -428,26 +428,18 @@ async def test_run_participation_returns_the_inherited_spaces(monkeypatch):
 
     assert (node, source) == (True, DecisionSource.FRESH)
     assert spaces == {"scratch": "memorysets/run-scratch@0.2.0"}
-    assert inherited == {"origin.scratch": ("src", "scratch")}
+    assert inherited == (("src", "scratch"),)
     # 캐시 적중도 같은 모양이다
     assert (await client.run_participation("cred", "fork-1"))[2] == inherited
-
-
-async def test_an_old_registry_answer_without_inherited_inherits_nothing(monkeypatch):
-    client = _answering(monkeypatch, {"node": True, "spaces": {}, "version": 1})
-
-    node, _, inherited, _ = await client.run_participation("cred", "fork-1")
-
-    assert node and inherited == {}
 
 
 @pytest.mark.parametrize(
     "inherited",
     [
-        [],
-        {"origin.a": "src"},
-        {"origin.a": {"run_id": "src"}},
-        {"origin.a": {"run_id": 1, "alias": "a"}},
+        {},
+        ["src"],
+        [{"run_id": "src"}],
+        [{"run_id": 1, "alias": "a"}],
     ],
 )
 async def test_a_malformed_inherited_answer_is_undecidable(monkeypatch, inherited):
@@ -457,7 +449,7 @@ async def test_a_malformed_inherited_answer_is_undecidable(monkeypatch, inherite
 
     node, spaces, found, source = await client.run_participation("cred", "fork-1")
 
-    assert (node, spaces, found, source) == (False, {}, {}, DecisionSource.UNREACHABLE)
+    assert (node, spaces, found, source) == (False, {}, (), DecisionSource.UNREACHABLE)
 
 
 async def test_decision_and_identity_caches_are_bounded(monkeypatch):
@@ -493,7 +485,7 @@ def _registry(monkeypatch, client, *, down: list[bool]):
         if path.endswith("identities"):
             return {"agent": agent, "version": 1}
         if path.endswith("runs"):
-            return {"node": known, "spaces": {}, "version": 1}
+            return {"node": known, "spaces": {}, "inherited": [], "version": 1}
         return {
             "agent": agent,
             "decision": "allow" if known else "deny",

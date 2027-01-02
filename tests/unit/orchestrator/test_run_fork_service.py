@@ -452,7 +452,7 @@ async def test_a_service_fork_inheriting_run_memory_records_its_rows():
     await run_until(runs, runtime, nodes=1)
 
     [row] = runs.store.inherited("fork-1")
-    assert (row.alias, row.space_id) == ("origin.scratch", "run:src:scratch")
+    assert row.space_id == "run:src:scratch"
     assert runs.store.get("fork-1").mode == "service"
 
 

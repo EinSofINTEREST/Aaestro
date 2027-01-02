@@ -90,9 +90,6 @@ class InheritedRunSpace(Protocol):
     """One run space a forked run reads — ``orchestrator.runstore.InheritedSpace`` 의 모양."""
 
     @property
-    def alias(self) -> str: ...
-
-    @property
     def origin_run(self) -> str: ...
 
     @property

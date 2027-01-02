@@ -108,7 +108,7 @@ from aaestro.decision.uses import (
     recall_task_text,
     screen_memories,
 )
-from aaestro.memory.tool import MEMORY_SEARCH_TOOL
+from aaestro.memory.tool import MEMORY_SEARCH_TOOL, memory_search_spec
 from aaestro.modules.boundary import (
     DELIVERY_NOTICE,
     PEER_DELIVERY_NOTICE,
@@ -159,6 +159,9 @@ REMEMBERED_RESULTS: Final = 1024
 재시도 창(05 NETWORK_RETRY: 최대 30s × 3)에 드는 태스크 수보다 넉넉하면 된다.
 """
 
+
+MEMORY_SPACES_TIMEOUT_S: Final = 5.0
+"""space 참조 목록을 기다리는 상한 — 도구 설명의 편의라 태스크를 오래 붙잡지 않는다."""
 
 GATE_BLOCK_LIMIT: Final = 2
 """한 태스크에서 같은 도구가 이만큼 막히면 이후 호출은 판정 없이 막는다 (02 Decision Hooks 3)."""
@@ -331,7 +334,7 @@ class ExecutorConfig:
 class ExecutorServices:
     """Optional collaborators — 미주입은 곧 "그 기능 없음" 이다.
 
-    다섯 모두 같은 성질을 갖는다: 없으면 해당 기능이 조용히 꺼지고, 루프는
+    모두 같은 성질을 갖는다: 없으면 해당 기능이 조용히 꺼지고, 루프는
     그대로 돈다. 예컨대 `artifacts` 가 없으면 skill 이 `ctx.artifacts is None`
     을 받고, `telemetry` 가 없으면 집계가 무동작이다.
 
@@ -341,6 +344,8 @@ class ExecutorServices:
 
     telemetry: ExecutorTelemetry | None = None
     recall: TaskRecall | None = None
+    memory_spaces: Callable[[TaskRequest], Awaitable[Sequence[str]]] | None = None
+    """태스크가 부를 수 있는 space 참조 — ``memory_search`` 설명에 싣는다 (#1324)."""
     artifacts: ArtifactStore | None = None
     output_keys: Callable[[TaskRequest], Sequence[str]] | None = None
     """태스크마다 다르다 — 같은 에이전트가 노드마다 다른 템플릿을 쓰고,
@@ -1721,6 +1726,30 @@ class Executor:
             details={"cause": type(err).__name__},
         )
 
+    async def _naming_spaces(self, task: TaskRequest, binding: ModuleBinding) -> ModuleBinding:
+        """``memory_search`` 설명에 이 태스크의 space 참조를 실은 묶음 — 얻지 못하면 받은 그대로다.
+
+        목록은 편의다: 없어도 전체를 검색할 수 있으므로 실패 · 지연이 태스크를 막지 않는다.
+        """
+        names = [getattr(schema, "name", None) for schema in binding.tool_schemas]
+        if self._services.memory_spaces is None or MEMORY_SEARCH_TOOL not in names:
+            return binding
+        try:
+            async with asyncio.timeout(MEMORY_SPACES_TIMEOUT_S):
+                described = memory_search_spec(await self._services.memory_spaces(task))
+        except Exception as err:  # noqa: BLE001 — 설명의 편의다. 취소는 잡히지 않는다
+            log.warning(
+                "memory spaces could not be listed, tool description left generic",
+                agent=self._agent,
+                task_id=task.task_id,
+                exception_type=type(err).__name__,
+                **({"error_code": err.code} if isinstance(err, AaestroError) else {}),
+            )
+            return binding
+        schemas = list(binding.tool_schemas)
+        schemas[names.index(MEMORY_SEARCH_TOOL)] = described
+        return replace(binding, tool_schemas=tuple(schemas))
+
     def _recall_skipped(
         self, task: TaskRequest, binding: ModuleBinding, err: Exception
     ) -> tuple[str, ...]:
@@ -1931,8 +1960,7 @@ class Executor:
             AaestroError: When a turn fails or the turn ceiling is reached.
         """
         # 이 태스크가 끝까지 쓸 모듈 묶음과 모델 체인 — 리로드가 도중에 갈아 끼워도 섞이지 않는다
-        bound = self._binding
-        binding = _delivery_tools(bound, task)
+        bound = binding = self._binding
         advertised = False
         chain = self._chain_for(task)
         max_turns = self._max_turns(task)
@@ -1944,6 +1972,8 @@ class Executor:
 
         try:
             # 회상 대기 중의 취소도 같은 분기에서 정리한다 — 취소 정리는 이 try 한 곳이다
+            bound = await self._naming_spaces(task, bound)
+            binding = _delivery_tools(bound, task)
             opening = await self._opening(task, binding)
             messages: list[Message] = [opening]
             budget = ConversationBudget(

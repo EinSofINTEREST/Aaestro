@@ -119,7 +119,7 @@ async def test_oversize_body_without_credential_is_401_and_unread(served, method
 async def test_a_body_under_the_cap_still_works(served):
     response = await served.client.post(
         "/v1/search",
-        json={"query": "q", "spaces": ["longterm"], "k": 1},
+        json={"query": "q", "spaces": ["local::longterm"], "k": 1},
         headers=_headers(served, "/v1/search"),
     )
 

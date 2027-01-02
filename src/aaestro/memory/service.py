@@ -7,6 +7,7 @@ group.yaml=group, global.yaml=global. 저장소 자격증명은 이 서비스만
 
 from __future__ import annotations
 
+import re
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -16,7 +17,8 @@ import structlog
 
 from aaestro.access.client import DecisionSource
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
-from aaestro.core.manifest import MemoryMode
+from aaestro.core.identifiers import target_is_valid
+from aaestro.core.manifest import MEMORY_ALIAS_CHARS, MemoryMode
 from aaestro.memory.index import index_error
 from aaestro.memory.store import TombstoneOp
 from aaestro.memory.telemetry import UNDECLARED_SPACE_LABEL, space_label
@@ -26,21 +28,39 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
 
     from aaestro.memory.entry import MemoryDraft, MemoryEntry
+    from aaestro.memory.recall import ScoredEntry
     from aaestro.memory.store import MemoryStore
     from aaestro.modules.memoryset import MemoryKind
     from aaestro.observability.metrics import Metrics
 
-SCOPE_PRECEDENCE = (
-    MemoryScope.LOCAL,
-    MemoryScope.RUN,
-    MemoryScope.GROUP,
-    MemoryScope.GLOBAL,
+_SPACE_REF = re.compile(
+    rf"(?P<scope>local|run|group|global):(?P<owner>.*):(?P<alias>{MEMORY_ALIAS_CHARS})"
 )
-"""별칭 해석 순서 — 가까운 스코프가 이긴다 (09 Attachment 3).
 
-``run`` 은 local 다음이다: 해당 run 에 한정된 기억이 그룹/전역 공용 지식보다
-이 태스크에 가깝다. 모든 스코프가 여기 있어야 한다 — 빠진 스코프의 별칭은
-해석 단계에서 터진다."""
+
+def parse_space_ref(ref: str) -> tuple[MemoryScope, str]:
+    """Check a space reference — ``<scope>:<owner>:<alias>``, the owner left empty for one's own.
+
+    space 를 부르는 유일한 형식이고, 검증도 이 함수 하나다 (09 Space References). 소유자는 신원이
+    정하므로 비운다 — run 스코프만 이어받은 run 의 id 를 적는다 (run id 는 ``:`` 를 품을 수 있어
+    별칭이 마지막 조각이다). 어느 space 에 닿는지는 ``AccessToken`` 이 정한다.
+
+    Returns:
+        The scope and the alias.
+
+    Raises:
+        AaestroError: VALIDATION/``VAL_002`` for anything else — 받은 값은 싣지 않는다.
+    """
+    matched = _SPACE_REF.fullmatch(ref) if target_is_valid(ref) else None
+    if matched is None or (matched["owner"] and matched["scope"] != MemoryScope.RUN):
+        raise AaestroError(
+            category=ErrorCategory.VALIDATION,
+            code=ErrorCode.VAL_002,
+            message="space reference must be <scope>::<alias> or run:<run id>:<alias>",
+            details={"field": "space"},
+        )
+    return MemoryScope(matched["scope"]), matched["alias"]
+
 
 TOKEN_DECISION_SOURCE: Final = "token"  # noqa: S105 — 판정 출처의 이름이지 값이 아니다
 """판정 출처 — 레지스트리에 묻지 않고, 기동 시 발급한 토큰의 선언으로 정한 접근이다.
@@ -91,7 +111,7 @@ def access_undecided(*, agent: str | None = None, **details: str) -> AaestroErro
     )
 
 
-def _run_of(token: AccessToken, claimed: str | None, alias: str) -> str | None:
+def _run_of(token: AccessToken, claimed: str | None, ref: str) -> str | None:
     """기억의 ``source.run_id`` — 토큰이 아는 run 이다. 호출자가 실은 값은 그것과 같을 때만 받는다.
 
     run 을 모르는 토큰 (direct 태스크) 은 run 을 실을 수 없다. 거절은 다른 run 과 없는 run 을
@@ -105,13 +125,13 @@ def _run_of(token: AccessToken, claimed: str | None, alias: str) -> str | None:
         return token.run_id
     if token.run_undecided:
         # 주장이 맞는지 모른다 — 장애를 호출자의 잘못 (비재시도) 으로 답하지 않는다
-        raise access_undecided(agent=token.agent, memory_space=alias)
+        raise access_undecided(agent=token.agent, memory_space=ref)
     raise AaestroError(
         category=ErrorCategory.VALIDATION,
         code=ErrorCode.VAL_002,
         message="source run_id must be the run this token belongs to",
         agent=token.agent,
-        details={"space": alias, "field": "source.run_id"},
+        details={"space": ref, "field": "source.run_id"},
     )
 
 
@@ -129,11 +149,6 @@ class MemorySpace:
     mode: MemoryMode = MemoryMode.RW
     writers: tuple[str, ...] = ()
     """global scope 에서 write 가 허용된 에이전트 — 미지정 시 read-only."""
-    name: str | None = None
-    """space 의 선언 이름 — 요청한 이름(``alias``)이 space id 그대로일 때만 다르다 (#279).
-
-    선언하지 않고 **부여받은** space 는 에이전트에게 별칭이 없어 space id 로 부른다. 그때
-    ``alias`` 는 요청한 문자열(``group:research:knowledge``), ``name`` 은 선언 이름이다."""
     decision_source: str = TOKEN_DECISION_SOURCE
     """이 space 에 닿아도 된다는 판정이 어디서 왔는지 — 레지스트리 입구가 판정의 출처로 채운다."""
     inherited: bool = False
@@ -141,11 +156,16 @@ class MemorySpace:
 
     @property
     def space_id(self) -> str:
-        """저장소가 쓰는 실제 식별자 — ``(scope, owner, name)`` 으로 유일하다.
+        """저장소가 쓰는 실제 식별자 — ``(scope, owner, alias)`` 로 유일하다.
 
         같은 별칭이 스코프마다 달라야 서로의 기억을 덮어쓰지 않는다.
         """
-        return f"{self.scope}:{self.owner}:{self.name or self.alias}"
+        return f"{self.scope}:{self.owner}:{self.alias}"
+
+    @property
+    def ref(self) -> str:
+        """에이전트가 부르는 참조 — 이어받은 space 만 소유자 (원본 run id) 를 적는다."""
+        return f"{self.scope}:{self.owner if self.inherited else ''}:{self.alias}"
 
     def may_write(self, agent: str) -> bool:
         """이 에이전트가 쓸 수 있는지."""
@@ -169,11 +189,11 @@ class AccessToken:
     group: str | None
     spaces: tuple[MemorySpace, ...]
     decision_source: str = TOKEN_DECISION_SOURCE
-    """space 별 판정이 없는 접근 (미선언 별칭) 의 출처.
+    """space 별 판정이 없는 접근 (미선언 참조) 의 출처.
 
     레지스트리 입구는 신원 확인의 출처를 싣는다."""
     refusals: tuple[tuple[str, str], ...] = ()
-    """레지스트리가 거부한 ``(별칭, 판정 출처)``.
+    """레지스트리가 거부한 ``(참조, 판정 출처)``.
 
     거부된 space 는 ``spaces`` 에 없으므로 감사 줄이 출처를 잃지 않게 따로 싣는다."""
     run_id: str | None = None
@@ -182,8 +202,8 @@ class AccessToken:
     기억의 출처 ``source.run_id`` 는 호출자가 아니라 이 값이 정한다 (09 Entry Rules 4). space 를
     좁혀도 (``narrow``) 그대로 남는다 — run space 가 빠진 토큰도 run 을 안다."""
     run_undecided: bool = False
-    """요청이 고른 run 의 참여를 레지스트리에 묻지 못했다 — 해석되지 않는 별칭이 그 run 의 space
-    일 수 있어 미선언이라 답하지 못한다 (#1319)."""
+    """요청이 고른 run 의 참여를 레지스트리에 묻지 못했다 — 해석되지 않는 run 참조가 그 run 의
+    space 일 수 있어 미선언이라 답하지 못한다 (#1319)."""
 
     @property
     def undecided(self) -> bool:
@@ -192,30 +212,25 @@ class AccessToken:
             source == DecisionSource.UNREACHABLE for _alias, source in self.refusals
         )
 
-    def source_of(self, alias: str) -> str:
-        """이 별칭에 대한 접근의 판정 출처 — 감사 줄에 싣는다 (09 Access Enforcement 6)."""
-        space = self.resolve(alias)
+    def source_of(self, ref: str) -> str:
+        """이 참조에 대한 접근의 판정 출처 — 감사 줄에 싣는다 (09 Access Enforcement 6)."""
+        space = self.resolve(ref)
         if space is not None:
             return space.decision_source
-        return dict(self.refusals).get(alias, self.decision_source)
+        return dict(self.refusals).get(ref, self.decision_source)
 
-    def resolve(self, alias: str) -> MemorySpace | None:
-        """Resolve an alias by scope precedence.
+    def resolve(self, ref: str) -> MemorySpace | None:
+        """Find the space a reference names — never one of another scope.
 
-        별칭을 스코프 우선순위로 해석합니다 —
-        **local > run > group > global** (``SCOPE_PRECEDENCE`` 순).
-        같은 별칭이 여러 스코프에 있으면 가까운 쪽이 이깁니다.
-
-        Args:
-            alias: The agent-facing space alias.
-
-        Returns:
-            The winning space, or None if the alias is not declared.
+        참조가 가리키는 space 를 찾습니다. 참조와 space 는 일대일이라, 없으면 다른 스코프의 같은
+        별칭으로 넘어가지 않고 None 입니다.
         """
-        candidates = [s for s in self.spaces if s.alias == alias]
-        if not candidates:
-            return None
-        return min(candidates, key=lambda s: SCOPE_PRECEDENCE.index(s.scope))
+        return next((space for space in self.spaces if space.ref == ref), None)
+
+    def named(self, found: Sequence[ScoredEntry]) -> list[ScoredEntry]:
+        """검색 결과의 출처를 space id 에서 이 에이전트가 부르는 참조로 바꾼다."""
+        refs = {space.space_id: space.ref for space in self.spaces}
+        return [replace(hit, space=refs[hit.space]) for hit in found]
 
 
 @dataclass
@@ -233,23 +248,23 @@ class MemoryService:
     _audit: list[dict[str, str]] = field(default_factory=list, init=False)
     _last_issued: datetime | None = field(default=None, init=False, repr=False)
 
-    def _authorize(self, token: AccessToken, alias: str, *, write: bool) -> MemorySpace:
+    def _authorize(self, token: AccessToken, ref: str, *, write: bool) -> MemorySpace:
         """접근을 검사하고 대상 space 를 돌려준다."""
-        space = token.resolve(alias)
-        if space is None and token.source_of(alias) == DecisionSource.UNREACHABLE:
-            raise access_undecided(agent=token.agent, memory_space=alias)
+        space = token.resolve(ref)
+        if space is None and token.source_of(ref) == DecisionSource.UNREACHABLE:
+            raise access_undecided(agent=token.agent, memory_space=ref)
         if space is None:
             # 선언되지 않은 space 는 존재조차 알려주지 않는다
             raise access_denied(
                 "memory space is not declared for this agent",
                 agent=token.agent,
-                space=alias,
+                space=ref,
             )
         if write and not space.may_write(token.agent):
             raise access_denied(
                 "memory space is not writable by this agent",
                 agent=token.agent,
-                space=alias,
+                space=ref,
                 scope=str(space.scope),
             )
         return space
@@ -257,7 +272,7 @@ class MemoryService:
     def _record(
         self,
         token: AccessToken,
-        alias: str,
+        ref: str,
         *,
         op: str,
         status: str,
@@ -266,40 +281,51 @@ class MemoryService:
     ) -> None:
         """감사 로그 — 모든 접근이 추적 가능해야 한다.
 
-        로그의 ``memory_space`` 는 에이전트가 부른 별칭이고, 메트릭의 ``space`` 는 space id 다 —
-        별칭은 에이전트 관점의 이름이라 서로 다른 space 가 한 시계열로 합쳐진다.
+        로그의 ``memory_space`` 는 에이전트가 부른 참조이고, 메트릭의 ``space`` 는 space id 다 —
+        참조는 에이전트 관점의 이름이라 서로 다른 space 가 한 시계열로 합쳐진다.
 
         ``count_metric=False`` 는 연산 카운터를 다른 곳이 이미 세는 경우 (검색은 ``Recall`` 이 센다)
-        이중 집계를 피한다. ``audit_space`` 는 감사 줄 ``memory_space`` 에 별칭 대신 쓸 고정값이다.
+        이중 집계를 피한다. ``audit_space`` 는 감사 줄 ``memory_space`` 에 참조 대신 쓸 고정값이다.
         """
         entry = {
             "agent": token.agent,
             "group": token.group or "",
-            "memory_space": alias if audit_space is None else audit_space,
+            "memory_space": ref if audit_space is None else audit_space,
             "op": op,
             "status": status,
-            "decision_source": token.source_of(alias),
+            "decision_source": token.source_of(ref),
         }
         self._audit.append(entry)
         log.info("memory access", **entry)
         if self.metrics is not None and count_metric:
-            space = token.resolve(alias)
+            space = token.resolve(ref)
             self.metrics.counter("aaestro_memory_operations_total").labels(
                 space=space_label(space.space_id) if space is not None else UNDECLARED_SPACE_LABEL,
                 op=op,
                 status=status,
             ).inc()
 
-    def _admitted(self, token: AccessToken, alias: str, *, op: str, write: bool) -> MemorySpace:
+    def _admitted(self, token: AccessToken, ref: str, *, op: str, write: bool) -> MemorySpace:
         """접근을 검사한다 — 거부도 감사 줄로 남긴다."""
+        self._well_formed(token, [ref], op=op)
         try:
-            return self._authorize(token, alias, write=write)
+            return self._authorize(token, ref, write=write)
         except AaestroError:
-            self._record(token, alias, op=op, status="denied")
+            self._record(token, ref, op=op, status="denied")
+            raise
+
+    def _well_formed(self, token: AccessToken, refs: Sequence[str], *, op: str) -> None:
+        """형식이 틀린 참조는 판정 전에 거절한다 — 감사 줄에는 받은 값 대신 고정값이 남는다."""
+        try:
+            for ref in refs:
+                if token.resolve(ref) is None:
+                    parse_space_ref(ref)
+        except AaestroError:
+            self.record_malformed(token, op=op)
             raise
 
     @contextmanager
-    def _failing(self, token: AccessToken, alias: str, *, op: str) -> Iterator[None]:
+    def _failing(self, token: AccessToken, ref: str, *, op: str) -> Iterator[None]:
         """허용된 접근이 실패로 끝나면 감사 줄을 남긴다 — 저장소 실패와 검증 실패 모두.
 
         권한 거부가 아니다 — ``denied`` 는 memory ACL 전용 어휘다 (05).
@@ -307,44 +333,45 @@ class MemoryService:
         try:
             yield
         except AaestroError:
-            self._record(token, alias, op=op, status="failed")
+            self._record(token, ref, op=op, status="failed")
             raise
 
     def searchable(
-        self, token: AccessToken, aliases: Sequence[str], *, op: str = "search"
+        self, token: AccessToken, refs: Sequence[str], *, op: str = "search"
     ) -> list[str]:
-        """Resolve the aliases a search names into space ids — the boundary check for search.
+        """Resolve the refs a search names into space ids — the boundary check for search.
 
-        검색은 인덱스를 직접 쓰므로 ``read`` 의 검사를 지나지 않는다. 별칭 해석이 곧 경계다:
-        해석되지 않는 별칭 (미선언, 레지스트리가 거부한 space) 은 별칭마다 ``denied`` 한 줄을
+        검색은 인덱스를 직접 쓰므로 ``read`` 의 검사를 지나지 않는다. 참조 해석이 곧 경계다:
+        해석되지 않는 참조 (미선언, 레지스트리가 거부한 space) 은 참조마다 ``denied`` 한 줄을
         남기고 거부한다 — 형제인 ``read`` 와 같은 흔적이다.
 
-        별칭이 비었는데 (space 를 지정하지 않은 검색에서 허용된 것이 없다) 판정하지 못한 space 가
+        참조가 비었는데 (space 를 지정하지 않은 검색에서 허용된 것이 없다) 판정하지 못한 space 가
         있으면 빈 결과 대신 ``ACC_002`` 다 — "기억이 없다" 로 읽히지 않게 (#1319).
 
         Args:
             token: The agent's access token, already narrowed by the gate.
-            aliases: The aliases the search names — empty if an unscoped search may touch nothing.
+            refs: The refs the search names — empty if an unscoped search may touch nothing.
             op: ``search`` or ``recall``.
 
         Returns:
-            The space ids, in the order of ``aliases``.
+            The space ids, in the order of ``refs``.
 
         Raises:
-            AaestroError: MEMORY/``MEM_001`` if any alias does not resolve, NETWORK/``ACC_002`` if
+            AaestroError: MEMORY/``MEM_001`` if any ref does not resolve, NETWORK/``ACC_002`` if
                 the registry could not decide any of the unresolved ones.
         """
-        if not aliases and token.undecided:
+        self._well_formed(token, refs, op=op)
+        if not refs and token.undecided:
             if token.refusals:
-                refusals = [alias for alias, _source in token.refusals]
+                refusals = [ref for ref, _source in token.refusals]
                 self.record_search(token, refusals, op=op, status="denied")
             if token.run_undecided:
-                # run space 의 별칭은 모른다 — 고정값 줄이 이 호출이 닫힌 사유를 남긴다
+                # run space 의 참조는 모른다 — 고정값 줄이 이 호출이 닫힌 사유를 남긴다
                 unreachable = replace(token, decision_source=DecisionSource.UNREACHABLE.value)
                 self.record_search(unreachable, [], op=op, status="denied")
             raise access_undecided(agent=token.agent)
-        spaces = [token.resolve(alias) for alias in aliases]
-        refused = [alias for alias, space in zip(aliases, spaces, strict=True) if space is None]
+        spaces = [token.resolve(ref) for ref in refs]
+        refused = [ref for ref, space in zip(refs, spaces, strict=True) if space is None]
         if refused:
             self.record_search(token, refused, op=op, status="denied")
             # 확정된 거부가 하나라도 있으면 거부다 — 레지스트리가 돌아와도 같은 답이다
@@ -359,7 +386,7 @@ class MemoryService:
     def record_search(
         self,
         token: AccessToken,
-        aliases: Sequence[str],
+        refs: Sequence[str],
         *,
         op: str = "search",
         status: str = "ok",
@@ -372,12 +399,12 @@ class MemoryService:
         연산 카운터는 인덱스에 닿은 검색이면 ``Recall`` 이 센다. 거부는 인덱스에 닿지 않으므로
         여기서 센다 — 아니면 검색으로 경계를 두드리는 시도가 메트릭에서 빠진다.
 
-        본 별칭이 하나도 없는 호출 (space 가 없는 토큰) 은 성공이든 실패든 한 줄이다 — 반복문이
-        비면 감사에서 사라진다 (#1043 · #1048). 별칭이 없으므로 ``memory_space`` 는 고정값
+        본 참조가 하나도 없는 호출 (space 가 없는 토큰) 은 성공이든 실패든 한 줄이다 — 반복문이
+        비면 감사에서 사라진다 (#1043 · #1048). 참조가 없으므로 ``memory_space`` 는 고정값
         ``undeclared`` 다. ``Recall`` 은 본 space 가 없으면 아무것도 세지 않아 실패만 여기서 세고,
         성공은 감사 줄만 남기고 메트릭을 세지 않는다.
         """
-        if not aliases:
+        if not refs:
             # 성공한 빈 검색은 Recall 이 세지 않는다 — 메트릭은 올리지 않는다 (#1048)
             self._record(
                 token,
@@ -388,13 +415,13 @@ class MemoryService:
                 audit_space=UNDECLARED_SPACE_LABEL,
             )
             return
-        for alias in aliases:
-            self._record(token, alias, op=op, status=status, count_metric=status == "denied")
+        for ref in refs:
+            self._record(token, ref, op=op, status=status, count_metric=status == "denied")
 
     def record_malformed(self, token: AccessToken, *, op: str) -> None:
         """본문 검증에서 거절된 요청의 감사 줄 — 신원은 확인됐지만 space 는 파싱하지 못했다.
 
-        별칭을 모르므로 감사 줄 ``memory_space`` 와 메트릭 라벨 모두 ``undeclared`` 다 (09 메트릭).
+        참조를 모르므로 감사 줄 ``memory_space`` 와 메트릭 라벨 모두 ``undeclared`` 다 (09 메트릭).
         """
         self._record(token, "", op=op, status="failed", audit_space=UNDECLARED_SPACE_LABEL)
 
@@ -406,7 +433,7 @@ class MemoryService:
     def append(
         self,
         token: AccessToken,
-        alias: str,
+        ref: str,
         draft: MemoryDraft,
     ) -> MemoryEntry:
         """Append one entry to a declared space — the service issues its id and provenance.
@@ -417,7 +444,7 @@ class MemoryService:
 
         Args:
             token: The agent's access token.
-            alias: The space alias to write to.
+            ref: The space reference to write to.
             draft: What the caller says about the entry.
 
         Returns:
@@ -431,24 +458,25 @@ class MemoryService:
                 VALIDATION/``VAL_002`` if ``supersedes`` points outside the space or the
                 claimed ``source.run_id`` is not the token's run.
         """
-        space = self._admitted(token, alias, op="append", write=True)
-        with self._failing(token, alias, op="append"):
-            run_id = _run_of(token, draft.source.run_id, alias)
-            self._require_same_space_correction(token, alias, draft.supersedes, space.space_id)
+        space = self._admitted(token, ref, op="append", write=True)
+        with self._failing(token, ref, op="append"):
+            run_id = _run_of(token, draft.source.run_id, ref)
+            self._require_same_space_correction(token, ref, draft.supersedes, space.space_id)
             entry = draft.issue(
                 space=space.space_id, agent=token.agent, run_id=run_id, created_at=self._now()
             )
             stored = self.store.append(entry)
-        self._record(token, alias, op="append", status="ok")
+        self._record(token, ref, op="append", status="ok")
         return stored
 
-    def record_failure(self, token: AccessToken, alias: str, *, op: str) -> None:
+    def record_failure(self, token: AccessToken, ref: str, *, op: str) -> None:
         """Audit an operation refused before it reached the store — e.g. a malformed draft.
 
         저장소에 닿기 전에 거절된 연산의 감사 줄 (``failed``) — 신원이 있는 경로 (in-process
         어댑터) 의 형식 거절이 감사에서 빠지지 않게 한다.
         """
-        self._record(token, alias, op=op, status="failed")
+        self._well_formed(token, [ref], op=op)
+        self._record(token, ref, op=op, status="failed")
 
     def _now(self) -> datetime:
         """발급할 ``created_at`` — UTC 로 정규화하고, 직전 발급보다 뒤로 가지 않는다.
@@ -467,7 +495,7 @@ class MemoryService:
         return now
 
     def _require_same_space_correction(
-        self, token: AccessToken, alias: str, supersedes: str | None, space_id: str
+        self, token: AccessToken, ref: str, supersedes: str | None, space_id: str
     ) -> None:
         """정정은 이 space 에서 지금 읽을 수 있는 항목만 가리킬 수 있다.
 
@@ -485,13 +513,13 @@ class MemoryService:
             code=ErrorCode.VAL_002,
             message="supersedes must reference an entry in the same space",
             agent=token.agent,
-            details={"space": alias},
+            details={"space": ref},
         )
 
     def read(
         self,
         token: AccessToken,
-        alias: str,
+        ref: str,
         *,
         kinds: Sequence[MemoryKind] | None = None,
         limit: int = 100,
@@ -502,7 +530,7 @@ class MemoryService:
 
         Args:
             token: The agent's access token.
-            alias: The space alias to read.
+            ref: The space reference to read.
             kinds: Optional kind filter.
             limit: Maximum entries.
 
@@ -514,16 +542,16 @@ class MemoryService:
                 NETWORK/``ACC_002`` if the registry could not decide,
                 MEMORY/``MEM_004`` if the store could not be queried.
         """
-        space = self._admitted(token, alias, op="read", write=False)
-        with self._failing(token, alias, op="read"):
+        space = self._admitted(token, ref, op="read", write=False)
+        with self._failing(token, ref, op="read"):
             # 비활성화된 항목은 에이전트에게 보이지 않는다 (D7) — 저장소가 빼고 세야 limit 이 찬다
             entries = self.store.list_space(
                 space.space_id, kinds=kinds, limit=limit, active_only=True
             )
-        self._record(token, alias, op="read", status="ok")
+        self._record(token, ref, op="read", status="ok")
         return entries
 
-    def latest(self, token: AccessToken, alias: str, entry_id: str) -> MemoryEntry | None:
+    def latest(self, token: AccessToken, ref: str, entry_id: str) -> MemoryEntry | None:
         """Follow a correction chain to its newest entry.
 
         정정 체인의 최신 항목을 찾습니다 — 대체된 기억은 주입 대상이 아닙니다.
@@ -534,7 +562,7 @@ class MemoryService:
 
         Args:
             token: The agent's access token.
-            alias: The space alias the entry must belong to.
+            ref: The space reference the entry must belong to.
             entry_id: Any entry id in the chain.
 
         Returns:
@@ -546,8 +574,8 @@ class MemoryService:
                 NETWORK/``ACC_002`` if the registry could not decide,
                 MEMORY/``MEM_004`` if the store could not be queried.
         """
-        space = self._admitted(token, alias, op="latest", write=False)
-        with self._failing(token, alias, op="latest"):
+        space = self._admitted(token, ref, op="latest", write=False)
+        with self._failing(token, ref, op="latest"):
             # 시작 항목의 space 만 묻는다 — 남의 행을 만들면 그 내용 (손상 여부) 이 답을 가른다
             origin = self.store.space_of(entry_id)
             foreign = origin is not None and origin != space.space_id
@@ -558,7 +586,7 @@ class MemoryService:
                 entry = None
         # 다른 space 의 id 로 물은 것은 경계를 두드린 것이다 — 응답은 없는 id 와 같고
         # 감사에만 남는다
-        self._record(token, alias, op="latest", status="denied" if foreign else "ok")
+        self._record(token, ref, op="latest", status="denied" if foreign else "ok")
         return entry
 
     def tombstone(self, entry_id: str, *, op: TombstoneOp, reason: str) -> str:
@@ -746,7 +774,7 @@ def build_token(
     run_spaces: Sequence[tuple[str, str]] = (),
     local_modes: Mapping[str, MemoryMode] | None = None,
     run_id: str | None = None,
-    inherited_spaces: Mapping[str, tuple[str, str]] | None = None,
+    inherited_spaces: Sequence[tuple[str, str]] = (),
 ) -> AccessToken:
     """Issue an access token from the declarations that apply to an agent.
 
@@ -764,7 +792,7 @@ def build_token(
         local_modes: 매니페스트가 선언한 local space 의 mode — 없으면 rw.
         run_id: 이 토큰이 속한 run — 없으면 ``run_spaces`` 의 run 이 하나일 때 그것.
             run space 가 둘 이상의 run 에 걸치면 ValueError.
-        inherited_spaces: fork 가 이어받은 run space — 노출 별칭 → (원본 run, 원본 별칭) (#365).
+        inherited_spaces: fork 가 이어받은 run space — ``(원본 run, 별칭)`` (#365).
             원본 space id 로 읽기 전용이다. 토큰의 run 은 바꾸지 않는다 (fork 의 run).
 
     Returns:
@@ -800,11 +828,10 @@ def build_token(
             alias=alias,
             scope=MemoryScope.RUN,
             owner=origin_run,
-            name=origin_alias,
             mode=MemoryMode.RO,
             inherited=True,
         )
-        for alias, (origin_run, origin_alias) in (inherited_spaces or {}).items()
+        for origin_run, alias in inherited_spaces
     )
     runs = {owner for _alias, owner in run_spaces}
     if run_id is None and len(runs) == 1:
@@ -821,7 +848,6 @@ __all__ = [
     "OP_DELETE",
     "SUPERSEDES_STORED_ENTRY",
     "OP_REINDEX",
-    "SCOPE_PRECEDENCE",
     "TOKEN_DECISION_SOURCE",
     "UNDECLARED_SPACE_LABEL",
     "AccessToken",
@@ -830,4 +856,5 @@ __all__ = [
     "access_denied",
     "access_undecided",
     "build_token",
+    "parse_space_ref",
 ]

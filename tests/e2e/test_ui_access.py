@@ -45,7 +45,7 @@ def test_a_revocation_clicked_in_the_permissions_tab_refuses_the_next_request(pa
     status, record = api("POST", "/v1/deployments", {"graph": RESEARCH_PIPELINE})
     assert status == 201, record
     started = started_at()
-    assert call("append", "longterm", LONGTERM) == 200, "선언된 local space 에 쓰지 못했다"
+    assert call("append", "local::longterm", LONGTERM) == 200, "선언된 local space 에 쓰지 못했다"
 
     # --- 권한 탭: 선언 권한이 보이고, 그 줄에서 쓰기를 회수한다
     page.click("#tabs button[data-tab=access]")
@@ -60,8 +60,12 @@ def test_a_revocation_clicked_in_the_permissions_tab_refuses_the_next_request(pa
     assert "operator" in rule.inner_text() and "active" in rule.inner_text()
 
     # --- 떠 있는 에이전트의 다음 쓰기가 거부되고, 읽기는 남는다
-    until(lambda: call("append", "longterm", LONGTERM) == 401, what="write refused", timeout_s=30)
-    assert call("read", "longterm", LONGTERM) == 200, "쓰기 회수가 읽기까지 막았다"
+    until(
+        lambda: call("append", "local::longterm", LONGTERM) == 401,
+        what="write refused",
+        timeout_s=30,
+    )
+    assert call("read", "local::longterm", LONGTERM) == 200, "쓰기 회수가 읽기까지 막았다"
     # 거부 판정이 화면에 남는다
     page.click("#access-form button[type=submit]")
     page.locator("#access-denials tbody tr", has_text=LONGTERM).first.wait_for()
@@ -71,6 +75,10 @@ def test_a_revocation_clicked_in_the_permissions_tab_refuses_the_next_request(pa
     page.locator("#access-rules tbody tr", has_text=LONGTERM).first.locator(
         ".rule-lifted"
     ).wait_for()
-    until(lambda: call("append", "longterm", LONGTERM) == 200, what="write restored", timeout_s=30)
+    until(
+        lambda: call("append", "local::longterm", LONGTERM) == 200,
+        what="write restored",
+        timeout_s=30,
+    )
 
     assert started_at() == started, "권한 변경이 컨테이너를 재시작했다"

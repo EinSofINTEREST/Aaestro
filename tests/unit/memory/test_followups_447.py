@@ -32,7 +32,6 @@ from aaestro.modules.memoryset import ChunkSpec, MemoryKind, RecallSpec
 from aaestro.observability.metrics import Metrics
 from aaestro.runtime.memory import ServiceMemoryAccess
 from tests.fixtures.keys import RESEARCHER as RESEARCHER_KEY
-from tests.fixtures.keys import WRITER as WRITER_KEY
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 BASE_URL = "http://memory.test"
@@ -113,11 +112,11 @@ def legacy_foreign_correction(store, target: str, *, day: int) -> MemoryEntry:
 
 def test_latest_ignores_a_correction_stored_in_another_space(service, store):
     """형제인 검색 경로 (`superseded(space, ids)`) 는 이 정정을 무시한다 — latest 도 같다."""
-    policy = service.append(LIBRARIAN, "org", draft("policy v1"))
+    policy = service.append(LIBRARIAN, "global::org", draft("policy v1"))
     legacy_foreign_correction(store, policy.entry_id, day=1)
     assert store.superseded(ORG, [policy.entry_id]) == set(), "검색 경로는 넘지 않는다"
 
-    latest = service.latest(VICTIM, "org", policy.entry_id)
+    latest = service.latest(VICTIM, "global::org", policy.entry_id)
 
     assert latest is not None, "다른 space 의 정정이 이 space 의 기억을 가렸다"
     assert latest.entry_id == policy.entry_id
@@ -125,22 +124,22 @@ def test_latest_ignores_a_correction_stored_in_another_space(service, store):
 
 
 def test_latest_prefers_the_same_space_correction_over_a_newer_foreign_one(service, store):
-    v1 = service.append(LIBRARIAN, "org", draft("policy v1"))
-    service.append(LIBRARIAN, "org", draft("policy v2", supersedes=v1.entry_id))
+    v1 = service.append(LIBRARIAN, "global::org", draft("policy v1"))
+    service.append(LIBRARIAN, "global::org", draft("policy v2", supersedes=v1.entry_id))
     legacy_foreign_correction(store, v1.entry_id, day=2)
 
-    latest = service.latest(VICTIM, "org", v1.entry_id)
+    latest = service.latest(VICTIM, "global::org", v1.entry_id)
 
     assert latest is not None
     assert latest.content == "policy v2"
 
 
 def test_latest_ignores_a_foreign_correction_on_the_tail_of_the_chain(service, store):
-    v1 = service.append(LIBRARIAN, "org", draft("policy v1"))
-    v2 = service.append(LIBRARIAN, "org", draft("policy v2", supersedes=v1.entry_id))
+    v1 = service.append(LIBRARIAN, "global::org", draft("policy v1"))
+    v2 = service.append(LIBRARIAN, "global::org", draft("policy v2", supersedes=v1.entry_id))
     legacy_foreign_correction(store, v2.entry_id, day=2)
 
-    latest = service.latest(VICTIM, "org", v1.entry_id)
+    latest = service.latest(VICTIM, "global::org", v1.entry_id)
 
     assert latest is not None
     assert latest.content == "policy v2"
@@ -149,11 +148,11 @@ def test_latest_ignores_a_foreign_correction_on_the_tail_of_the_chain(service, s
 def test_latest_does_not_start_a_chain_from_another_space(service, store):
     """남의 space 의 id 에서 시작해 내 space 로 넘어오면 없는 id 와 답이 달라 존재 여부가 샌다."""
     writer = build_token(agent="writer", group=None, local=[("longterm", "writer")])
-    secret = service.append(writer, "longterm", draft("secret"))
+    secret = service.append(writer, "local::longterm", draft("secret"))
     legacy_foreign_correction(store, secret.entry_id, day=1)
 
-    assert service.latest(ATTACKER, "longterm", "no-such-entry") is None
-    assert service.latest(ATTACKER, "longterm", secret.entry_id) is None
+    assert service.latest(ATTACKER, "local::longterm", "no-such-entry") is None
+    assert service.latest(ATTACKER, "local::longterm", secret.entry_id) is None
 
 
 async def test_latest_over_http_ignores_a_correction_stored_in_another_space(service, store):
@@ -161,10 +160,10 @@ async def test_latest_over_http_ignores_a_correction_stored_in_another_space(ser
     app = create_app(service, Recall(indexes={}, store=store), tokens)
     http = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE_URL)
     victim = HttpMemoryAccess(base_url=BASE_URL, token=tokens.issue(VICTIM), client=http)
-    policy = service.append(LIBRARIAN, "org", draft("policy v1"))
+    policy = service.append(LIBRARIAN, "global::org", draft("policy v1"))
     legacy_foreign_correction(store, policy.entry_id, day=1)
 
-    latest = await victim.latest("org", policy.entry_id)
+    latest = await victim.latest("global::org", policy.entry_id)
 
     assert latest is not None
     assert latest.entry_id == policy.entry_id
@@ -179,7 +178,7 @@ def broken(tmp_path):
     path = tmp_path / "memory.db"
     opened = SqliteMemoryStore(path=str(path))
     service = MemoryService(store=opened)
-    stored = service.append(RESEARCHER, "longterm", draft("qq fact"))
+    stored = service.append(RESEARCHER, "local::longterm", draft("qq fact"))
     indexer = IndexRegistry()
     indexer.submit(stored, ChunkSpec())
     indexer.drain()
@@ -194,11 +193,11 @@ def broken(tmp_path):
 
 
 def _read(service, _recall, _stored):
-    return service.read(RESEARCHER, "longterm")
+    return service.read(RESEARCHER, "local::longterm")
 
 
 def _latest(service, _recall, stored):
-    return service.latest(RESEARCHER, "longterm", stored.entry_id)
+    return service.latest(RESEARCHER, "local::longterm", stored.entry_id)
 
 
 def _search(_service, recall, stored):
@@ -206,7 +205,7 @@ def _search(_service, recall, stored):
 
 
 def _append_correction(service, _recall, stored):
-    return service.append(RESEARCHER, "longterm", draft("v2", supersedes=stored.entry_id))
+    return service.append(RESEARCHER, "local::longterm", draft("v2", supersedes=stored.entry_id))
 
 
 @pytest.mark.parametrize("call", [_read, _latest, _search, _append_correction])
@@ -225,8 +224,8 @@ def test_storage_failure_on_a_read_path_is_a_structured_error(broken, call):
 @pytest.mark.parametrize(
     ("path", "payload"),
     [
-        ("/v1/read", {"space": "longterm"}),
-        ("/v1/latest", {"space": "longterm", "entry_id": "any"}),
+        ("/v1/read", {"space": "local::longterm"}),
+        ("/v1/latest", {"space": "local::longterm", "entry_id": "any"}),
         ("/v1/search", {"query": "qq fact"}),
     ],
 )
@@ -255,10 +254,10 @@ async def test_storage_failure_on_a_read_route_answers_with_a_structured_payload
 
 def test_every_audit_record_carries_decision_source(service):
     """09 Access Enforcement 6 — 감사 줄의 필수 필드에 `decision_source` 가 있다."""
-    stored = service.append(RESEARCHER, "longterm", draft("one"))
-    service.read(RESEARCHER, "longterm")
-    service.latest(RESEARCHER, "longterm", stored.entry_id)
-    service.record_search(RESEARCHER, ["longterm"])
+    stored = service.append(RESEARCHER, "local::longterm", draft("one"))
+    service.read(RESEARCHER, "local::longterm")
+    service.latest(RESEARCHER, "local::longterm", stored.entry_id)
+    service.record_search(RESEARCHER, ["local::longterm"])
     with pytest.raises(AaestroError):
         service.read(RESEARCHER, "undeclared")
 
@@ -285,7 +284,7 @@ async def test_audit_record_reports_where_the_registry_decision_came_from(servic
     http = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE_URL)
     researcher = HttpMemoryAccess(base_url=BASE_URL, token="identity", client=http)
 
-    await researcher.read("longterm")
+    await researcher.read("local::longterm")
 
     record = service.audit_log[-1]
     assert (record["op"], record["status"]) == ("read", "ok")
@@ -313,11 +312,11 @@ async def test_operations_counter_names_one_space_with_one_label(store):
     recall = Recall(indexes=indexer.indexes, store=store, metrics=metrics)
     access = ServiceMemoryAccess(service=service, token=RESEARCHER, recall=recall)
 
-    stored = await access.append("longterm", kind=MemoryKind.FACT, content="qq fact")
+    stored = await access.append("local::longterm", kind=MemoryKind.FACT, content="qq fact")
     indexer.submit(stored, ChunkSpec())
     indexer.drain()
-    await access.read("longterm")
-    await access.latest("longterm", stored.entry_id)
+    await access.read("local::longterm")
+    await access.latest("local::longterm", stored.entry_id)
     await access.search("qq fact")
 
     seen = operation_spaces(metrics)
@@ -331,8 +330,8 @@ def test_operations_counter_keeps_two_spaces_with_the_same_alias_apart(store):
     service = MemoryService(store=store, metrics=metrics)
     writer = build_token(agent="writer", group=None, local=[("longterm", "writer")])
 
-    service.append(RESEARCHER, "longterm", draft("mine"))
-    service.append(writer, "longterm", draft("theirs"))
+    service.append(RESEARCHER, "local::longterm", draft("mine"))
+    service.append(writer, "local::longterm", draft("theirs"))
 
     assert len(operation_spaces(metrics)["append"]) == 2
 
@@ -350,11 +349,11 @@ def attacker_over_http(service, store):
 
 async def test_client_keeps_the_validation_code_the_service_answered(attacker_over_http, service):
     """서버는 `VAL_002` (400) 로 답한다 — 클라이언트가 `MEM_004` (검색 실패) 로 바꾼다."""
-    policy = service.append(LIBRARIAN, "org", draft("policy v1"))
+    policy = service.append(LIBRARIAN, "global::org", draft("policy v1"))
 
     with pytest.raises(AaestroError) as exc_info:
         await attacker_over_http.append(
-            "longterm", kind=MemoryKind.FACT, content="hide it", supersedes=policy.entry_id
+            "local::longterm", kind=MemoryKind.FACT, content="hide it", supersedes=policy.entry_id
         )
 
     assert exc_info.value.code == ErrorCode.VAL_002
@@ -376,12 +375,12 @@ async def test_client_reports_a_rejected_request_body_as_validation(attacker_ove
 
 
 def test_latest_still_follows_a_same_space_chain_to_its_end(service):
-    v1 = service.append(LIBRARIAN, "org", draft("policy v1"))
-    v2 = service.append(LIBRARIAN, "org", draft("policy v2", supersedes=v1.entry_id))
-    v3 = service.append(LIBRARIAN, "org", draft("policy v3", supersedes=v2.entry_id))
+    v1 = service.append(LIBRARIAN, "global::org", draft("policy v1"))
+    v2 = service.append(LIBRARIAN, "global::org", draft("policy v2", supersedes=v1.entry_id))
+    v3 = service.append(LIBRARIAN, "global::org", draft("policy v3", supersedes=v2.entry_id))
 
     for start in (v1, v2, v3):
-        latest = service.latest(VICTIM, "org", start.entry_id)
+        latest = service.latest(VICTIM, "global::org", start.entry_id)
         assert latest is not None
         assert latest.entry_id == v3.entry_id
 
@@ -390,11 +389,11 @@ def test_unknown_and_foreign_ids_get_the_same_latest_answer_and_differ_only_in_t
     service, store
 ):
     writer = build_token(agent="writer", group=None, local=[("longterm", "writer")])
-    secret = service.append(writer, "longterm", draft("secret"))
+    secret = service.append(writer, "local::longterm", draft("secret"))
 
-    assert service.latest(ATTACKER, "longterm", "no-such-entry") is None
+    assert service.latest(ATTACKER, "local::longterm", "no-such-entry") is None
     unknown = service.audit_log[-1]["status"]
-    assert service.latest(ATTACKER, "longterm", secret.entry_id) is None
+    assert service.latest(ATTACKER, "local::longterm", secret.entry_id) is None
     foreign = service.audit_log[-1]["status"]
 
     assert (unknown, foreign) == ("ok", "denied")
@@ -414,7 +413,7 @@ def test_storage_failure_is_audited_as_failed(broken, call, op):
 
     written = service.audit_log[before:]
     assert [(row["op"], row["status"]) for row in written] == [(op, "failed")]
-    assert written[0]["memory_space"] == "longterm"
+    assert written[0]["memory_space"] == "local::longterm"
 
 
 def test_write_failure_is_audited_as_failed_and_keeps_mem_002(tmp_path):
@@ -428,7 +427,7 @@ def test_write_failure_is_audited_as_failed_and_keeps_mem_002(tmp_path):
     outside.close()
     try:
         with pytest.raises(AaestroError) as exc_info:
-            service.append(RESEARCHER, "longterm", draft("one"))
+            service.append(RESEARCHER, "local::longterm", draft("one"))
     finally:
         opened.close()
 
@@ -468,12 +467,15 @@ def test_undeclared_aliases_share_one_space_label(store):
     metrics = Metrics(registry=CollectorRegistry())
     service = MemoryService(store=store, metrics=metrics)
 
-    for alias in ("secret", "another", f"local:{WRITER_KEY}:longterm", "x" * 64):
+    for ref in ("local::secret", "group::another", "run:other:scratch", "local::" + "x" * 64):
         with pytest.raises(AaestroError):
-            service.read(RESEARCHER, alias)
+            service.read(RESEARCHER, ref)
 
     assert operation_spaces(metrics) == {"read": {"undeclared"}}
-    assert [row["memory_space"] for row in service.audit_log][:2] == ["secret", "another"]
+    assert [row["memory_space"] for row in service.audit_log][:2] == [
+        "local::secret",
+        "group::another",
+    ]
 
 
 class Verdicts:
@@ -504,7 +506,7 @@ async def test_a_registry_refusal_is_audited_with_the_source_of_that_verdict(ser
     )
 
     with pytest.raises(AaestroError) as exc_info:
-        await researcher.read("longterm")
+        await researcher.read("local::longterm")
 
     assert exc_info.value.code == ErrorCode.ACC_002
     record = service.audit_log[-1]
@@ -515,18 +517,23 @@ async def test_a_registry_refusal_is_audited_with_the_source_of_that_verdict(ser
 async def test_in_process_access_tells_an_undecided_space_from_a_denied_one(store):
     """HTTP 를 거치지 않는 어댑터도 같은 사유로 답한다 (#1319)."""
     token = replace(
-        RESEARCHER, spaces=(), refusals=(("undecided", "unreachable"), ("revoked", "fresh"))
+        RESEARCHER,
+        spaces=(),
+        refusals=(("local::undecided", "unreachable"), ("local::revoked", "fresh")),
     )
     access = ServiceMemoryAccess(
         service=MemoryService(store=store), token=token, recall=Recall(indexes={}, store=store)
     )
     draft = {"kind": "fact", "content": "x"}
 
-    for alias, code in (("undecided", ErrorCode.ACC_002), ("revoked", ErrorCode.MEM_001)):
+    for ref, code in (
+        ("local::undecided", ErrorCode.ACC_002),
+        ("local::revoked", ErrorCode.MEM_001),
+    ):
         for call in (
-            access.read(alias),
-            access.append(alias, **draft),
-            access.search("q", spaces=[alias]),
+            access.read(ref),
+            access.append(ref, **draft),
+            access.search("q", spaces=[ref]),
         ):
             with pytest.raises(AaestroError) as exc_info:
                 await call
@@ -540,7 +547,7 @@ async def test_an_undeclared_alias_in_registry_mode_carries_the_identity_source(
     )
 
     with pytest.raises(AaestroError):
-        await researcher.read("nothing-declared")
+        await researcher.read("run::nothing-declared")
 
     assert service.audit_log[-1]["decision_source"] == "fresh"
 
@@ -583,7 +590,7 @@ async def test_client_keeps_a_non_retryable_server_failure_non_retryable():
     access = answering(500, payload.model_dump(mode="json"))
 
     with pytest.raises(AaestroError) as exc_info:
-        await access.read("longterm")
+        await access.read("local::longterm")
 
     restored = exc_info.value
     assert (restored.category, restored.code) == (ErrorCategory.MEMORY, ErrorCode.MEM_002)
@@ -612,7 +619,7 @@ async def test_client_classifies_a_response_without_a_payload_by_status(
     access = answering(status, {"message": "qqproxy page"})
 
     with pytest.raises(AaestroError) as exc_info:
-        await access.read("longterm")
+        await access.read("local::longterm")
 
     err = exc_info.value
     assert (err.code, err.category, err.retryable) == (code, category, retryable)
@@ -672,7 +679,7 @@ def forged(**overrides) -> dict:
 
 async def refusal(access: HttpMemoryAccess) -> AaestroError:
     with pytest.raises(AaestroError) as exc_info:
-        await access.read("longterm")
+        await access.read("local::longterm")
     return exc_info.value
 
 
@@ -784,8 +791,8 @@ def corrupted(service, store):
 async def test_a_corrupt_row_answers_with_mem_004_and_is_audited(corrupted, service, path, op):
     post, bad = corrupted
     payload = {
-        "/v1/read": {"space": "longterm"},
-        "/v1/latest": {"space": "longterm", "entry_id": bad.entry_id},
+        "/v1/read": {"space": "local::longterm"},
+        "/v1/latest": {"space": "local::longterm", "entry_id": bad.entry_id},
         "/v1/search": {"query": "qqsecret fact"},
     }[path]
 
@@ -797,7 +804,11 @@ async def test_a_corrupt_row_answers_with_mem_004_and_is_audited(corrupted, serv
     assert "qqsecret" not in response.text
     assert "qqbogus" not in response.text
     record = service.audit_log[-1]
-    assert (record["op"], record["status"], record["memory_space"]) == (op, "failed", "longterm")
+    assert (record["op"], record["status"], record["memory_space"]) == (
+        op,
+        "failed",
+        "local::longterm",
+    )
 
 
 async def test_latest_answers_the_same_for_a_corrupt_foreign_id_and_an_unknown_id(
@@ -806,8 +817,12 @@ async def test_latest_answers_the_same_for_a_corrupt_foreign_id_and_an_unknown_i
     """남의 행을 만들어 보면 그 내용이 답을 가른다 — 500 과 200 의 차이가 id 존재 오라클이다."""
     post, bad = corrupted
 
-    foreign = await post(ATTACKER, "/v1/latest", {"space": "longterm", "entry_id": bad.entry_id})
-    unknown = await post(ATTACKER, "/v1/latest", {"space": "longterm", "entry_id": "no-such"})
+    foreign = await post(
+        ATTACKER, "/v1/latest", {"space": "local::longterm", "entry_id": bad.entry_id}
+    )
+    unknown = await post(
+        ATTACKER, "/v1/latest", {"space": "local::longterm", "entry_id": "no-such"}
+    )
 
     assert (foreign.status_code, foreign.text) == (unknown.status_code, unknown.text)
     assert foreign.status_code == 200
@@ -820,7 +835,7 @@ async def test_a_correction_gets_the_same_refusal_for_a_corrupt_foreign_target(c
     async def probe(target: str) -> httpx.Response:
         # 지금 계약의 모양 — 옛 형태 (완성된 항목) 면 둘 다 모르는 키로 거절돼 헛통과한다
         body = {
-            "space": "longterm",
+            "space": "local::longterm",
             "entry": {"kind": "fact", "content": "x", "supersedes": target},
         }
         return await post(ATTACKER, "/v1/append", body)
@@ -843,12 +858,12 @@ async def test_http_search_naming_an_undeclared_alias_is_audited_and_counted(sto
     researcher = HttpMemoryAccess(base_url=BASE_URL, token=tokens.issue(RESEARCHER), client=http)
 
     with pytest.raises(AaestroError) as exc_info:
-        await researcher.search("q", spaces=["longterm", "secret", "another"])
+        await researcher.search("q", spaces=["local::longterm", "local::secret", "group::another"])
 
     assert exc_info.value.code == ErrorCode.MEM_001
     assert [(r["op"], r["status"], r["memory_space"]) for r in service.audit_log] == [
-        ("search", "denied", "secret"),
-        ("search", "denied", "another"),
+        ("search", "denied", "local::secret"),
+        ("search", "denied", "group::another"),
     ]
     assert {r["decision_source"] for r in service.audit_log} == {"token"}
     assert operation_spaces(metrics) == {"search": {"undeclared"}}
@@ -863,11 +878,11 @@ async def test_in_process_search_naming_an_undeclared_alias_is_audited_and_count
     )
 
     with pytest.raises(AaestroError) as exc_info:
-        await access.search("q", spaces=["secret"])
+        await access.search("q", spaces=["local::secret"])
 
     assert exc_info.value.code == ErrorCode.MEM_001
     assert [(r["op"], r["status"], r["memory_space"]) for r in service.audit_log] == [
-        ("search", "denied", "secret")
+        ("search", "denied", "local::secret")
     ]
     assert operation_spaces(metrics) == {"search": {"undeclared"}}
 
@@ -878,7 +893,7 @@ async def test_a_registry_refused_search_is_audited_with_the_source_of_that_verd
     )
 
     with pytest.raises(AaestroError) as exc_info:
-        await researcher.search("q", spaces=["longterm"])
+        await researcher.search("q", spaces=["local::longterm"])
 
     assert exc_info.value.code == ErrorCode.MEM_001
     record = service.audit_log[-1]
@@ -902,7 +917,7 @@ async def test_a_failed_http_search_is_audited_as_failed(broken):
     assert response.json()["code"] == "MEM_004"
     written = service.audit_log[before:]
     assert [(r["op"], r["status"], r["memory_space"]) for r in written] == [
-        ("search", "failed", "longterm")
+        ("search", "failed", "local::longterm")
     ]
 
 
@@ -918,7 +933,7 @@ async def test_a_failed_task_recall_is_audited_and_counted_as_failed(broken):
 
     written = service.audit_log[before:]
     assert [(r["op"], r["status"], r["memory_space"]) for r in written] == [
-        ("recall", "failed", "longterm")
+        ("recall", "failed", "local::longterm")
     ]
     # 검색 전에 ok 로 세면 실패한 회상이 성공으로 남는다
     assert operation_statuses(metrics) == {("recall", "failed"), ("search", "failed")}
@@ -929,7 +944,7 @@ async def test_a_successful_task_recall_is_counted_ok_once(store):
     metrics = Metrics(registry=CollectorRegistry())
     service = MemoryService(store=store)
     indexer = IndexRegistry()
-    stored = service.append(RESEARCHER, "longterm", draft("qq fact"))
+    stored = service.append(RESEARCHER, "local::longterm", draft("qq fact"))
     indexer.submit(stored, ChunkSpec())
     indexer.drain()
     recall = Recall(indexes=indexer.indexes, store=store, metrics=metrics)
@@ -981,7 +996,7 @@ def unparseable(store):
 
     metrics = Metrics(registry=CollectorRegistry())
     service = MemoryService(store=store, metrics=metrics)
-    space = RESEARCHER.resolve("longterm").space_id  # type: ignore[union-attr]
+    space = RESEARCHER.resolve("local::longterm").space_id  # type: ignore[union-attr]
     indexes = {space: SpaceIndex(space=space, embedder=broken_embedder())}
     return service, Recall(indexes=indexes, store=store, metrics=metrics), metrics, space
 

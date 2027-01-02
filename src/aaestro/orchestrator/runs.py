@@ -8,7 +8,6 @@
 from __future__ import annotations
 
 import asyncio
-import re
 import threading
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
@@ -23,7 +22,6 @@ from langgraph.types import Command
 from aaestro.access.model import target_is_valid
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.identifiers import new_ulid
-from aaestro.core.manifest import MEMORY_ALIAS_CHARS
 from aaestro.core.topology import FeedbackSpec, GraphMode
 from aaestro.orchestrator.checkpoint import durable_checkpointer
 from aaestro.orchestrator.feedback import run_signals
@@ -79,9 +77,6 @@ TIMEOUT_DECIDER = "system:timeout"
 
 FEEDBACK_READ_TIMEOUT_S = 10.0
 """종료 신호를 checkpoint 에서 읽는 상한 — 멈춘 checkpointer 가 `close()` 를 붙잡지 않게."""
-
-INHERITED_PREFIX = "origin."
-"""fork 가 이어받은 run space 의 별칭 머리 — 원본 별칭 앞에 붙는다 (#365)."""
 
 
 def _now() -> str:
@@ -935,14 +930,15 @@ class RunService:
         같은 최근 iteration 몇 개에서 찾는다 — 그 밖이면 ``NF_001``, mission 에 ``iteration``
         은 ``VAL_002``.
 
-        ``inherit_run_memory`` 면 원본 run 의 run space (와 원본이 이어받은 것) 를 ``origin.<별칭>``
-        으로 읽기 전용으로 잇는다 — 그 행은 새 run 기록과 함께 저장소에 남는다.
+        ``inherit_run_memory`` 면 원본 run 의 run space (와 원본이 이어받은 것) 를
+        ``run:<원본 run id>:<별칭>`` 으로 읽기 전용으로 잇는다 — 그 행은 새 run 기록과 함께
+        저장소에 남는다.
 
         **전제**: 호출자가 fork 할 수 있는 run 인지 먼저 거른다 — durable checkpointer.
 
         Raises:
             AaestroError: ``NF_001`` (run · checkpoint 없음), ``VAL_002`` (patch · 끝난
-                checkpoint · 상속 별칭이 겹치거나 형식이 틀림), ``GRAPH_006`` (새 run id 에 기록이
+                checkpoint · 상속 space id 의 형식이 틀림), ``GRAPH_006`` (새 run id 에 기록이
                 있음).
         """
         record = await asyncio.to_thread(self._known, run_id)
@@ -959,9 +955,7 @@ class RunService:
         deployment_id = record.deployment_id or self._sole_ready_deployment(record)
         forked = new_run_id or new_ulid()
         inherited = (
-            await asyncio.to_thread(self._inheritance, record, forked, topology)
-            if inherit_run_memory
-            else ()
+            await asyncio.to_thread(self._inheritance, record, forked) if inherit_run_memory else ()
         )
         attempt = self._attempts.get(forked, 0)
         # 기록 뒤에 끊기면 아래 정리 경로가 그 running 기록을 닫는다 — 쓰기가 끝난 뒤에
@@ -1234,45 +1228,18 @@ class RunService:
             self._open_feedback(run_id, topology)
         return until
 
-    def _inheritance(
-        self, origin: RunRecord, forked: str, topology: GraphTopology
-    ) -> tuple[InheritedSpace, ...]:
+    def _inheritance(self, origin: RunRecord, forked: str) -> tuple[InheritedSpace, ...]:
         """fork 가 읽을 원본의 run space — 원본의 것과 원본이 이어받은 것을 한 단으로 편다 (#365).
 
         행은 원본 space id 를 그대로 가리킨다 — 판정이 계보를 따라가지 않고 이 행만 읽는다.
         """
-        rows = [
-            InheritedSpace(
-                forked,
-                f"{INHERITED_PREFIX}{alias}",
-                origin.run_id,
-                alias,
-                f"run:{origin.run_id}:{alias}",
-            )
+        rows = tuple(
+            InheritedSpace(forked, origin.run_id, alias, f"run:{origin.run_id}:{alias}")
             for alias in origin.memory_spaces
-        ] + [
-            InheritedSpace(
-                forked,
-                f"{INHERITED_PREFIX}{row.alias}",
-                row.origin_run,
-                row.origin_alias,
-                row.space_id,
-            )
-            for row in self.store.inherited(origin.run_id)
-        ]
-        taken = set(participation(topology)["memory_spaces"])
-        for row in rows:
-            if row.alias in taken:
-                raise _inheritance_refused("alias_conflict")
-            taken.add(row.alias)
-            # 별칭은 평탄화할 때마다 길어진다 — space id 와 같은 길이 규칙으로 묶는다
-            if (
-                re.fullmatch(MEMORY_ALIAS_CHARS, row.alias) is None
-                or not target_is_valid(row.alias)
-                or not target_is_valid(row.space_id)
-            ):
-                raise _inheritance_refused("alias_invalid")
-        return tuple(rows)
+        ) + tuple(replace(row, run_id=forked) for row in self.store.inherited(origin.run_id))
+        if not all(target_is_valid(row.space_id) for row in rows):
+            raise _inheritance_refused("alias_invalid")
+        return rows
 
     def _sole_ready_deployment(self, record: RunRecord) -> str:
         """배포가 없는 옛 기록 (#476) 이 이어갈 배포 — 그 그래프의 READY 배포가 하나일 때만."""

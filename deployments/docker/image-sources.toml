@@ -115,7 +115,6 @@ roots = [
     "aaestro.memory",
 ]
 allow = [
-    "aaestro.access.baselines",
     "aaestro.access.client",
     "aaestro.access.model",
     "aaestro.body_limit",

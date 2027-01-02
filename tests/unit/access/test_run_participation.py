@@ -229,10 +229,10 @@ def record_of(run_id: str, *agents: str, status: str = "running", spaces=None) -
 
 
 def fork(runs: InMemoryRunStore, *agents: str, run_id: str = "fork-1") -> str:
-    """원본 ``src`` 의 ``scratch`` 를 ``origin.scratch`` 로 이어받은 fork 기록."""
+    """원본 ``src`` 의 ``scratch`` 를 읽기 전용으로 이어받은 fork 기록."""
     runs.create(
         record_of(run_id, *agents, spaces={}),
-        inherited=[InheritedSpace(run_id, "origin.scratch", "src", "scratch", SOURCE_SPACE)],
+        inherited=[InheritedSpace(run_id, "src", "scratch", SOURCE_SPACE)],
     )
     return run_id
 
@@ -285,8 +285,8 @@ def test_run_participation_carries_the_inherited_rows_to_nodes_only(registry, ru
     view = registry.run_participation(node, "fork-1")
     other = registry.run_participation(outsider, "fork-1")
 
-    assert view.node and view.inherited == {"origin.scratch": ("src", "scratch")}
-    assert not other.node and other.inherited == {}
+    assert view.node and view.inherited == (("src", "scratch"),)
+    assert not other.node and other.inherited == ()
 
 
 def test_creating_a_fork_record_moves_the_version(registry, runs, clock):

@@ -160,19 +160,21 @@ async def test_a_node_agent_appends_and_searches_its_live_runs_space(stack):
     await stack.settled()
     planner = stack.agent(PLANNER)
 
-    stored = await planner.append("scratch", **fact())
-    await planner.search("관찰", spaces=["scratch"])  # 색인은 비동기라 결과가 아니라 허용을 본다
+    stored = await planner.append("run::scratch", **fact())
+    await planner.search(
+        "관찰", spaces=["run::scratch"]
+    )  # 색인은 비동기라 결과가 아니라 허용을 본다
 
     assert stored.space == f"run:{RUN}:scratch"
     assert stored.source.run_id == RUN, "출처의 run 은 레지스트리가 참여를 인정한 run 이다"
-    assert any(s["alias"] == "scratch" and s["mode"] == "rw" for s in await planner.spaces())
+    assert any(s["space"] == "run::scratch" and s["mode"] == "rw" for s in await planner.spaces())
 
 
 async def test_without_the_header_the_run_space_is_not_declared(stack):
     stack.start()
     await stack.settled()
 
-    error = await refused(stack.agent(PLANNER, run_id=None).append("scratch", **fact()))
+    error = await refused(stack.agent(PLANNER, run_id=None).append("run::scratch", **fact()))
 
     assert error.code == ErrorCode.MEM_001
 
@@ -181,9 +183,9 @@ async def test_latest_reaches_a_live_runs_space(stack):
     stack.start()
     await stack.settled()
     planner = stack.agent(PLANNER)
-    stored = await planner.append("scratch", **fact())
+    stored = await planner.append("run::scratch", **fact())
 
-    found = await planner.latest("scratch", stored.entry_id)
+    found = await planner.latest("run::scratch", stored.entry_id)
 
     assert found is not None and found.entry_id == stored.entry_id
 
@@ -194,13 +196,13 @@ async def test_a_revoked_run_space_is_refused_while_local_spaces_still_search(st
     stack.registry.revoke(PLANNER, ResourceKind.MEMORY, f"run:{RUN}:scratch", reason="incident")
     await stack.settled()
 
-    error = await refused(planner.search("관찰", spaces=["scratch", "longterm"]))
+    error = await refused(planner.search("관찰", spaces=["run::scratch", "local::longterm"]))
     assert error.code == ErrorCode.MEM_001
-    assert error.details["memory_space"] == "scratch"
-    await planner.search("관찰", spaces=["longterm"])
+    assert error.details["memory_space"] == "run::scratch"
+    await planner.search("관찰", spaces=["local::longterm"])
     await planner.search("관찰")  # 지정하지 않으면 회수된 run space 만 건너뛴다
-    assert {s["alias"] for s in await planner.spaces()} >= {"longterm"}
-    assert "scratch" not in {s["alias"] for s in await planner.spaces()}
+    assert {s["space"] for s in await planner.spaces()} >= {"local::longterm"}
+    assert "run::scratch" not in {s["space"] for s in await planner.spaces()}
 
 
 async def test_another_graphs_run_alias_does_not_shadow_a_group_space(tmp_path):
@@ -217,15 +219,15 @@ async def test_another_graphs_run_alias_does_not_shadow_a_group_space(tmp_path):
         stack.start()
         await stack.settled()
 
-        await stack.agent(PLANNER).read("knowledge")
+        await stack.agent(PLANNER).read("group::knowledge")
 
 
 async def test_a_node_of_a_run_without_run_spaces_keeps_the_run_as_provenance(stack):
     stack.manager.acquire(make_mission(), run_id="run-2")  # run space 를 선언하지 않은 그래프
     await stack.settled()
 
-    node = await stack.agent(PLANNER, run_id="run-2").append("longterm", **fact())
-    outsider = await stack.agent(WRITER, run_id="run-2").append("longterm", **fact())
+    node = await stack.agent(PLANNER, run_id="run-2").append("local::longterm", **fact())
+    outsider = await stack.agent(WRITER, run_id="run-2").append("local::longterm", **fact())
 
     assert node.source.run_id == "run-2"
     assert outsider.source.run_id is None
@@ -246,13 +248,13 @@ async def test_a_malformed_run_space_from_the_registry_closes_to_refusal(stack, 
     await stack.settled()
 
     async def broken(credential: str, run_id: str):
-        return True, {"scratch": "not a module ref"}, {}, DecisionSource.FRESH
+        return True, {"scratch": "not a module ref"}, (), DecisionSource.FRESH
 
     monkeypatch.setattr(stack.client, "run_participation", broken)
     planner = stack.agent(PLANNER)
 
-    assert (await refused(planner.append("scratch", **fact()))).code == ErrorCode.MEM_001
-    stored = await planner.append("longterm", **fact())
+    assert (await refused(planner.append("run::scratch", **fact()))).code == ErrorCode.MEM_001
+    stored = await planner.append("local::longterm", **fact())
     assert stored.source.run_id == RUN, "출처의 run 은 노드 답대로 남는다"
 
 
@@ -263,16 +265,16 @@ async def test_an_ended_runs_space_refuses_writes_and_keeps_reads(stack):
     stack.start()
     await stack.settled()
     planner = stack.agent(PLANNER)
-    stored = await planner.append("scratch", **fact())
+    stored = await planner.append("run::scratch", **fact())
 
     stack.manager.release(RUN, RunStatus.COMPLETED)
     await stack.settled()
 
-    assert (await refused(planner.append("scratch", **fact("b")))).code == ErrorCode.MEM_001
-    assert [e.entry_id for e in await planner.read("scratch")] == [stored.entry_id]
-    await planner.search("관찰", spaces=["scratch"])
-    modes = {s["alias"]: s["mode"] for s in await planner.spaces()}
-    assert modes["scratch"] == "ro"
+    assert (await refused(planner.append("run::scratch", **fact("b")))).code == ErrorCode.MEM_001
+    assert [e.entry_id for e in await planner.read("run::scratch")] == [stored.entry_id]
+    await planner.search("관찰", spaces=["run::scratch"])
+    modes = {s["space"]: s["mode"] for s in await planner.spaces()}
+    assert modes["run::scratch"] == "ro"
 
 
 # --- 완료 조건 3 — 참여자가 아닌 신원 ------------------------------------------------
@@ -283,9 +285,9 @@ async def test_an_agent_that_is_not_a_node_is_refused(stack):
     await stack.settled()
     writer = stack.agent(WRITER)  # make_mission 의 노드는 planner · researcher 뿐이다
 
-    assert (await refused(writer.append("scratch", **fact()))).code == ErrorCode.MEM_001
-    assert (await refused(writer.read("scratch"))).code == ErrorCode.MEM_001
-    assert "scratch" not in {s["alias"] for s in await writer.spaces()}
+    assert (await refused(writer.append("run::scratch", **fact()))).code == ErrorCode.MEM_001
+    assert (await refused(writer.read("run::scratch"))).code == ErrorCode.MEM_001
+    assert "run::scratch" not in {s["space"] for s in await writer.spaces()}
 
 
 async def test_a_non_participant_cannot_stamp_the_run_on_its_own_memory(stack):
@@ -293,7 +295,7 @@ async def test_a_non_participant_cannot_stamp_the_run_on_its_own_memory(stack):
     stack.start()
     await stack.settled()
 
-    stored = await stack.agent(WRITER).append("longterm", **fact())
+    stored = await stack.agent(WRITER).append("local::longterm", **fact())
 
     assert stored.source.run_id is None
 
@@ -323,7 +325,7 @@ async def test_an_identity_deployed_for_another_graph_is_refused(stack):
     await stack.settled()
     other = stack.agent(PLANNER, graph=FEED_MONITOR)
 
-    assert (await refused(other.append("scratch", **fact()))).code == ErrorCode.MEM_001
+    assert (await refused(other.append("run::scratch", **fact()))).code == ErrorCode.MEM_001
 
 
 async def test_a_direct_run_has_no_run_space(stack):
@@ -340,15 +342,15 @@ async def test_a_direct_run_has_no_run_space(stack):
     await stack.settled()
     planner = stack.agent(PLANNER, run_id="direct-1")
 
-    assert (await refused(planner.append("scratch", **fact()))).code == ErrorCode.MEM_001
-    stored = await planner.append("longterm", **fact())
+    assert (await refused(planner.append("run::scratch", **fact()))).code == ErrorCode.MEM_001
+    stored = await planner.append("local::longterm", **fact())
     assert stored.source.run_id is None
 
 
 async def test_an_unknown_run_is_refused(stack):
     await stack.settled()
 
-    error = await refused(stack.agent(PLANNER, run_id="never-ran").read("scratch"))
+    error = await refused(stack.agent(PLANNER, run_id="never-ran").read("run::scratch"))
 
     assert error.code == ErrorCode.MEM_001
 
@@ -360,13 +362,13 @@ async def test_while_the_registry_is_down_an_uncached_run_space_is_refused(stack
     stack.start()
     planner = stack.agent(PLANNER)
     await stack.settled()
-    await planner.read("longterm")  # 신원이 캐시된다 — run space 판정은 아직 없다
+    await planner.read("local::longterm")  # 신원이 캐시된다 — run space 판정은 아직 없다
 
     stack.registry_down = True
     await until(lambda: not stack.client._feed_alive)  # noqa: SLF001
     await asyncio.sleep(0.1)
 
-    assert (await refused(planner.append("scratch", **fact()))).code == ErrorCode.ACC_002
+    assert (await refused(planner.append("run::scratch", **fact()))).code == ErrorCode.ACC_002
 
 
 # --- 완료 조건 5 — 신원이 헤더 · 본문보다 먼저 ------------------------------------------
@@ -389,7 +391,7 @@ async def test_a_malformed_header_is_val_002_without_the_value(stack):
 
     response = await stack.http.post(
         "/v1/read",
-        json={"space": "longterm"},
+        json={"space": "local::longterm"},
         headers={"authorization": f"Bearer {credential}", MEMORY_RUN_HEADER: "%20run-1"},
     )
 
@@ -408,7 +410,7 @@ async def test_a_header_that_is_not_canonical_percent_encoding_is_val_002_withou
 
     response = await stack.http.post(
         "/v1/read",
-        json={"space": "longterm"},
+        json={"space": "local::longterm"},
         headers={
             "authorization": f"Bearer {credential}",
             MEMORY_RUN_HEADER.encode(): header.encode(),
@@ -428,13 +430,13 @@ async def test_a_non_ascii_run_id_round_trips_through_search_recall_and_append(s
     await stack.settled()
     planner = stack.agent(PLANNER, run_id=run)
 
-    stored = await planner.append("scratch", **fact())
+    stored = await planner.append("run::scratch", **fact())
     assert stack.memory.indexer.drain() > 0  # 색인은 비동기다 — 큐를 비워 검색되게 한다
-    found = await planner.search("관찰", spaces=["scratch"])
+    found = await planner.search("관찰", spaces=["run::scratch"])
     recalled = await planner.access.recall_for_task(
         "관찰", policy=RecallSpec(min_score=0.0), run_id=run
     )
-    assert [hit.space for hit in found] == [f"run:{run}:scratch"]
+    assert [hit.space for hit in found] == ["run::scratch"]
     assert "run 안의 관찰" in recalled
 
     assert stored.space == f"run:{run}:scratch"
@@ -462,13 +464,13 @@ async def test_token_mode_ignores_a_valid_header_and_still_checks_its_form():
     http = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://memory")
     try:
         stored = await HttpMemoryAccess(base_url="http://memory", token=secret, client=http).append(
-            "longterm", run_id=RUN, **fact()
+            "local::longterm", run_id=RUN, **fact()
         )
         assert stored.source.run_id is None, "토큰 모드의 토큰은 run 을 모른다"
 
         error = await refused(
             HttpMemoryAccess(base_url="http://memory", token=secret, client=http).read(
-                "longterm", run_id="bad\nrun"
+                "local::longterm", run_id="bad\nrun"
             )
         )
         assert error.code == ErrorCode.VAL_002
@@ -494,7 +496,7 @@ SOURCE_SPACE = f"run:{RUN}:scratch"
 
 
 def fork_of(stack: Stack, source: str = RUN, run_id: str = FORK) -> str:
-    """원본의 ``scratch`` 를 ``origin.scratch`` 로 잇고 자기 ``scratch`` 도 선언한 fork 기록."""
+    """원본의 ``scratch`` 를 ``run:run-1:scratch`` 로 잇고 자기 ``scratch`` 도 선언한 fork 기록."""
     stack.runs.create(
         RunRecord(
             run_id=run_id,
@@ -504,28 +506,26 @@ def fork_of(stack: Stack, source: str = RUN, run_id: str = FORK) -> str:
             memory_spaces={"scratch": SCRATCH["ref"]},
             agents=(PLANNER, RESEARCHER),
         ),
-        inherited=[
-            InheritedSpace(run_id, "origin.scratch", source, "scratch", f"run:{source}:scratch")
-        ],
+        inherited=[InheritedSpace(run_id, source, "scratch", f"run:{source}:scratch")],
     )
     return run_id
 
 
-async def test_a_fork_node_reads_the_source_space_through_the_inherited_alias(stack):
+async def test_a_fork_node_reads_the_source_space_by_its_run(stack):
     stack.start()
     await stack.settled()
-    stored = await stack.agent(PLANNER).append("scratch", **fact("원본의 관찰"))
+    stored = await stack.agent(PLANNER).append("run::scratch", **fact("원본의 관찰"))
     stack.manager.release(RUN, RunStatus.COMPLETED)
     fork_of(stack)
     await stack.settled()
     forked = stack.agent(PLANNER, run_id=FORK)
 
-    found = await forked.read("origin.scratch")
+    found = await forked.read("run:run-1:scratch")
 
     assert [e.entry_id for e in found] == [stored.entry_id]
-    assert found[0].space == SOURCE_SPACE, "상속 별칭은 원본 space id 로 풀린다"
-    modes = {s["alias"]: s["mode"] for s in await forked.spaces()}
-    assert modes == {**modes, "origin.scratch": "ro", "scratch": "rw"}
+    assert found[0].space == SOURCE_SPACE, "상속 참조는 원본 space id 로 풀린다"
+    modes = {s["space"]: s["mode"] for s in await forked.spaces()}
+    assert modes == {**modes, "run:run-1:scratch": "ro", "run::scratch": "rw"}
 
 
 async def test_an_inherited_space_stays_read_only_even_when_the_registry_allows_rw(stack):
@@ -536,22 +536,22 @@ async def test_an_inherited_space_stays_read_only_even_when_the_registry_allows_
     await stack.settled()
     forked = stack.agent(PLANNER, run_id=FORK)
 
-    error = await refused(forked.append("origin.scratch", **fact()))
+    error = await refused(forked.append("run:run-1:scratch", **fact()))
 
     assert error.code == ErrorCode.MEM_001
-    assert {s["alias"]: s["mode"] for s in await forked.spaces()}["origin.scratch"] == "ro"
-    # 원본 run 에서는 여전히 쓴다 — 강등은 fork 쪽 별칭에만
-    assert (await stack.agent(PLANNER).append("scratch", **fact())).space == SOURCE_SPACE
+    assert {s["space"]: s["mode"] for s in await forked.spaces()}["run:run-1:scratch"] == "ro"
+    # 원본 run 에서는 여전히 쓴다 — 강등은 fork 쪽 참조에만
+    assert (await stack.agent(PLANNER).append("run::scratch", **fact())).space == SOURCE_SPACE
 
 
 async def test_a_fork_reads_what_the_source_writes_after_the_fork(stack):
-    """시점 필터는 없다 — fork 뒤에 원본 run 이 쓴 기억도 상속 별칭으로 읽힌다 (의도된 동작)."""
+    """시점 필터는 없다 — fork 뒤에 원본 run 이 쓴 기억도 상속 참조로 읽힌다 (의도된 동작)."""
     stack.start()
     fork_of(stack)
     await stack.settled()
-    later = await stack.agent(PLANNER).append("scratch", **fact("fork 뒤의 관찰"))
+    later = await stack.agent(PLANNER).append("run::scratch", **fact("fork 뒤의 관찰"))
 
-    found = await stack.agent(PLANNER, run_id=FORK).read("origin.scratch")
+    found = await stack.agent(PLANNER, run_id=FORK).read("run:run-1:scratch")
 
     assert later.entry_id in [e.entry_id for e in found]
 
@@ -562,7 +562,7 @@ async def test_a_fork_writes_its_own_space_with_the_fork_as_provenance(stack):
     fork_of(stack)
     await stack.settled()
 
-    stored = await stack.agent(PLANNER, run_id=FORK).append("scratch", **fact())
+    stored = await stack.agent(PLANNER, run_id=FORK).append("run::scratch", **fact())
 
     assert stored.space == f"run:{FORK}:scratch"
     assert stored.source.run_id == FORK
@@ -586,7 +586,7 @@ async def test_a_search_without_aliases_covers_the_inherited_space(stack):
         for line in logs
         if line["event"] == "memory access" and line.get("op") == "search"
     }
-    assert {"scratch", "origin.scratch"} <= searched
+    assert {"run::scratch", "run:run-1:scratch"} <= searched
 
 
 async def test_a_fork_without_inherited_rows_does_not_see_the_source(stack):
@@ -605,22 +605,22 @@ async def test_a_fork_without_inherited_rows_does_not_see_the_source(stack):
     await stack.settled()
     forked = stack.agent(PLANNER, run_id=FORK)
 
-    assert (await refused(forked.read("origin.scratch"))).code == ErrorCode.MEM_001
-    assert "origin.scratch" not in {s["alias"] for s in await forked.spaces()}
+    assert (await refused(forked.read("run:run-1:scratch"))).code == ErrorCode.MEM_001
+    assert "run:run-1:scratch" not in {s["space"] for s in await forked.spaces()}
 
 
-async def test_an_inherited_alias_past_the_length_rule_from_the_registry_is_left_out(
+async def test_an_inherited_space_past_the_length_rule_from_the_registry_is_left_out(
     stack, monkeypatch
 ):
-    """레지스트리 답의 노출 별칭이 길이 규칙을 넘으면 그 행만 뺀다 — 미선언과 같은 MEM_001."""
+    """레지스트리 답의 space id 가 길이 규칙을 넘으면 그 행만 뺀다 — 미선언과 같은 MEM_001."""
     stack.start()
     await stack.settled()
-    long_alias = "origin." + "a" * MAX_TARGET_CHARS
+    long_alias = "a" * MAX_TARGET_CHARS
 
     async def answered(credential: str, run_id: str):
-        return True, {}, {long_alias: (RUN, "scratch")}, DecisionSource.FRESH
+        return True, {}, ((RUN, long_alias), (RUN, "scratch")), DecisionSource.FRESH
 
     monkeypatch.setattr(stack.client, "run_participation", answered)
     forked = stack.agent(PLANNER, run_id=FORK)
 
-    assert long_alias not in {s["alias"] for s in await forked.spaces()}
+    assert long_alias not in {s["space"] for s in await forked.spaces()}

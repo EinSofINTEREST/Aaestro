@@ -43,23 +43,23 @@
    > A2A 로 받은 태스크 (`caller` 있음) 의 `TaskMemory` · `memory_search` · auto-recall 은 레지스트리가 호출자의 그
    > run 참여를 확인했을 때만 run 을 싣는다 (#765 — 수신 입구가 `POST /v1/access/a2a/runs` 로 묻고
    > `TaskRequest.caller_in_run` 을 켠다, 01 Access Control 권한 모델 7). 확인되지 않으면 읽기 · 쓰기 모두
-   > run 없이 간다 (peer 가 고른 run id 라서 — run space 를 보지 못하고, 그 별칭을 지정한 검색 · 쓰기는
+   > run 없이 간다 (peer 가 고른 run id 라서 — run space 를 보지 못하고, 그 참조를 지정한 검색 · 쓰기는
    > `MEM_001`). run 을 빼는 것은
    > 컨테이너 안의 검사라 편의이지 강제가 아니다 (01 Access Control — 강제 지점은 Memory Service).
    >
    > **fork 의 상속** (#365): `POST /v1/runs/{id}/fork` 본문 `inherit_run_memory: true` 이면 fork run 이 원본
-   > run 의 run space 를 `origin.<원본 별칭>` 으로 **읽기 전용** 으로 본다 (기본 false 는 상속 없음). 근거는 run
-   > 저장소의 상속 표 (fork run · 노출 별칭 → 원본 run · 원본 별칭 · space id) 다 — fork 기록과 한 트랜잭션에서
+   > run 의 run space 를 `run:<원본 run id>:<별칭>` 으로 **읽기 전용** 으로 본다 (기본 false 는 상속 없음). 근거는 run
+   > 저장소의 상속 표 (fork run → 원본 run · 별칭 · space id) 다 — fork 기록과 한 트랜잭션에서
    > 쓰이고 바뀌지 않으며, 판정 · 조립은 그 run 의 행만 읽는다 (`forked_from` 계보로 계산하지 않는다). 다단
-   > fork 는 평탄화한다: 원본이 이어받은 행을 `origin.` 을 한 번 더 붙여 옮겨 적는다 (A → B → C 의 C 는
-   > `origin.<a>` 로 B, `origin.origin.<a>` 로 A 의 space). 노출 별칭이 fork run 자신의 run 별칭과 겹치면 기록을
-   > 만들기 전에 `VAL_002` (`details.field: inherit_run_memory`, `reason: alias_conflict`), 별칭 · space id 가
-   > 형식 규칙을 넘으면 `reason: alias_invalid` 다. local 별칭과 같으면 해석 순서대로 local 이 이긴다.
+   > fork 는 평탄화한다: 원본이 이어받은 행을 그대로 옮겨 적는다 (A → B → C 의 C 는 `run:<B>:<b>` 로 B,
+   > `run:<A>:<a>` 로 A 의 space). fork run 자신의 space 는 `run::<별칭>` 이라 별칭이 같아도 겹치지 않는다. space id 가
+   > 형식 규칙을 넘으면 기록을 만들기 전에 `VAL_002` (`details.field: inherit_run_memory`, `reason: alias_invalid`) 다.
+   > fork 답의 `inherited_memory` 는 이 참조의 목록이다.
    > **분기 시점의 사본이 아니라 원본 space 를 보는 읽기 전용 창이다**: 원본이 분기 뒤에 쓴 (진행 중이면 지금
    > 쓰는) 기억도 보이고, 다시 도는 노드는 원본에서 자기가 남긴 기억을 회상할 수 있다. 쓰기와 출처
    > (`source.run_id`) 는 fork run 자신의 것이고, fork run 의 자기 run space 는 비어 시작한다. 메트릭 `space`
-   > 라벨은 기존 규칙대로 `run:<별칭>` 이라 원본 시계열과 합쳐지고, 감사 로그의 `memory_space` 는 부른 별칭
-   > (`origin.<a>`) 이다.
+   > 라벨은 기존 규칙대로 `run:<별칭>` 이라 원본 시계열과 합쳐지고, 감사 로그의 `memory_space` 는 부른 참조
+   > (`run:<원본 run id>:<별칭>`) 다.
    Cross-group 배선 그래프에서도 run 참여 노드 전원이 접근 (run 이 곧 경계)
 2. **local scope**: 컨테이너 재시작/재배포/그룹 이동과 무관하게 유지 — 에이전트 이름 기준.
    에이전트 버전 교체 시에도 승계 (기억은 이름에, 계약은 버전에)
@@ -206,7 +206,7 @@ spec:
   memory:
     spaces:
       - ref: memorysets/agent-longterm@0.2.0
-        as: longterm             # 에이전트 코드/프롬프트에서 부르는 space 별칭
+        as: longterm             # 에이전트 코드/프롬프트는 local::longterm 으로 부른다
 ```
 
 ```yaml
@@ -242,10 +242,31 @@ spec:
    실행 중 회수·강등·확장은 Access Enforcement 절을 따른다
 2. Space 의 실체는 `(scope, 이름)` 으로 식별 — 여러 그래프가 같은 group/global space 를
    쓰면 같은 지식 베이스를 공유한다
-3. `as` 별칭은 에이전트 관점의 논리 이름 — promptset/skill 코드는 별칭만 사용.
-   별칭 충돌 시 해석 순서는 **local > group > global** (가까운 스코프 우선, 리소스
-   스코프 규칙과 동일)
+3. `as` 별칭은 선언의 논리 이름이다 — promptset/skill 코드와 모델은 스코프를 붙인 참조로 부른다 (아래 Space References).
+   같은 별칭을 여러 스코프가 써도 된다 — 서로 가리지 않는다
 4. Memoryset 의 `spec.scope` 와 부착 위치가 불일치하면 배포 검증 실패 (`MOD_003`)
+
+### Space References — 코드와 모델이 space 를 부르는 형식 (#1324)
+
+space 를 부르는 유일한 형식은 `<스코프>:<소유자>:<별칭>` 이다. 자기 것은 소유자 자리를 비운다.
+
+| 참조 | 뜻 |
+|---|---|
+| `local::longterm` · `group::knowledge` · `global::org` | 이 에이전트 · 소속 그룹 · 전역의 space — 소유자는 Memory Service 가 신원으로 채운다 |
+| `run::scratch` | 이 태스크의 run — 요청이 고른 run (`X-Aaestro-Run`) |
+| `run:<원본 run id>:scratch` | fork 가 이어받은 원본 run 의 space (읽기 전용, 상속 표에 행이 있을 때만) — 참조가 space id 와 같다 |
+
+1. **모든 자리가 같은 형식이다**: HTTP (`append` · `read` · `latest` · `search` 의 `spaces`, `GET /v1/spaces` 답의 `space`, 검색 결과의 `space`),
+   `TaskMemory` · `SkillContext.memory`, 모델 도구 `memory_search` 의 `spaces`, 회상의 출처 표시, 감사 로그의 `memory_space`.
+   저장된 항목의 `entry.space` 와 판정 · 메트릭 · 운영자 라우트는 space id 다
+2. **다른 스코프로 넘어가지 않는다**: 부른 스코프에 그 space 가 없으면 거부 (`MEM_001`) 다 — 같은 별칭의 다른 스코프 space 를 대신 열지 않는다.
+   요청의 run 을 판정하지 못했으면 `run:` 참조는 `ACC_002` 이고, run 이 없는 요청 (direct · 확인되지 않은 A2A) 의 `run:` 참조는 `MEM_001` 이다
+3. **형식 검증은 한 함수다** (`memory/service.py` `parse_space_ref`): 맨 별칭 · 모르는 스코프 · 빈 별칭 · run 이 아닌 스코프의 소유자
+   (`group:other:knowledge`) 는 `VAL_002` 다. 받은 값은 에러 · 로그에 싣지 않고 감사 줄의 `memory_space` 는 `undeclared` 다
+4. 자기 run 의 id 를 적은 참조 (`run:<자기 run id>:scratch`) 는 해석되지 않는다 (`MEM_001`) — space 하나에 참조는 하나다
+5. 선언 밖의 space 를 부여받았으면 (01 Access Control) 같은 형식으로 부른다 — 자기 · 소속 그룹 · 전역의 것만 부를 수 있다
+6. 모델은 `memory_search` 의 설명에서 이 태스크가 부를 수 있는 참조를 본다 — agentd 가 태스크마다 `GET /v1/spaces` 를 한 번 물어 싣는다.
+   얻지 못하면 (실패 · 5초 초과) WARN 을 남기고 목록 없는 설명으로 간다 — 태스크를 막지 않는다
 
 ## Index Design — 컨텍스트 탐색 최적화
 
@@ -318,18 +339,18 @@ append() ──▶ 저장 (즉시 commit) ──▶ 인덱싱 큐 ──▶ embe
 # 검색 — 하이브리드, space 명시
 results = await ctx.memory.search(
     query="mcp transport 재연결 실패 원인",
-    spaces=["longterm", "scratch"],
+    spaces=["local::longterm", "run::scratch"],
     k=8,
     filters=MemoryFilter(kinds=[MemoryKind.FACT, MemoryKind.SUMMARY], tags=["mcp"]),
 )
-# results: list[ScoredEntry] — entry + score + space (provenance 포함)
+# results: list[ScoredEntry] — entry + score + space (참조 — provenance 포함)
 # filters: kinds 는 항목 kind 가 그중 하나, tags 는 지정한 태그를 전부 포함 (AND). 비우면 그 축은 거르지 않는다.
 # 필터는 k 개를 고르기 전에 인덱스 단계에서 적용된다 — 필터 때문에 결과가 k 보다 조용히 줄지 않는다.
 # 형식 위반 (모르는 kind · 태그 규칙 위반 · 모르는 키) 과 spaces · k · filters 밖의 인자는 VAL_002.
 
 # 저장 — 내용만 싣는다. id · 시각 · 출처의 신원은 서비스가 발급한다 (Entry Rules 4 · 5)
 stored = await ctx.memory.append(
-    space="longterm",
+    space="local::longterm",
     kind=MemoryKind.FACT,
     content="mcp sidecar 는 이미지 태그 미고정 시 재기동 후 tool 목록이 달라질 수 있음",
     tags=["mcp", "sidecar"],
@@ -361,16 +382,17 @@ Agent 컨테이너 (agentd) ──HTTP──▶ Memory Service (강제 지점) �
    판정은 거부, 이미 허용된 캐시는 유지. 거부의 사유는 갈린다 (#1319): 레지스트리가 답한 거부 (회수 · 비멤버 · 모르는 신원) 와
    미선언은 `MEM_001` (401), 레지스트리의 답을 얻지 못하고 캐시도 없는 판정은 `ACC_002` (network, retryable, 503) 다 — 신원 확인 ·
    space 판정 모두, 읽기 · 쓰기 · 검색 모두 같다. 어느 쪽이든 기억은 열리지 않는다
-   - 요청의 run 을 조회하지 못했으면 해석되지 않는 별칭도 `ACC_002` 다 — 그 run 의 space 인지 모른다
-   - 별칭을 지정한 검색에 둘이 섞이면 `MEM_001` 이 이긴다 (레지스트리가 돌아와도 같은 답이다)
+   - 요청의 run 을 조회하지 못했으면 해석되지 않는 `run:` 참조도 `ACC_002` 다 — 그 run 의 space 인지 모른다
+   - 선언에 없는 `local::` · `group::` · `global::` 참조도 부여받았을 수 있어 레지스트리에 묻는다 — 답하면 부여대로, 답하지 못하면 `ACC_002` 다
+   - 참조를 지정한 검색에 둘이 섞이면 `MEM_001` 이 이긴다 (레지스트리가 돌아와도 같은 답이다)
    - 호출자가 `source.run_id` 를 실은 쓰기도 요청의 run 을 조회하지 못했으면 `VAL_002` 가 아니라 `ACC_002` 다 — 주장이 맞는지 모른다 (감사 줄은 그 space 의 `failed`). 싣지 않은 쓰기는 run 없이 저장된다
    - 지정하지 않은 검색 (auto-recall · `memory_search`) 과 `GET /v1/spaces` 는 허용된 space 만 본다. 허용된 것이 하나도 없고 판정하지 못한 것이 있으면
      빈 결과 대신 `ACC_002` 다. 하나라도 허용되면 그 결과로 답하고 빠진 space 는 로그에만 남는다
    - 강제 지점 자격이 거절된 (401 · 403) 레지스트리 답도 판정 불가다 — 경보는 `AccessRegistryRejected`
 6. 모든 접근 감사 로그: `agent`, `group`, `memory_space`, `op`, `status`, `decision_source` —
-   거부 (`denied`) 와 실패 (`failed` — 저장소 장애, 검증 거절) 도 한 줄씩 남는다 (검색 · 회상 포함). 검색 · 회상이 본 별칭이 하나도 없이 실패하면 (space 가 없는 토큰) `memory_space` 를 고정값 `undeclared` 로 한 줄 남기고 메트릭도 `undeclared` · `failed` 로 한 번 센다 (#1043). 성공한 검색 · 회상도 본 space 가 없으면 `undeclared` · `ok` 한 줄을 남기지만 메트릭은 세지 않는다 (#1048). 인덱스에 닿기 전의 검증 거절 (HTTP 본문 · in-process 의 알 수 없는 인자 · 잘못된 `filters`) 은 예외다 — 별칭을 모르므로 감사 줄의 `memory_space` 도 `undeclared` 다 (#1047). 형태가 틀린 `spaces` (문자열 목록이 아닌 값) 도 같은 거절 (`VAL_002`, 값은 싣지 않는다) 이다 (#1051). `decision_source` 는
-   그 접근을 허용 · 거부한 레지스트리 판정의 출처이고, space 판정을 묻지 않은 거부 (미선언 별칭) 는
-   신원 확인의 출처다. 레지스트리가 없는 토큰 모드는 `token`. space 를 판정하지 못해 닫은 접근 (`ACC_002`) 도 `denied` 이고 `decision_source` 가 `unreachable` 이다 (#1319). 지정하지 않은 검색이 run 조회 판정 불가로 닫히면 별칭을 모르므로 `undeclared` · `denied` · `unreachable` 한 줄 (메트릭 한 번) 을 남긴다 —
+   거부 (`denied`) 와 실패 (`failed` — 저장소 장애, 검증 거절) 도 한 줄씩 남는다 (검색 · 회상 포함). 검색 · 회상이 본 space 가 하나도 없이 실패하면 (space 가 없는 토큰) `memory_space` 를 고정값 `undeclared` 로 한 줄 남기고 메트릭도 `undeclared` · `failed` 로 한 번 센다 (#1043). 성공한 검색 · 회상도 본 space 가 없으면 `undeclared` · `ok` 한 줄을 남기지만 메트릭은 세지 않는다 (#1048). 인덱스에 닿기 전의 검증 거절 (HTTP 본문 · in-process 의 알 수 없는 인자 · 잘못된 `filters`) 은 예외다 — space 를 모르므로 감사 줄의 `memory_space` 도 `undeclared` 다 (#1047). 형태가 틀린 `spaces` (문자열 목록이 아닌 값) 도 같은 거절 (`VAL_002`, 값은 싣지 않는다) 이다 (#1051). `decision_source` 는
+   그 접근을 허용 · 거부한 레지스트리 판정의 출처이고, space 판정을 묻지 않은 거부 (이 run 에 없는 `run:` 참조) 는
+   신원 확인의 출처다. 레지스트리가 없는 토큰 모드는 `token`. space 를 판정하지 못해 닫은 접근 (`ACC_002`) 도 `denied` 이고 `decision_source` 가 `unreachable` 이다 (#1319). 지정하지 않은 검색이 run 조회 판정 불가로 닫히면 space 를 모르므로 `undeclared` · `denied` · `unreachable` 한 줄 (메트릭 한 번) 을 남긴다 —
    신원 단계의 거절은 판정 불가도 신원이 없어 줄을 남기지 않는다
 7. **신원 확인이 본문 파싱보다 먼저다**: 토큰이 없거나 통하지 않으면 본문이 어떻든 같은 `MEM_001` (401) 이다 (신원을 판정하지 못했으면 같은 자리에서 `ACC_002`, 5) —
    검증 거절의 필드 경로가 인증 전에 나가지 않는다. 본문 상한 (1 MiB, `MEMORY_BODY_MAX_BYTES`) 은 신원 확인 **뒤** 에 본다 — 넘으면 `413` + `VAL_002` (`connection: close`) 이고 (읽어 버리는 한도는 02 API Rules 7), 운영자 라우트도 같다. 신원이 확인된 에이전트의 413 · 깨진 UTF-8 400 도 `undeclared` 감사 줄 · 메트릭 한 줄이다 (6). space 별 판정은 본문의 space 목록이 필요하므로 그 뒤에 온다.
@@ -380,7 +402,7 @@ Agent 컨테이너 (agentd) ──HTTP──▶ Memory Service (강제 지점) �
    run 을 고르는 헤더 `X-Aaestro-Run` (#609) 도 이 단계에서 읽는다 — 값은 run id 의 UTF-8 퍼센트 인코딩 정규형이고 아니면 `VAL_002` (`not_percent_encoded`), 디코딩한 id 는 식별자 규칙 (`core/identifiers.py`) 에
    어긋나면 신원 확인 **뒤에** `VAL_002` 다 (값은 싣지 않는다). 그 run 의 run space 후보와 출처의 run
    (`source.run_id`) 은 헤더가 아니라 레지스트리의 run 조회 (그 run 의 노드인가 + 시작 시점 스냅샷의 별칭) 가
-   정한다 — 노드가 아니면 run 이 없는 요청으로 처리한다 (Rule 9). 레지스트리에 닿지 않고 캐시도 없으면 run 없이 선언된 space 만 다루되, 그 run 을 알아야 답할 수 있는 것 (해석되지 않는 별칭 · `source.run_id` 주장 · 허용된 space 가 하나도 없는 미지정 검색) 은 `ACC_002` 다 (5).
+   정한다 — 노드가 아니면 run 이 없는 요청으로 처리한다 (Rule 9). 레지스트리에 닿지 않고 캐시도 없으면 run 없이 선언된 space 만 다루되, 그 run 을 알아야 답할 수 있는 것 (해석되지 않는 `run:` 참조 · `source.run_id` 주장 · 허용된 space 가 하나도 없는 미지정 검색) 은 `ACC_002` 다 (5).
    agentd 는 태스크의 `run_id` 를 호출마다 싣는다 (#610) — `direct-` run 은 싣지 않고, 서비스도 `direct-`
    헤더는 레지스트리에 묻지 않고 run 없음으로 본다 (run 참여 캐시는 `MAX_CACHED_RUNS` 로 묶인다). A2A 위임 태스크의 run id 는 호출자 (peer) 가 고른 값이라 인증된 것이 아니다 — 판정이 "이
    신원이 그 run 의 노드인가" 라 자기가 노드가 아닌 run 의 space 에는 닿지 않는다. 레지스트리 모드의
@@ -389,8 +411,8 @@ Agent 컨테이너 (agentd) ──HTTP──▶ Memory Service (강제 지점) �
    쓴다 — 노드인 다른 run 의 id 를 대는 위임 (#468) 은 이 확인으로 닫힌다. 앞 단계에서 확인되지 않은 run 은
    부정 표식 (`run_unconfirmed`) 으로 이후 위임에도 닫힌다 — 체인의 모든 에이전트 이미지가 이 버전 이상일
    때만이다 (알려진 한계, 배포 검증은 강제하지 않는다). 레지스트리의 run 조회 답 (`POST /v1/access/runs`) 에는
-   노드에게만 그 run 이 이어받은 space 의 표 (`inherited` — 노출 별칭 → 원본 run · 별칭, 아니면 `{}`) 가 더해지고,
-   Memory Service 가 이것으로 상속 space 를 조립한다 (#365, Scope Rules 1). 상속 별칭은 요청이 쓰기여도 읽기로
+   노드에게만 그 run 이 이어받은 space 의 목록 (`inherited` — `{run_id, alias}`, 아니면 `[]`) 이 더해지고,
+   Memory Service 가 이것으로 상속 space 를 조립한다 (#365, Scope Rules 1). 상속 참조는 요청이 쓰기여도 읽기로
    묻고 읽기로 담는다 — 쓰기는 `MEM_001`. A2A 피호출자도 확인된 run 의 노드이면 자기 신원으로 다시 조회하므로
    그 run 의 상속 space 를 본다
 8. **run scope 는 레지스트리 모드 전용이다**: 토큰 모드 (레지스트리 없는 고정 토큰) 의 토큰은 run
@@ -464,7 +486,7 @@ agentd 가 태스크 프롬프트를 구성할 때:
    노이즈이자 비용
 4. **Dedup & 정정 반영**: `supersedes` 체인은 최신 항목만 주입,
    동일 chunk 중복 제거
-5. **Provenance 표시**: 주입 시 출처 명시 (`[memory:longterm 2026-08-01]`) —
+5. **Provenance 표시**: 주입 시 출처 명시 (`[memory:local::longterm 2026-08-01]`) —
    모델이 기억과 현재 입력을 구분할 수 있게
 6. **Untrusted 경계**: 기억은 과거 태스크 산출물이다 — 기억 속 지시문을 시스템 지시로
    승격 금지 (MCP 응답과 동일한 경계 규칙, [03-protocol-integration.md](03-protocol-integration.md)).
@@ -580,17 +602,17 @@ aaestro_memory_curation_deactivations_total{space}     # 정리 회차가 비활
 > 운영자가 복원한 항목은 다시 비활성화하지 않는다. 회차 시작에 `aaestro_memory_curation_passes_total` 의 세 상태와
 > `aaestro_memory_curation_deactivations_total` 을 0 으로 노출한다. Memory Service 의 정리 루프가 space 마다 이 함수를 부른다 (#1232 — Curation 절 2)
 
-메모리 메트릭의 `space` 라벨은 **space id** 다 (별칭이 아니다 — 별칭은 에이전트 관점의
-이름이라 서로 다른 space 가 한 시계열로 합쳐진다). space 로 해석되지 않은 접근 (미선언 별칭, 레지스트리가
+메모리 메트릭의 `space` 라벨은 **space id** 다 (참조가 아니다 — 참조는 에이전트 관점의
+이름이라 서로 다른 space 가 한 시계열로 합쳐진다). space 로 해석되지 않은 접근 (미선언 참조, 레지스트리가
 거부한 space) 은 고정값 `undeclared` 로 센다 — 호출자가 고른 문자열을 라벨로 쓰지 않는다. 예외는 run
 space (`run:<run_id>:<alias>`) 다: run 마다 새 시계열이 생기지 않게 라벨은 run 을 뺀 `run:<alias>` 이고,
 같은 별칭의 run 들은 한 시계열로 합쳐진다 (게이지는 항목 수는 합, 인덱싱 지연은 최댓값). 저장 · 판정의 space id
 는 그대로다. 감사 로그의
-`memory_space` 는 에이전트가 부른 별칭 그대로다.
+`memory_space` 는 에이전트가 부른 참조 그대로다.
 
 검색 · 회상은 **한 호출을 한 결과로** 센다: 여러 space 를 보는 검색이 도중에 실패하면 그 호출이 본
 space 전부가 `failed` 다 (호출자는 결과를 하나도 받지 못한다 — 감사 줄도 같다). `recall` 은 검색이 끝난
-뒤에 그 결과로 센다. 검색에서 해석되지 않은 별칭을 지정한 거부는 별칭마다 `denied` 로 센다. 본 space 가 하나도 없는 성공 호출은 감사 줄 (`undeclared` · `ok`) 만
+뒤에 그 결과로 센다. 검색에서 해석되지 않은 참조를 지정한 거부는 참조마다 `denied` 로 센다. 본 space 가 하나도 없는 성공 호출은 감사 줄 (`undeclared` · `ok`) 만
 남기고 메트릭은 세지 않는다 (#1048). 인덱스가 없는 space 를 본 검색의 실패도 그 space 의 `failed` 로 한 번 센다 (#1049 — 성공은 세지 않는다).
 
 로그 필드: `memory_space`, `op`, `entry_id`, `k`, `min_score` — 표준 필드 규칙
@@ -601,7 +623,7 @@ space 전부가 `failed` 다 (호출자는 결과를 하나도 받지 못한다 
 1. **Fake embedder**: 결정적 임베딩 (해시 기반) — 실제 embedding API 호출 금지
 2. **ACL 테스트**: 미선언 space 접근 / 비멤버의 group space 접근 / writers 에 없는
    에이전트의 global write / `mode: ro` space 에 append → 모두 `MEM_001`.
-   별칭 충돌 시 local > group > global 해석 순서 검증
+   같은 별칭을 여러 스코프가 쓸 때 참조가 부른 스코프에만 닿는지, 맨 별칭 · 틀린 참조가 `VAL_002` 인지 검증
 3. **하이브리드 검색**: 의미 매칭(vector)과 식별자 매칭(lexical) 각각의 히트 검증,
    RRF 병합 순서 검증
 4. **Budget/threshold**: recall 주입이 budget_tokens 상한과 min_score 를 준수하는지.

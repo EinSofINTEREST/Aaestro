@@ -34,8 +34,9 @@ from aaestro.core.manifest import (
     MemorySpaceRef,
     MemorySpec,
 )
-from aaestro.memory.service import AccessToken, MemorySpace, access_undecided
+from aaestro.memory.service import AccessToken, MemorySpace, access_undecided, parse_space_ref
 from aaestro.memory.tokens import issue_token
+from aaestro.modules.memoryset import MemoryScope
 
 if TYPE_CHECKING:
     from aaestro.access.client import AccessClient
@@ -64,9 +65,13 @@ class Gate(Protocol):
         ...
 
     async def narrow(
-        self, presented: str, token: AccessToken, aliases: Sequence[str], *, write: bool
+        self, presented: str, token: AccessToken, refs: Sequence[str], *, write: bool
     ) -> AccessToken:
-        """The token cut down to what may be touched now, for these aliases."""
+        """The token cut down to what may be touched now, for these references.
+
+        Raises:
+            AaestroError: VALIDATION/``VAL_002`` if a reference is malformed.
+        """
         ...
 
 
@@ -83,7 +88,7 @@ class TokenGate:
         return self.tokens.resolve(presented)
 
     async def narrow(
-        self, presented: str, token: AccessToken, aliases: Sequence[str], *, write: bool
+        self, presented: str, token: AccessToken, refs: Sequence[str], *, write: bool
     ) -> AccessToken:
         return token
 
@@ -94,7 +99,7 @@ class RegistryGate:
 
     Attributes:
         client: 레지스트리 판정 클라이언트 — 캐시와 장애 시 동작은 거기 있다.
-        catalog: 별칭을 space 로 해석하는 선언 — 요청마다 읽어 그룹 이동 등이 바로 반영된다.
+        catalog: 참조를 space 로 해석하는 선언 — 요청마다 읽어 그룹 이동 등이 바로 반영된다.
     """
 
     client: AccessClient
@@ -113,7 +118,7 @@ class RegistryGate:
             # 모르는 신원과 폐기된 신원 — 무엇이 없는지 알려주지 않는다
             raise unauthorized("memory token is not recognised")
         run_spaces: MemorySpec | None = None
-        inherited: dict[str, tuple[str, str]] = {}
+        inherited: tuple[tuple[str, str], ...] = ()
         run_undecided = False
         if run_id is not None and run_id.startswith(DIRECT_RUN_PREFIX):
             # direct 태스크에는 run 이 없다 — 조회하지 않는다 (run 캐시가 태스크마다 자라지 않게)
@@ -129,7 +134,7 @@ class RegistryGate:
                 inherited = _inherited(agent, found)
             else:
                 run_id = None
-        # space 별 판정이 없는 접근 (미선언 별칭) 의 출처는 신원 확인의 출처다
+        # space 별 판정이 없는 접근 (미선언 참조) 의 출처는 신원 확인의 출처다
         return replace(
             self._declared(agent, run_id, run_spaces, inherited),
             decision_source=source.value,
@@ -137,18 +142,19 @@ class RegistryGate:
         )
 
     async def narrow(
-        self, presented: str, token: AccessToken, aliases: Sequence[str], *, write: bool
+        self, presented: str, token: AccessToken, refs: Sequence[str], *, write: bool
     ) -> AccessToken:
         allowed: list[MemorySpace] = []
         refusals: list[tuple[str, str]] = []
-        for alias in dict.fromkeys(aliases):
-            space = token.resolve(alias) or _addressed_by_id(alias)
+        for ref in dict.fromkeys(refs):
+            space = token.resolve(ref) or _undeclared(token, ref)
             if space is not None and not target_is_valid(space.space_id):
                 # 레지스트리가 400 으로 거절할 대상 — 묻지 않고 미선언처럼 거른다 (#812)
                 continue
             if space is None:
-                if token.run_undecided:
-                    refusals.append((alias, DecisionSource.UNREACHABLE.value))
+                # 다른 스코프의 같은 별칭으로 떨어지지 않는다 — 모르는 것은 모른다고 답한다 (#1319)
+                if token.run_undecided and ref.startswith(f"{MemoryScope.RUN}:"):
+                    refusals.append((ref, DecisionSource.UNREACHABLE.value))
                 continue  # 미선언 — 서비스가 MEM_001 로 거부하고 감사 로그를 남긴다
             # 이어받은 space 는 쓰기 요청이어도 읽기로 묻고 읽기로 담는다 (#365) — 판정이 rw 여도
             # (원본 run 의 노드이기도 한 신원) fork 가 원본에 쓰지 못하게. 쓰기는 서비스가 MEM_001
@@ -158,7 +164,7 @@ class RegistryGate:
             _log_decision(token.agent, space, verdict.allowed, verdict.source, mode)
             if not verdict.allowed:
                 # 거부된 space 는 토큰에서 빠진다 — 감사 줄이 판정 출처를 잃지 않게 따로 싣는다
-                refusals.append((alias, verdict.source.value))
+                refusals.append((ref, verdict.source.value))
                 continue
             # 판정이 곧 권한이다 — 선언의 mode/writers 대신 판정을 담는다
             allowed.append(
@@ -176,7 +182,7 @@ class RegistryGate:
         agent: str,
         run_id: str | None = None,
         run_spaces: MemorySpec | None = None,
-        inherited: Mapping[str, tuple[str, str]] | None = None,
+        inherited: Sequence[tuple[str, str]] = (),
     ) -> AccessToken:
         try:
             manifest = self.catalog.agent(agent)
@@ -216,19 +222,16 @@ def _run_spec(agent: str, spaces: Mapping[str, str]) -> MemorySpec:
     return MemorySpec(spaces=tuple(kept))
 
 
-def _inherited(agent: str, found: Mapping[str, tuple[str, str]]) -> dict[str, tuple[str, str]]:
-    """레지스트리 답의 상속 space — 별칭 · 원본이 space id 로 읽히지 않는 행은 뺀다 (#365).
+def _inherited(agent: str, found: Sequence[tuple[str, str]]) -> tuple[tuple[str, str], ...]:
+    """레지스트리 답의 상속 space — ``(원본 run, 별칭)`` 이 space id 가 아닌 행은 뺀다 (#365).
 
-    거부 쪽으로 닫는다: 뺀 별칭은 미선언과 같이 ``MEM_001`` 이다. 답의 값은 로그에 싣지 않는다.
+    거부 쪽으로 닫는다: 뺀 행은 미선언과 같이 ``MEM_001`` 이다. 답의 값은 로그에 싣지 않는다.
     """
-    kept = {
-        alias: (origin_run, origin_alias)
-        for alias, (origin_run, origin_alias) in found.items()
-        if _ALIAS.fullmatch(alias)
-        and target_is_valid(alias)
-        and _ALIAS.fullmatch(origin_alias)
-        and target_is_valid(f"run:{origin_run}:{origin_alias}")
-    }
+    kept = tuple(
+        (origin_run, alias)
+        for origin_run, alias in found
+        if origin_run and _ALIAS.fullmatch(alias) and target_is_valid(f"run:{origin_run}:{alias}")
+    )
     if len(kept) < len(found):
         log.warning(
             "inherited run spaces from the registry are malformed, leaving them out",
@@ -240,23 +243,22 @@ def _inherited(agent: str, found: Mapping[str, tuple[str, str]]) -> dict[str, tu
     return kept
 
 
-def _addressed_by_id(alias: str) -> MemorySpace | None:
-    """선언하지 않은 space 를 space id 로 부른 경우 — 부여받은 space 에 닿는 길 (#279).
+def _undeclared(token: AccessToken, ref: str) -> MemorySpace | None:
+    """선언에 없는 참조가 가리키는 space — 부여받은 space 에 닿는 길 (#279).
 
-    해석만 넓힌다: 허용 여부는 여전히 요청마다 레지스트리가 판정한다. 선언도 부여도 없으면 거부.
+    해석만 넓힌다: 허용 여부는 여전히 요청마다 레지스트리가 판정한다. 소유자는 신원이 정하므로
+    다른 에이전트 · 다른 그룹의 space 는 부를 수 없다. run space 는 부여 대상이 아니다.
+
+    Raises:
+        AaestroError: VALIDATION/``VAL_002`` if the reference is malformed.
     """
-    from aaestro.access.baselines import SPACE_ID
-    from aaestro.modules.memoryset import MemoryScope
-
-    matched = SPACE_ID.fullmatch(alias)
-    if matched is None:
-        return None
-    return MemorySpace(
-        alias=alias,
-        scope=MemoryScope(matched["scope"]),
-        owner=matched["owner"],
-        name=matched["alias"],
-    )
+    scope, alias = parse_space_ref(ref)
+    owner = {
+        MemoryScope.LOCAL: token.agent,
+        MemoryScope.GROUP: token.group,
+        MemoryScope.GLOBAL: RESERVED_GLOBAL_GROUP,
+    }.get(scope)
+    return MemorySpace(alias=alias, scope=scope, owner=owner) if owner else None
 
 
 def _log_decision(
@@ -266,7 +268,7 @@ def _log_decision(
         "agent": agent,
         "resource": ResourceKind.MEMORY.value,
         "target": space.space_id,
-        "memory_space": space.alias,
+        "memory_space": space.ref,
         "access_mode": mode.value,
         "decision": "allow" if allowed else "deny",
         "decision_source": source.value,

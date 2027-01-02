@@ -94,7 +94,7 @@ def _app(store: SqliteMemoryStore, indexer: IndexRegistry, **worker):  # type: i
     )
     client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE_URL)
     access = HttpMemoryAccess(base_url=BASE_URL, token=tokens.issue(token), client=client)
-    return app, access, token.resolve("longterm").space_id  # type: ignore[union-attr]
+    return app, access, token.resolve("local::longterm").space_id  # type: ignore[union-attr]
 
 
 def _stack(store: SqliteMemoryStore, indexer: IndexRegistry):
@@ -137,7 +137,7 @@ async def test_health_answers_while_an_agent_route_is_blocked_in_the_store(stack
     access, _worker, store, _indexer, _space_id = stack
     store.gate.armed = True
     appending = asyncio.create_task(
-        access.append("longterm", kind=MemoryKind.FACT, content="waits in the store")
+        access.append("local::longterm", kind=MemoryKind.FACT, content="waits in the store")
     )
     await store.gate.wait_entered()
 
@@ -150,7 +150,7 @@ async def test_health_answers_while_an_agent_route_is_blocked_in_the_store(stack
 
 async def test_health_answers_while_an_operator_route_is_blocked_in_the_store(stack):
     access, _worker, store, _indexer, _space_id = stack
-    stored = await access.append("longterm", kind=MemoryKind.FACT, content="to deactivate")
+    stored = await access.append("local::longterm", kind=MemoryKind.FACT, content="to deactivate")
     store.gate.armed = True
     operating = asyncio.create_task(
         access.client.post(
@@ -173,7 +173,7 @@ async def test_health_answers_while_the_index_loop_drains():
     embedder = BlockingEmbedder()
     indexer = IndexRegistry(embedder=embedder)
     access, worker, _space_id = _stack(store, indexer)
-    await access.append("longterm", kind=MemoryKind.FACT, content="slow to embed")
+    await access.append("local::longterm", kind=MemoryKind.FACT, content="slow to embed")
     embedder.gate.armed = True
     indexing = asyncio.create_task(entry._index_loop(indexer, 0, worker))  # noqa: SLF001
     try:
@@ -198,13 +198,13 @@ async def test_an_append_during_a_drain_is_indexed_by_the_next_drain(stack):
     그 사이 넣은 항목이 덮이면 영원히 검색되지 않는다.
     """
     access, worker, _store, indexer, space_id = stack
-    await access.append("longterm", kind=MemoryKind.FACT, content="first, being indexed")
+    await access.append("local::longterm", kind=MemoryKind.FACT, content="first, being indexed")
     indexer.embedder.gate.armed = True  # type: ignore[attr-defined]
     draining = asyncio.create_task(on_worker(worker, indexer.drain))
     await indexer.embedder.gate.wait_entered()  # type: ignore[attr-defined]
 
     appending = asyncio.create_task(
-        access.append("longterm", kind=MemoryKind.FACT, content="second, sent mid drain")
+        access.append("local::longterm", kind=MemoryKind.FACT, content="second, sent mid drain")
     )
     await _until_queued_or_done(worker, appending)
     indexer.embedder.gate.release.set()  # type: ignore[attr-defined]
@@ -268,7 +268,7 @@ async def test_routes_and_the_index_loop_share_the_app_worker_however_assembled(
     store.append = append  # type: ignore[method-assign]
 
     async def serve(self) -> None:
-        await access.append("longterm", kind=MemoryKind.FACT, content="written during serve")
+        await access.append("local::longterm", kind=MemoryKind.FACT, content="written during serve")
 
     monkeypatch.setattr(entry.uvicorn.Server, "serve", serve)
     deployment = MemoryDeployment(app=app, indexer=indexer)
@@ -289,7 +289,9 @@ async def test_a_cancelled_handler_still_finishes_its_store_write(stack):
     assert await asyncio.to_thread(busy.wait, WAIT_S)
 
     request = asyncio.create_task(
-        access.append("longterm", kind=MemoryKind.FACT, content="written after the caller left")
+        access.append(
+            "local::longterm", kind=MemoryKind.FACT, content="written after the caller left"
+        )
     )
     await _until_queued_or_done(worker, request)
     request.cancel()
@@ -340,8 +342,8 @@ async def test_a_failing_job_whose_caller_was_cancelled_leaves_no_unretrieved_er
 async def test_a_real_sqlite_store_is_used_from_the_worker_thread(stack):
     """기동 스레드에서 연 SQLite 연결을 worker 스레드가 쓴다 — ``check_same_thread`` 면 실패한다."""
     access, _worker, store, _indexer, _space_id = stack
-    stored = await access.append("longterm", kind=MemoryKind.FACT, content="crosses threads")
-    read = await access.read("longterm")
+    stored = await access.append("local::longterm", kind=MemoryKind.FACT, content="crosses threads")
+    read = await access.read("local::longterm")
 
     assert [item.entry_id for item in read] == [stored.entry_id]
     assert store.threads and threading.current_thread().name not in store.threads

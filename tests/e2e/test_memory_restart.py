@@ -76,14 +76,14 @@ def post(path: str, body: dict) -> list | dict:
 
 
 def found() -> list[str]:
-    hits = post("/v1/search", {"query": "sidecar 이미지 태그 고정", "spaces": ["longterm"]})
+    hits = post("/v1/search", {"query": "sidecar 이미지 태그 고정", "spaces": ["local::longterm"]})
     assert isinstance(hits, list)
     return [hit["entry"]["content"] for hit in hits]
 
 
 def test_a_memory_survives_a_service_restart(memory):
     entry = {"kind": "fact", "content": FACT}
-    post("/v1/append", {"space": "longterm", "entry": entry})
+    post("/v1/append", {"space": "local::longterm", "entry": entry})
     until(lambda: FACT in found(), what="the fact indexed before the restart")
 
     docker("restart", MEMORY)

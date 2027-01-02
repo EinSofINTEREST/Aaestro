@@ -42,7 +42,7 @@ CALL = """
 import json, os, sys, urllib.error, urllib.parse, urllib.request
 op, run_id = sys.argv[1:3]
 query = sys.argv[4] if len(sys.argv) > 4 else "glaciers"
-space = sys.argv[5] if len(sys.argv) > 5 else "scratch"
+space = sys.argv[5] if len(sys.argv) > 5 else "run::scratch"
 body = {"space": space} if op == "append" else {"query": query, "spaces": [space]}
 if op == "append":
     body["entry"] = {"kind": "observation", "content": sys.argv[3]}
@@ -67,7 +67,7 @@ def call(
     run_id: str,
     content: str = CONTENT,
     query: str = "glaciers",
-    space: str = "scratch",
+    space: str = "run::scratch",
 ) -> tuple[int, object]:
     out = docker(
         "exec",
@@ -277,9 +277,9 @@ def test_node_task_writes_its_run_space_through_the_skill_and_the_next_task_reca
 def test_node_task_cannot_write_another_runs_space_through_the_skill(plane):
     """skill 의 `space` 로 다른 run 의 space id 를 지목해도 거부된다 (#884).
 
-    별칭 자리에 `run:<B>:scratch` 를 넣으면 게이트의 `narrow` 가 선언된 별칭으로도, 선언 없이 id 로
-    닿는 길 (`local|group|global` 만 받는다) 로도 풀지 못해 space 가 빠지고, 서비스가 미선언
-    별칭으로 `MEM_001` 을 낸다. B 는 실제로 진행 중인 run 이다 — 없는 run 이라 거부된 것이 아니다.
+    `run:<B>:scratch` 는 형식이 맞는 참조지만 A 가 이어받은 run 이 아니므로 게이트의 `narrow` 가
+    풀지 못하고, 서비스가 `MEM_001` 을 낸다. B 는 실제로 진행 중인 run 이다 —
+    없는 run 이라 거부된 것이 아니다.
     """
     suffix = uuid.uuid4().hex[:8]
     run_a, run_b = f"e2e-cross-a-{suffix}", f"e2e-cross-b-{suffix}"
@@ -347,6 +347,7 @@ def test_a_fork_inheriting_run_memory_reads_the_source_space_read_only(durable_p
     suffix = uuid.uuid4().hex[:8]
     source, inheriting, plain = f"e2e-src-{suffix}", f"e2e-fork-{suffix}", f"e2e-plain-{suffix}"
     content = f"source scratch note {suffix}"
+    inherited = f"run:{source}:scratch"
     status, record = api("POST", "/v1/deployments", {"graph": FEED_MONITOR})
     assert status == 201, record
     status, run = api(
@@ -368,27 +369,27 @@ def test_a_fork_inheriting_run_memory_reads_the_source_space_read_only(durable_p
         {"checkpoint": checkpoint, "inherit_run_memory": True, "run_id": inheriting},
     )
     assert status == 202, forked
-    assert forked["inherited_memory"] == {"origin.scratch": f"run:{source}:scratch"}
+    assert forked["inherited_memory"] == [inherited]
 
-    # --- 상속 별칭으로 원본의 기억을 읽는다 (색인은 비동기)
+    # --- 원본 run 을 적은 참조로 원본의 기억을 읽는다 (색인은 비동기)
     def found() -> list | None:
-        code, hits = call("search", inheriting, query=content, space="origin.scratch")
+        code, hits = call("search", inheriting, query=content, space=inherited)
         assert code == 200, hits
         return [h for h in hits if h["entry"]["content"] == content] or None
 
-    hits = until(found, what="the source entry through origin.scratch", timeout_s=60)
-    assert hits[0]["space"] == f"run:{source}:scratch", hits[0]["space"]
+    hits = until(found, what="the source entry through the inherited reference", timeout_s=60)
+    assert hits[0]["space"] == inherited, hits[0]["space"]
 
     # --- 쓰기는 거부 — 상속 space 는 읽기 전용이다
-    code, body = call("append", inheriting, "fork write", space="origin.scratch")
+    code, body = call("append", inheriting, "fork write", space=inherited)
     assert code == 401 and body["code"] == "MEM_001", (code, body)
 
     # --- 음성 대조: 상속을 청하지 않은 fork 는 원본을 보지 못한다
     status, other = api(
         "POST", f"/v1/runs/{source}/fork", {"checkpoint": checkpoint, "run_id": plain}
     )
-    assert status == 202 and other["inherited_memory"] == {}, other
-    code, body = call("search", plain, query=content, space="origin.scratch")
+    assert status == 202 and other["inherited_memory"] == [], other
+    code, body = call("search", plain, query=content, space=inherited)
     assert code == 401 and body["code"] == "MEM_001", (code, body)
 
     drain_and_wait(inheriting)

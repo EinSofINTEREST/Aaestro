@@ -671,7 +671,10 @@ def test_memory_append_with_a_long_malformed_entry_does_not_echo_its_content():
     try:
         response = client.post(
             "/v1/append",
-            json={"space": "longterm", "entry": {"kind": "not-a-kind", "content": long_content}},
+            json={
+                "space": "local::longterm",
+                "entry": {"kind": "not-a-kind", "content": long_content},
+            },
         )
     finally:
         store.close()
