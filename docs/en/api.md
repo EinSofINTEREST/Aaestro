@@ -300,6 +300,12 @@ before it can be deployed. The targets are the `spec.runtime.egress` hosts, ever
 sha256 of the canonical JSON) and is kept in the account store's `external_approvals` table. Change a target and the
 fingerprint changes, so the approval is gone until it is given again. An operator-owned agent needs none.
 
+Each target is `{kind, target}` (plus `server` for `mcp` and `sidecar`), with `target` exactly as declared. When an
+`egress` or `mcp` host is written differently from the name that is actually decided and connected to, the target also
+carries `connects_to` with that name (`https://ｅvil.example/mcp` → `evil.example`, a port other than 443 included);
+`connects_to: null` means the host has no such name, so nothing can connect to it (#1303). The field is absent when the
+names are the same, and it is not part of the fingerprint.
+
 | Route | Who | Meaning |
 |---|---|---|
 | `GET /v1/external-access` | operator | agents with outside reach, each `{agent, owner, state, targets, fingerprint}` — `state` is `pending` or `approved` |
@@ -2477,7 +2483,9 @@ Everything the operator needs to narrow one agent's permissions, in one answer �
   ceiling entries stay. `server/*` stands for every tool of a remote MCP server without
   `allowed_tools`; it is not a target you can revoke — revoke `server/tool` or the server's host.
 - `ceilings` — the expansion ceilings of the agent's group and `global`, by the group that declares
-  them.
+  them. When an `egress` entry is written differently from the name that is decided, the ceiling also carries
+  `egress_connects_to` (entry → that name, or `null` when it has none, #1303). Ceilings are compared as written, so
+  such an entry covers nothing until it is written as that name.
 - `denials` — the last 50 refusals the registry decided for this agent, newest first. They live in
   the control plane's memory and start empty after a restart. A refusal an enforcement point
   answered from its cache is not here.

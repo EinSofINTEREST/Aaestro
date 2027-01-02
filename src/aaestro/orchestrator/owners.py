@@ -77,7 +77,7 @@ def external_access(store: SqliteAccountStore | None, manifest: AgentManifest) -
     운영자 소유 · 대상 없음 · 계정 저장소 없는 구성은 ``not_required`` 다. 승인은 지금 지문과
     같을 때만 ``approved`` — 대상이 바뀌면 다시 ``pending`` 이다.
     """
-    from aaestro.deploy import external_fingerprint, external_targets
+    from aaestro.deploy import external_fingerprint, external_targets, shown_targets
 
     targets = external_targets(manifest)
     fingerprint = external_fingerprint(targets)
@@ -85,7 +85,7 @@ def external_access(store: SqliteAccountStore | None, manifest: AgentManifest) -
     if store is not None and targets and store.owner("agent", manifest.name) != OPERATOR:
         approved = store.external_approval(manifest.name) == fingerprint
         state = "approved" if approved else "pending"
-    return {"state": state, "targets": targets, "fingerprint": fingerprint}
+    return {"state": state, "targets": shown_targets(targets), "fingerprint": fingerprint}
 
 
 def _owns(store: SqliteAccountStore, principal: str, kind: str, key: str) -> bool:

@@ -22,6 +22,7 @@ import structlog
 from fastapi import APIRouter, Body, FastAPI, HTTPException, Query, Request, Response, status
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from aaestro.access.baselines import connects_to
 from aaestro.access.model import (
     MAX_CREDENTIAL_CHARS,
     MAX_TARGET_CHARS,
@@ -626,6 +627,12 @@ def _enforcer_or_agent(registry: AccessRegistry, enforcer_token: str | None) -> 
     return check
 
 
+def _egress_names(egress: tuple[str, ...]) -> dict[str, dict[str, str | None]]:
+    """상한에 적힌 이름과 판정하는 이름이 다른 항목만 — 상한은 적힌 그대로 비교한다 (#1303)."""
+    names = {written: shown["connects_to"] for written in egress if (shown := connects_to(written))}
+    return {"egress_connects_to": names} if names else {}
+
+
 def _mount_operator(api: APIRouter, registry: AccessRegistry) -> None:
     @api.get("/v1/access/agents/{name}")
     async def agent_rules(name: str) -> dict[str, Any]:
@@ -649,7 +656,11 @@ def _mount_operator(api: APIRouter, registry: AccessRegistry) -> None:
                 for target, mode in entries
             ],
             "ceilings": [
-                {"group": group, **ceiling.model_dump(mode="json")}
+                {
+                    "group": group,
+                    **ceiling.model_dump(mode="json"),
+                    **_egress_names(ceiling.egress),
+                }
                 for group, ceiling in registry.ceilings(name).items()
             ],
             "denials": [

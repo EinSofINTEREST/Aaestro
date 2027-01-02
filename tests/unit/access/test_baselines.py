@@ -465,3 +465,32 @@ def test_only_spec_decision_declares_a_decision_provider(tmp_path):
     assert baseline.allows(GHOST, "jev", None) is False
     # 결정 provider 는 egress 판정 공간에 들어가지 않는다
     assert EgressBaseline.declared(catalog.agent(TRIAGER)) == frozenset()
+
+
+@pytest.mark.parametrize(
+    ("written", "shown"),
+    [
+        # 같은 이름이면 더하지 않는다 — 포트 · 대소문자는 이름이 아니다
+        ("https://mcp.corp.example/s", {}),
+        ("https://MCP.Corp.example:8443/s", {}),
+        ("http://lab.internal/mcp", {}),
+        ("https://[2001:db8::1]:8443/s", {}),
+        ("api.search.example.com", {}),
+        ("api.search.example.com:443", {}),
+        ("api.search.example.com:8443", {}),
+        ("2001:db8::1", {}),
+        # 다르면 판정하는 이름을 함께
+        ("https://ｅvil.example/mcp", {"connects_to": "evil.example"}),
+        ("http://한글.example/mcp", {"connects_to": "xn--bj0bj06e.example:80"}),
+        ("한글.example:8443", {"connects_to": "xn--bj0bj06e.example:8443"}),
+        ("1572395042", {"connects_to": "93.184.216.34"}),
+        # 바꿀 수 없으면 그 사실을
+        ("https://a..b/s", {"connects_to": None}),
+        (f"https://{'가' * 64}.example/s", {"connects_to": None}),
+        ("a..b", {"connects_to": None}),
+    ],
+)
+def test_connects_to_names_the_decided_host_only_when_it_differs(written, shown):
+    from aaestro.access.baselines import connects_to
+
+    assert connects_to(written) == shown

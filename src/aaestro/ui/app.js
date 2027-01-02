@@ -14,6 +14,14 @@ const el = (tag, props = {}, children = []) => {
 const problemItem = (p) => el("li", { textContent: `${p.path}: ${p.code} ${p.message}${p.reason ? ` (${p.reason})` : ""}` },
   (p.errors || []).length ? [el("ul", {}, p.errors.map((e) => el("li", { textContent: `${e.field}: ${e.problem}` })))] : []);
 
+// 외부 접속 대상 한 줄 — 적힌 표기와, 서버가 다르다고 알린 실제 연결 이름 (#1303).
+// 적힌 표기는 bdi 로 가둔다 — 글 방향 제어 문자가 뒤에 오는 실제 이름의 표시를 뒤집지 못하게
+const targetItem = (t) => el("li", {}, [`${t.kind}${t.server ? ` · ${t.server}` : ""} · `, el("bdi", { textContent: t.target }),
+  ...(t.connects_to === undefined ? [] : [t.connects_to === null ? " — 연결할 수 없는 호스트 이름입니다 (ASCII 이름으로 바꿀 수 없음)"
+    : ` → 실제 연결: ${t.connects_to}`])]);
+// 선언 전문 (JSON) 아래에는 표기와 실제 이름이 다른 대상만 적는다
+const renamedTargets = (agent) => (agent?.external_access?.targets || []).filter((t) => t.connects_to !== undefined).map(targetItem);
+
 // 모든 클라이언트가 같은 401 처리를 쓴다 — 세션이 끝나면 어느 호출이든 로그인 양식을 되살린다
 // 교체된 옛 클라이언트의 늦은 401 은 무시한다 — 새로 로그인한 세션 화면을 지우지 않게.
 // Bearer 토큰 거부는 세션 만료가 아니다 — 토큰이 있으면 서버가 쿠키를 보지 않으므로 (control.py
@@ -328,7 +336,8 @@ function fill(selector, items, label, detail, badge = () => null) {
       const state = item.external_access?.state;
       const badgeText = badge(item);
       return el("li", { onclick: async () => {
-      try { $("#catalog-detail").textContent = JSON.stringify(await detail(item), null, 2); $("#catalog-detail").className = "detail"; }
+      try { $("#catalog-detail").textContent = JSON.stringify(await detail(item), null, 2); $("#catalog-detail").className = "detail";
+        $("#catalog-detail-names").replaceChildren(...renamedTargets(item)); }
       catch (err) { report(err); }
       } }, [el("span", { textContent: label(item) }), ...(badgeText ? [el("span", {
         className: `external-badge external-badge-${state}`, textContent: badgeText,
@@ -708,6 +717,7 @@ async function refreshAgentHidden() {
   const hidden = hiddenDeclarations(base, form);
   $("#agent-hidden").hidden = !hidden;
   $("#agent-hidden-json").textContent = hidden ? JSON.stringify(hidden, null, 2) : "";
+  $("#agent-hidden-names").replaceChildren(...renamedTargets(catalog.agents.find((a) => a.name === form.name)));
   $("#agent-notices").replaceChildren(...modelChangeNotices(base, form)
     .map((text) => el("li", { className: "warning", textContent: `경고: ${text}` })));
   if (failure) report(failure); // 오래된 원본을 그대로 두지 않고 비운 뒤 알린다
@@ -1815,9 +1825,7 @@ async function loadExternalAccess(message = "") {
       const name = agentShown(item.agent);
       const heading = name === item.agent ? item.agent : `${name} · ${item.agent}`;
       const state = item.state === "approved" ? "외부 접속 승인됨" : "외부 접속 승인 대기";
-      const targets = (item.targets || []).map((target) => el("li", {
-        textContent: `${target.kind}${target.server ? ` · ${target.server}` : ""} · ${target.target}`,
-      }));
+      const targets = (item.targets || []).map(targetItem);
       const button = el("button", {
         type: "button", className: item.state === "approved" ? "danger" : "",
         textContent: item.state === "approved" ? "승인 회수" : "외부 접속 승인",

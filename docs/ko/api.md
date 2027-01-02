@@ -260,6 +260,11 @@ authoring 라우트 (#1108), "사용자 배포와 상한" 의 배포 라우트 (
 `external_approvals` 표에 둔다. 대상이 바뀌면 지문이 바뀌어 다시 승인하기 전까지 승인이 풀린다.
 운영자 소유 에이전트는 승인 대상이 아니다.
 
+대상은 `{kind, target}` (`mcp` · `sidecar` 는 `server` 도) 이고 `target` 은 선언에 적힌 그대로다. `egress` · `mcp` 의
+호스트 표기가 실제로 판정하고 연결하는 이름과 다르면 그 이름을 `connects_to` 로 함께 싣는다
+(`https://ｅvil.example/mcp` → `evil.example`, 443 이 아닌 포트 포함). `connects_to: null` 은 그런 이름으로 바꿀 수 없는
+호스트라 아무 데도 연결할 수 없다는 뜻이다 (#1303). 두 이름이 같으면 필드가 없고, 지문에는 들어가지 않는다.
+
 | 라우트 | 누가 | 뜻 |
 |---|---|---|
 | `GET /v1/external-access` | 운영자 | 외부 접속이 있는 에이전트, 항목마다 `{agent, owner, state, targets, fingerprint}` — `state` 는 `pending` 또는 `approved` |
@@ -2213,7 +2218,9 @@ run · 별칭이고, Memory Service 가 이것을 `run:<원본 run>:<별칭>` �
   나머지 상한 항목은 남는다. `server/*` 는 `allowed_tools` 없는 원격 MCP
   서버의 모든 도구를 뜻하는 표시이고 회수 대상이 아니다 — `server/tool` 이나 그 서버의 호스트를
   회수한다.
-- `ceilings` — 소속 그룹과 `global` 의 확장 상한을, 선언한 그룹 이름과 함께.
+- `ceilings` — 소속 그룹과 `global` 의 확장 상한을, 선언한 그룹 이름과 함께. `egress` 항목의 표기가 판정하는 이름과
+  다르면 `egress_connects_to` (항목 → 그 이름, 바꿀 수 없으면 `null`) 도 실린다 (#1303). 상한은 적힌 그대로 비교하므로
+  그런 항목은 그 이름으로 고쳐 적기 전까지 아무것도 덮지 않는다.
 - `denials` — 레지스트리가 이 에이전트에게 내린 최근 거부 50건, 새것부터. control plane 의 메모리에만
   있어 재시작하면 비어 있다. 강제 지점이 캐시로 답한 거부는 여기 오지 않는다.
 

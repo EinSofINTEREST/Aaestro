@@ -288,6 +288,52 @@ async def test_the_catalog_carries_external_access_for_owner_and_operator(app, a
         assert (await bob.get(f"/v1/agents/{agent}/external-access")).status_code == 404
 
 
+async def test_shown_targets_name_the_actual_host_without_changing_the_approval(
+    app, accounts, manager
+):
+    """적힌 표기와 실제 연결 이름이 다르면 함께 보이고, 지문은 적힌 선언 그대로다 (#1303)."""
+    urls = {
+        "ascii": "https://mcp.example/mcp",
+        "broken": "https://a..b/mcp",
+        "wide": "https://ｅvil.example/mcp",
+    }
+    document = reaching(agent_doc(ALPHA), HOST)
+    document["spec"]["mcp"] = {
+        "servers": [
+            {"name": name, "transport": "streamable-http", "url": url} for name, url in urls.items()
+        ]
+    }
+    async with session(app, accounts, "alice") as alice:
+        agent = await created(alice, "agents", document)
+        graph = await created(alice, "graphs", graph_doc(ALPHA, agent=agent))
+    shown = [
+        {"kind": "egress", "target": HOST},
+        {"kind": "mcp", "server": "ascii", "target": urls["ascii"]},
+        {"kind": "mcp", "server": "broken", "target": urls["broken"], "connects_to": None},
+        {"kind": "mcp", "server": "wide", "target": urls["wide"], "connects_to": "evil.example"},
+    ]
+    saved = manager.catalog.agent(agent)
+    declared = external_fingerprint(external_targets(saved))
+
+    (finding,) = manager.author.validate(
+        graphs=[manager.catalog.graph(graph)], with_saved_graphs=False, deploying=True
+    ).findings
+    assert finding.details["targets"] == shown
+
+    async with session(app, accounts, None) as ops:
+        (pending,) = (await ops.get("/v1/external-access")).json()["items"]
+        assert (pending["targets"], pending["fingerprint"]) == (shown, declared)
+        listed = {i["name"]: i for i in (await ops.get("/v1/agents")).json()["items"]}
+        assert listed[agent]["external_access"]["targets"] == shown
+        single = (await ops.get(f"/v1/agents/{agent}/external-access")).json()
+        assert single["targets"] == shown
+        approved = await ops.post(
+            f"/v1/agents/{agent}/external-access/approve", json={"fingerprint": declared}
+        )
+        assert (approved.status_code, approved.json()["targets"]) == (200, shown)
+    assert accounts.external_approval(agent) == declared
+
+
 # --- D. secrets 의 global 스코프 ---------------------------------------------------
 
 

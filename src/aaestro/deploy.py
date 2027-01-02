@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 import structlog
 from pydantic import ValidationError
 
-from aaestro.access.baselines import MODEL_PROVIDERS
+from aaestro.access.baselines import MODEL_PROVIDERS, connects_to
 from aaestro.core.decision import QuestionKind
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, field_problems
 from aaestro.core.manifest import RESERVED_GLOBAL_GROUP, agent_name, agent_ref_parts
@@ -114,6 +114,14 @@ def external_fingerprint(targets: Sequence[Mapping[str, str]]) -> str:
     """sha256 of the canonical JSON of ``targets`` — 대상이 바뀌면 승인이 풀린다."""
     canonical = json.dumps(list(targets), sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def shown_targets(targets: Sequence[Mapping[str, str]]) -> list[dict[str, str | None]]:
+    """``external_targets`` as shown (#1303) — 실제 연결 이름 (``connects_to``) 을 더한다.
+
+    지문은 이것이 아니라 ``external_targets`` 로 낸다 — 표시가 바뀌어도 승인이 풀리지 않는다.
+    """
+    return [{**t, **({} if t["kind"] == "sidecar" else connects_to(t["target"]))} for t in targets]
 
 
 _STATE_REF_PREFIX = "state."
@@ -1407,7 +1415,7 @@ class DeployValidator:
                         details={
                             "kind": "external_access_pending",
                             "agent": name,
-                            "targets": targets,
+                            "targets": shown_targets(targets),
                         },
                     )
                 )
@@ -1749,5 +1757,6 @@ __all__ = [
     "ValidationReport",
     "external_fingerprint",
     "external_targets",
+    "shown_targets",
     "validate_deployment",
 ]

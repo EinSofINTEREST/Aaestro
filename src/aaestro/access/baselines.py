@@ -575,6 +575,27 @@ def url_target(url: str) -> str | None:
     return target if target_is_valid(target) else None
 
 
+def connects_to(written: str) -> dict[str, str | None]:
+    """What a screen shows next to a declared URL or ``host[:port]`` (#1303) — 표시용이다.
+
+    Returns:
+        ``{}`` when the written host already is the decided name, ``{"connects_to": <target>}`` when
+        it is not, ``{"connects_to": None}`` when the host has no such name (nothing connects).
+    """
+    host: str | None = written.lower().removesuffix(f":{HTTPS_PORT}")
+    try:
+        if "://" in written:
+            target, host = url_target(written), urlsplit(written).hostname
+        else:
+            target = declared_egress_target(written)
+    except ValueError:
+        target = None
+    # 포트는 URL 의 스킴이 정하기도 한다 — 호스트만 견준다
+    if target is not None and host in (target, target.rpartition(":")[0].strip("[]")):
+        return {}
+    return {"connects_to": target}
+
+
 @dataclass(frozen=True)
 class McpToolBaseline:
     """Declared MCP tools the proxy terminates — ``server/tool`` (#282, #304).
@@ -638,6 +659,7 @@ __all__ = [
     "RunParticipation",
     "InheritedRunSpace",
     "RunRecords",
+    "connects_to",
     "declared_egress_target",
     "egress_target",
     "legacy_egress_target",
