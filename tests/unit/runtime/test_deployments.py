@@ -5985,6 +5985,50 @@ async def test_reattach_marks_lost_when_a_sidecar_cannot_be_restored(workspace, 
     assert f"mcp sidecars not restored: {ALPHA}" in (touched[0].error or "")
 
 
+@pytest.mark.parametrize("refreshed", [True, False])
+async def test_reattach_revokes_identities_when_a_sidecar_cannot_be_restored(
+    workspace, docker, healthy, refreshed
+):
+    """사이드카를 못 되살려 LOST 로 닫으면 신원을 회수한다 — 조건부 LOST 가 지면 둔다 (#1293)."""
+    with_sidecar(workspace)
+    store = InMemoryDeploymentStore()
+    first = sidecar_manager(workspace, docker, store)
+    registry = with_access(first)
+    record = await first.deploy(TWO)
+    await first.launcher.stop_all()
+    docker.remove(docker.find(sidecar_name(record)))
+
+    class NoPull(TrackingDocker):
+        def ensure_image(self, image: str) -> None:
+            if refreshed:
+                # 기다리는 사이 다른 매니저가 같은 배포를 READY 로 맞춰 적는다
+                stored = store.get(record.deployment_id)
+                store.upsert(dataclasses.replace(stored, updated_at=stored.updated_at + "+1"))
+            raise RuntimeError("registry down")
+
+    broken = NoPull()
+    broken.created, broken.removed, broken.started = docker.created, docker.removed, docker.started
+    second = sidecar_manager(workspace, broken, store)
+    second.access = registry
+
+    await second.reattach()
+
+    left = store.get(record.deployment_id)
+    credentials = [agent.access_credential for agent in record.agents]
+    assert len(credentials) == 2
+    if refreshed:
+        assert left.status == DeploymentStatus.READY
+        assert [registry.identify(c) for c in credentials] == [a.name for a in record.agents]
+    else:
+        assert left.status == DeploymentStatus.LOST
+        assert f"mcp sidecars not restored: {ALPHA}" in (left.error or "")
+        for credential in credentials:
+            with pytest.raises(AaestroError) as caught:
+                registry.identify(credential)
+            assert caught.value.code == ErrorCode.ACC_001
+    await second.launcher.stop_all()
+
+
 # --- 런타임 소유 경로와 겹치는 볼륨 (#524) ---------------------------------------------
 
 

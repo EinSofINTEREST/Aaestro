@@ -2082,12 +2082,14 @@ class DeploymentManager:
             {name: args for name, args in restart_args.items() if name in declared}
         )
         if unready:
-            await self._reattach_lost(
+            if await self._reattach_lost(
                 record,
                 f"mcp sidecars not restored: {', '.join(unready)}",
                 touched,
                 sidecars=True,
-            )
+            ):
+                # 붙이지 않은 컨테이너가 신원으로 메모리·peer·모델에 닿지 못하게 한다 (#1293)
+                self._revoke_orphaned_identities(record)
             return
         missing = []
         adopted: list[DeployedAgent] = []
