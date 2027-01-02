@@ -157,7 +157,7 @@ async def test_decide_over_limits_raises_dec_003_without_http(state, questions):
         ("http://api.typesafe.ai", {}),
         ("https://user:pw@api.typesafe.ai", {}),
         ("https://api.typesafe.ai?x=1", {}),
-        ("https://api.typesafe.ai", {"credential": "has space"}),
+        ("https://api.typesafe.ai", {"credential": "키-secret"}),
     ],
 )
 def test_constructor_rejects_unsafe_settings_with_cfg_001(base_url, kwargs):
@@ -166,7 +166,7 @@ def test_constructor_rejects_unsafe_settings_with_cfg_001(base_url, kwargs):
             base_url=base_url, model="m", credential=kwargs.get("credential", "k"), timeout_s=1
         )
     assert exc.value.code == "CFG_001"
-    assert "has space" not in str(exc.value)
+    assert "secret" not in str(exc.value)
 
 
 @pytest.mark.parametrize("base_url", ["http://127.0.0.1:8080", "http://fake-provider:8080"])

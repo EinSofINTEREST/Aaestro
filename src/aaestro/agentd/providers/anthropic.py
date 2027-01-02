@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 
 import anthropic
+import httpx2
 
 from aaestro.agentd.executor import (
     AssistantTurn,
@@ -36,8 +37,6 @@ from aaestro.core.errors import (
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-
-    import httpx2
 
     from aaestro.core.manifest import ModelConfig
 
@@ -100,12 +99,29 @@ def _is_context_overflow(err: anthropic.BadRequestError) -> bool:
     return any(phrase in text for phrase in _OVERFLOW_PHRASES)
 
 
+_AUTH_HEADERS = frozenset({b"x-api-key", b"authorization"})
+
+
+async def _auth_as_latin_1(request: httpx2.Request) -> None:
+    """SDK 는 헤더를 UTF-8 로 쓴다 — 자격은 프레임워크의 다른 클라이언트처럼 latin-1 로 (#1308)."""
+    request.headers = httpx2.Headers(
+        [
+            (name, value.decode().encode("latin-1") if name.lower() in _AUTH_HEADERS else value)
+            for name, value in request.headers.raw
+        ]
+    )
+
+
+def _http() -> httpx2.AsyncClient:
+    return anthropic.DefaultAsyncHttpxClient(event_hooks={"request": [_auth_as_latin_1]})
+
+
 class _CappedAnthropic(anthropic.AsyncAnthropic):
     """본문이 상한을 넘는 요청을 보내지 않는 SDK 클라이언트."""
 
     def __init__(self, *, agent: str, max_body_bytes: int) -> None:
         # provider SDK 재시도와 중복되면 backoff 가 곱해진다 (05 Retry Layering)
-        super().__init__(max_retries=0)
+        super().__init__(max_retries=0, http_client=_http())
         self._agent = agent
         self._max_body_bytes = max_body_bytes
 
@@ -138,7 +154,7 @@ class AnthropicModel:
             return
         if self.max_body_bytes is None:
             # provider SDK 재시도와 중복되면 backoff 가 곱해진다 (05 Retry Layering)
-            self.client = anthropic.AsyncAnthropic(max_retries=0)
+            self.client = anthropic.AsyncAnthropic(max_retries=0, http_client=_http())
         else:
             self.client = _CappedAnthropic(agent=self.agent, max_body_bytes=self.max_body_bytes)
 

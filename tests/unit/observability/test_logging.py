@@ -353,6 +353,52 @@ def test_authorization_schemes_are_redacted(scheme):
     assert "sk-super-secret-value" not in masked["header"]
 
 
+# 값에 올 수 있는 글자 — latin-1 의 \xa0 은 유니코드 공백이지만 헤더 값의 일부다 (#1308)
+ODD_TOKEN = "ab$cdef@h%7E~é\xa0한글\\x;SECRETTAIL"  # noqa: S105 — 테스트 값
+
+
+@pytest.mark.parametrize("scheme", ["Bearer", "Basic"])
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("sent ", " and failed: status=401"),
+        ("headers {'Authorization': '", "', 'x-kind': 'b'}"),
+        ('{"Authorization": "', '", "next": 1}'),
+        ('"{\\"Authorization\\": \\"', '\\", \\"next\\": 1}"'),
+        ("sent ", ", then failed"),
+        ("line one\n", "\nline three"),
+        ("sent ", ""),
+    ],
+)
+def test_the_whole_authorization_value_is_redacted_and_the_rest_kept(scheme, before, after):
+    masked = apply_mask({"detail": f"{before}{scheme} {ODD_TOKEN}{after}"})
+
+    assert masked["detail"] == f"{before}{scheme} {REDACTED}{after}"
+
+
+def test_a_secret_named_field_holding_an_authorization_value_is_redacted_whole():
+    """이름 패턴이 먼저 돌면 ``token=Bearer`` 까지만 가리고 값을 남긴다."""
+    masked = apply_mask({"detail": f"token=Bearer {ODD_TOKEN} next"})
+
+    assert "ab$" not in masked["detail"]
+    assert "SECRETTAIL" not in masked["detail"]
+    assert masked["detail"].endswith(" next")
+
+
+@pytest.mark.parametrize("json_output", [True, False])
+def test_an_authorization_value_never_reaches_the_log(capsys, json_output):
+    configure(level="INFO", json_output=json_output)
+    try:
+        raise ValueError(f"Bearer {ODD_TOKEN} refused by peer")
+    except ValueError:
+        get_logger("test").exception("call failed", header=f"Bearer {ODD_TOKEN}", kept="next")
+
+    out = capsys.readouterr().out
+    assert not [part for part in ("ab$", "@h", "7E", "SECRETTAIL") if part in out]
+    assert "refused by peer" in out
+    assert "next" in out
+
+
 def test_ordinary_strings_are_left_intact():
     """무해한 문자열까지 훼손하면 로그가 못 쓰게 된다."""
     masked = apply_mask({"event": "agent ready", "detail": "node=planner status=completed"})

@@ -20,6 +20,7 @@ from aaestro.core.errors import (
     raise_detached,
     require_encodable,
 )
+from aaestro.core.startup import bearer_headers
 from aaestro.memory.client import DEFAULT_TIMEOUT_S as MEMORY_RELAY_WAIT_S
 from aaestro.runtime.control import NOT_A_SEGMENT, is_path_segment
 
@@ -188,7 +189,7 @@ class ControlClient:
         self._base = base_url.rstrip("/")
         self._timeout_s = timeout_s
         # 값을 속성에 그대로 두지 않는다 — repr/로그로 새는 경로를 하나 줄인다
-        self._headers = {"authorization": f"Bearer {token}"} if token else {}
+        self._headers = bearer_headers(token) if token else None
 
     def _request(
         self,

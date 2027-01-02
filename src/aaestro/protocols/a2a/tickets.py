@@ -15,8 +15,8 @@ from dataclasses import dataclass, field
 
 import httpx
 
-from aaestro.access.client import registry_headers
 from aaestro.core.errors import ErrorCode
+from aaestro.core.startup import bearer_headers
 from aaestro.protocols.a2a.errors import a2a_error, unreachable
 
 TICKET_HEADER = "x-aaestro-a2a-ticket"
@@ -68,7 +68,7 @@ class TicketSource:
             response = await self._client().post(
                 "/v1/access/a2a/tickets",
                 json={"callee": callee},
-                headers=registry_headers(self.credential),
+                headers=bearer_headers(self.credential),
             )
         except httpx.TransportError as err:
             raise unreachable(self.agent, callee, reason="access registry unreachable") from err

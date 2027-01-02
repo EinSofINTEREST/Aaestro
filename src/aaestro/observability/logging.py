@@ -129,8 +129,10 @@ _SECRET_VALUE_PATTERN: Final = re.compile(
     """,
     re.IGNORECASE | re.VERBOSE,
 )
+# 값은 공백 · 따옴표 (JSON 문자열 안의 `\"` 포함) · 쉼표 앞까지다 (#1308). 공백은 ASCII 만 센다 —
+# latin-1 자격에 올 수 있는 \xa0 에서 멈추면 나머지가 남는다
 _BEARER_PATTERN: Final = re.compile(
-    r"\b(?P<scheme>bearer|basic)\s+(?P<value>[A-Za-z0-9._\-+/=]+)",
+    r"""\b(?P<scheme>bearer|basic)\s+(?P<value>(?:[^ \t\r\n\f\v"',\\]|\\(?!["']))+)""",
     re.IGNORECASE,
 )
 
@@ -159,8 +161,9 @@ def _redact_text(text: str) -> str:
     예외 메시지와 트레이스백은 키-값 구조가 아니므로 이름 기반 판정으로는
     잡히지 않는다 — 값 패턴으로 한 번 더 훑는다.
     """
-    redacted = _SECRET_VALUE_PATTERN.sub(lambda m: f"{m.group('prefix')}{REDACTED}", text)
-    redacted = _BEARER_PATTERN.sub(lambda m: f"{m.group('scheme')} {REDACTED}", redacted)
+    # scheme 이 먼저다 — 뒤에 두면 `token=Bearer x` 에서 scheme 만 가려지고 값이 남는다
+    redacted = _BEARER_PATTERN.sub(lambda m: f"{m.group('scheme')} {REDACTED}", text)
+    redacted = _SECRET_VALUE_PATTERN.sub(lambda m: f"{m.group('prefix')}{REDACTED}", redacted)
     return _PROVIDER_KEY_PATTERN.sub(REDACTED, redacted)
 
 

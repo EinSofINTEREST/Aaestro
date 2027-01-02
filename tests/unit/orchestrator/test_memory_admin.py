@@ -20,6 +20,7 @@ from aaestro.access.registry import AccessRegistry
 from aaestro.access.store import InMemoryAccessStore
 from aaestro.catalog import Catalog
 from aaestro.core.decision import Question, QuestionKind
+from aaestro.core.errors import AaestroError
 from aaestro.decision.client import DecisionClient
 from aaestro.memory.client import HttpMemoryAccess
 from aaestro.memory.curation import CurationTarget
@@ -468,24 +469,18 @@ async def test_unknown_val_002_reasons_are_not_relayed():
     assert "odd-reason-1238" not in response.text
 
 
-@pytest.mark.parametrize("token", ["tok en-1238", "tök-1238", "tok-1238\n", "tok\x00-1238"])
-async def test_a_token_that_is_not_a_header_value_is_cfg_001(token):
-    def handler(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={})
+def test_a_secret_no_header_can_carry_stops_the_control_plane_from_starting(monkeypatch):
+    """요청마다의 503 이 아니라 앱 조립 (기동) 이 거절한다 (#1308)."""
+    monkeypatch.setenv("AAESTRO_MEMORY_ADMIN_TOKEN", "토큰-1238")
 
-    admin = MemoryAdmin(MEMORY_URL, token, transport=httpx.MockTransport(handler))
-    async with plane(admin) as api:
-        with capture_logs() as logs:
-            response = await operate(api, "delete", "a1", headers=OPERATOR)
+    with pytest.raises(AaestroError) as caught:
+        create_app(InMemoryRunStore(), token=TOKEN)
 
-    assert response.status_code == 503
-    error = response.json()["error"]
-    assert (error["code"], error["details"]) == (
+    assert (caught.value.code, caught.value.details) == (
         "CFG_001",
-        {"setting": "AAESTRO_MEMORY_ADMIN_TOKEN"},
+        {"settings": ["AAESTRO_MEMORY_ADMIN_TOKEN"]},
     )
-    assert "1238" not in response.text
-    assert "1238" not in json.dumps(logs, default=str)
+    assert "1238" not in str(caught.value)
 
 
 # --- 2xx 응답 검사 ------------------------------------------------------------------

@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 
 from aaestro.config import REPO_ROOT_ENV, RegistryRoots
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.startup import refuse_unsendable_credential
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -51,7 +52,8 @@ def channel_settings(environ: Mapping[str, str]) -> ChannelSettings:
 
     Raises:
         AaestroError: CONFIG/``CFG_001`` on a missing required setting, an unknown
-            ``AAESTRO_CHANNEL_*`` key, or a bad registry root — ``details`` holds key names only.
+            ``AAESTRO_CHANNEL_*`` key, a token no request header can carry, or a bad registry root —
+            ``details`` holds key names only.
     """
     unknown = sorted(
         k for k in environ if k.startswith(CHANNEL_ENV_PREFIX) and k not in KNOWN_CHANNEL_ENV
@@ -62,6 +64,7 @@ def channel_settings(environ: Mapping[str, str]) -> ChannelSettings:
     missing = [key for key in required if not environ.get(key, "").strip()]
     if missing:
         raise config_error("channel gateway setting is missing", missing)
+    refuse_unsendable_credential(environ[TOKEN_ENV], [TOKEN_ENV])
     api_base = environ.get(TELEGRAM_API_BASE_ENV, "").strip() or None
     if api_base is not None and not _is_http_url(api_base):
         raise config_error("telegram api base must be an http(s) url", [TELEGRAM_API_BASE_ENV])
@@ -70,7 +73,7 @@ def channel_settings(environ: Mapping[str, str]) -> ChannelSettings:
         raise config_error("ui url must be an http(s) url", [UI_URL_ENV])
     return ChannelSettings(
         control_url=environ[CONTROL_URL_ENV].strip(),
-        token=environ[TOKEN_ENV].strip(),
+        token=environ[TOKEN_ENV],
         store_path=environ[STORE_ENV].strip(),
         repo_root=environ[REPO_ROOT_ENV].strip(),
         registry_roots=_registry_roots(environ),

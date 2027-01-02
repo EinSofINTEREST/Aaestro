@@ -22,6 +22,7 @@ from aaestro.core.errors import (
     ErrorCode,
     require_encodable,
 )
+from aaestro.core.startup import bearer_headers
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -56,7 +57,7 @@ class ControlClient:
         self._base = base_url.rstrip("/")
         self._client = httpx.AsyncClient(
             base_url=self._base,
-            headers={"authorization": f"Bearer {token}"},
+            headers=bearer_headers(token),
             transport=transport,
             timeout=timeout_s,
         )

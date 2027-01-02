@@ -19,6 +19,7 @@ from tenacity import AsyncRetrying, RetryCallState, retry_if_exception, stop_aft
 from aaestro.core.body_caps import EGRESS_MCP_BODY_MAX_BYTES
 from aaestro.core.errors import AaestroError
 from aaestro.core.manifest import McpTransport, sidecar_host, sidecar_url
+from aaestro.core.startup import refuse_unsendable_credential
 from aaestro.observability.logging import LogField
 from aaestro.protocols.mcp.errors import startup_failed
 from aaestro.protocols.mcp.session import Connection, ToolResult
@@ -216,6 +217,7 @@ class HttpTransport:
                 reason="auth token unavailable",
                 token_env=spec.auth.token_env,
             )
+        refuse_unsendable_credential(token, [spec.auth.token_env])
         return {"authorization": f"Bearer {token}"}
 
     async def connect(self, spec: McpServerSpec) -> Connection:

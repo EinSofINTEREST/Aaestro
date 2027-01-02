@@ -43,7 +43,7 @@ from aaestro.core.errors import (
 )
 from aaestro.core.manifest import MANIFEST_ENV, AgentManifest
 from aaestro.core.skill import SkillSpec
-from aaestro.core.startup import startup_guard
+from aaestro.core.startup import refuse_unsendable_credential, startup_guard
 from aaestro.core.tools import is_mcp_tool
 from aaestro.core.yamlio import YamlReadError, load_yaml_file
 from aaestro.http_auth import resolve_required_token
@@ -605,9 +605,10 @@ MEMORY_TOKEN_FILE_ENV = "AAESTRO_MEMORY_TOKEN_FILE"  # noqa: S105 — 키 이름
 
 
 def _memory_token(agent: str) -> str | None:
-    """이 에이전트의 메모리 토큰 — env 우선, 없으면 파일."""
+    """이 에이전트의 메모리 토큰 — env 우선, 없으면 파일. 헤더에 실을 수 없으면 ``CFG_001``."""
     token = os.environ.get(MEMORY_TOKEN_ENV)
     if token:
+        refuse_unsendable_credential(token, [MEMORY_TOKEN_ENV])
         return token
 
     path = os.environ.get(MEMORY_TOKEN_FILE_ENV)
@@ -624,8 +625,12 @@ def _memory_token(agent: str) -> str | None:
     try:
         issued = json.loads(raw)
     except ValueError:
-        return raw or None
-    return issued.get(agent) if isinstance(issued, dict) else None
+        token = raw or None
+    else:
+        token = issued.get(agent) if isinstance(issued, dict) else None
+    if token:
+        refuse_unsendable_credential(token, [MEMORY_TOKEN_FILE_ENV])
+    return token
 
 
 def _recall_policy(manifest: AgentManifest, registry: Any) -> Any:
