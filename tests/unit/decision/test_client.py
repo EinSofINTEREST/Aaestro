@@ -13,6 +13,8 @@ from aaestro.decision.client import DecisionClient
 from aaestro.decision.providers.jev import JevDecisionModel
 from aaestro.observability.metrics import Metrics
 from tests.fixtures.log_render import rendered
+from tests.fixtures.waiting import until
+from tests.unit.agentd.test_decision_deadline import clock_ahead
 
 PRED = Question(name="triage.relevant", kind=QuestionKind.PREDICATE, ask="x")
 RATING = Question(
@@ -520,6 +522,58 @@ async def test_the_decision_timeout_stays_to_004_when_the_provider_hides_it(erro
     assert caught.value.code == "TO_004"
     assert client.provider.calls == 1
     assert _unavailable(metrics, "timeout") == 1
+
+
+class _SlowCleanup(_Interrupted):
+    """끊긴 뒤 ``release`` 까지 정리하는 provider — 그동안 온 취소도 삼키고 센다."""
+
+    def __init__(self, error: Exception | None) -> None:
+        super().__init__(error)
+        self.interruptions = 0
+        self.release = asyncio.Event()
+
+    async def decide(self, state, questions):
+        self.calls += 1
+        self.waiting.set()
+        while not self.release.is_set():
+            try:
+                await self.release.wait()
+            except asyncio.CancelledError:
+                self.interruptions += 1
+        if self.error is not None:
+            raise self.error
+        return []
+
+
+@interrupted
+@pytest.mark.parametrize("first", ["timeout", "cancel"])
+async def test_a_cancellation_overlapping_the_decision_timeout_wins(error, first):
+    """상한과 취소가 겹치면 어느 쪽이 먼저든 취소다 — ``TO_004`` (unavailable) 로 바뀌지 않는다."""
+    client, metrics = _interrupted_client(error)
+    provider = client.provider = _SlowCleanup(error)
+    task = asyncio.create_task(_decide(client))
+    await provider.waiting.wait()
+
+    async def expire(nth: int) -> None:
+        with clock_ahead(client.timeout_s * 2):
+            await until(lambda: provider.interruptions == nth)
+
+    if first == "timeout":
+        await expire(1)
+    task.cancel()
+    if first == "cancel":
+        await until(lambda: provider.interruptions == 1)
+        await expire(2)
+    else:
+        await until(lambda: provider.interruptions == 2)
+    provider.release.set()
+    await asyncio.wait({task}, timeout=5)
+
+    assert task.cancelled()
+    assert task.cancelling() == 1  # 바깥 취소 하나뿐 — 상한이 건 취소는 남지 않는다
+    assert provider.calls == 1
+    assert _unavailable(metrics, "timeout") == _unavailable(metrics, "error") == 0
+    assert client.breaker._failures == 0
 
 
 async def test_an_earlier_cancellation_does_not_turn_a_failure_into_one():
