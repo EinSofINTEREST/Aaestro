@@ -109,7 +109,7 @@ STANDARD_FIELDS: Final[frozenset[str]] = frozenset(
 _SECRET_NAMES: Final = r"secret|token|password|passwd|api[_-]?key|credential|private[_-]?key|ticket"  # noqa: S105 — 이름 목록이지 비밀값이 아니다
 
 # 값이 secret 인 것으로 간주할 키 패턴 — 이름으로 판정해 값 형태에 의존하지 않는다
-# (`authorization` 은 값이 `Bearer …` 라 문자열 쪽은 아래 _BEARER_PATTERN 이 맡는다)
+# (`authorization` 은 값이 `Bearer …` 라 문자열 쪽은 아래 _SCHEME_CUE · _SCHEME_VALUE 가 맡는다)
 _SECRET_KEY_PATTERN: Final = re.compile(rf"({_SECRET_NAMES}|authorization)", re.IGNORECASE)
 
 _MAX_REDACT_DEPTH: Final = 6
