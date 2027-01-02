@@ -452,7 +452,9 @@ it and searches again, up to three times. Explicit searches are never cut. Each 
 search metric and audit line in the Memory Service, even when a shorter query then succeeds. One of these refusals
 caused by something else (e.g. a wrong model name) also costs up to four calls per task. Declare `max_input_chars` for an endpoint that
 refuses with any other status and for a model whose limit is below 250 characters. An unpaired surrogate in the task
-input is replaced with `?` in the auto-recall query; an explicit search that contains one is refused (`VAL_002`). Attachment location must match the
+input is replaced with `?` in the auto-recall query; an explicit search that contains one is refused (`VAL_002`). A failed auto-recall does not fail the task: it continues
+without recalled memory, logs a warning, and the prompt carries a fixed notice pointing the model to `memory_search`.
+The exception is `MEM_001` (access denied or undeclared space), which still fails the task. Attachment location must match the
 scope: manifest (local), graph (run), `groups/<name>.yaml` (group),
 `groups/global.yaml` (global).
 Deploy validation enforces it (`MOD_003` on a mismatch, `MOD_001` for a group or graph space that

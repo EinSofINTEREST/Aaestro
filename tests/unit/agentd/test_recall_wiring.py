@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 import httpx
@@ -27,6 +28,7 @@ from aaestro.memory.recall import Recall
 from aaestro.memory.service import MemoryService, build_token
 from aaestro.memory.store import SqliteMemoryStore
 from aaestro.memory.tool import MEMORY_SEARCH_SPEC, MEMORY_SEARCH_TOOL, run_memory_search
+from aaestro.modules.boundary import RECALL_FAILED_NOTICE
 from aaestro.modules.memoryset import RecallSpec
 from aaestro.modules.registry import ModuleRegistry
 from tests.fixtures.builders import async_render, make_manifest, make_task
@@ -48,13 +50,14 @@ class CountingRecall:
         return self.context
 
 
-def make_executor(responses, *, recall=None, tools=None):
+def make_executor(responses, *, recall=None, tools=None, tool_schemas=(), on_cleanup=None):
     return Executor(
         agent="researcher",
         model=FakeModel(responses),
         tools=tools or FakeTools(),
         render=async_render(lambda task: f"prompt:{task.template_name}"),
-        services=ExecutorServices(recall=recall),
+        tool_schemas=tool_schemas,
+        services=ExecutorServices(recall=recall, on_cleanup=on_cleanup),
     )
 
 
@@ -231,7 +234,10 @@ LONG_INPUT = {"q": "가" * 3000}
 async def execute_recalling(
     manifest, registry, app_or_handler, *, token="opaque", task_input=LONG_INPUT
 ):
-    """실행기 → ``_task_recall`` (실제 정책 · 상한) → ``HttpMemoryAccess`` — (결과, WARN 목록)."""
+    """실행기 → ``_task_recall`` (실제 정책 · 상한) → ``HttpMemoryAccess``.
+
+    (결과, 질의 축소 WARN, 실행기, 회상 실패 WARN 의 에러 코드) 를 돌려준다.
+    """
     async with httpx.AsyncClient(transport=app_or_handler) as client:
         access = HttpMemoryAccess(base_url="http://memory", token=token, client=client)
         recall = agentd._task_recall(manifest, registry, access)
@@ -239,7 +245,8 @@ async def execute_recalling(
         with capture_logs() as logs:
             result = await executor.execute(make_task(input=task_input))
     shrunk = [line for line in logs if line["event"].startswith("recall query refused")]
-    return result, shrunk, executor
+    failed = [line["error_code"] for line in logs if line["event"].startswith("auto-recall failed")]
+    return result, shrunk, executor, failed
 
 
 def service_refusing(queries, *, code="MEM_003", status="400"):
@@ -272,11 +279,12 @@ async def test_the_query_follows_the_smallest_declared_embedding_limit(tmp_path,
         queries.append(json.loads(request.content)["query"])
         return httpx.Response(200, json=[])
 
-    result, shrunk, _ = await execute_recalling(
+    result, shrunk, _, failed = await execute_recalling(
         *registry_with(tmp_path, **limits), httpx.MockTransport(handle)
     )
 
     assert result.status.value == "completed", result.error
+    assert failed == []
     assert [len(query) for query in queries] == [expected]
     assert shrunk == []
 
@@ -315,7 +323,7 @@ async def test_a_query_over_an_undeclared_limit_is_shortened_until_it_fits(tmp_p
     embedded.clear()
 
     try:
-        result, shrunk, executor = await execute_recalling(
+        result, shrunk, executor, _ = await execute_recalling(
             *registry_with(tmp_path, first=None), httpx.ASGITransport(app=app), token=secret
         )
     finally:
@@ -335,13 +343,14 @@ async def test_a_query_over_an_undeclared_limit_is_shortened_until_it_fits(tmp_p
 async def test_shortening_gives_up_with_the_last_failure(tmp_path):
     queries: list[str] = []
 
-    result, shrunk, _ = await execute_recalling(
+    result, shrunk, _, failed = await execute_recalling(
         *registry_with(tmp_path, first=None), service_refusing(queries)
     )
 
     assert [len(query) for query in queries] == [2000, 1000, 500, 250]
     assert len(shrunk) == 3
-    assert result.error.code == ErrorCode.MEM_003
+    assert result.error is None
+    assert failed == [ErrorCode.MEM_003]
 
 
 @pytest.mark.parametrize(
@@ -356,13 +365,14 @@ async def test_a_short_query_is_only_searched_again_when_it_got_shorter(
 ):
     queries: list[str] = []
 
-    result, shrunk, _ = await execute_recalling(
+    result, shrunk, _, failed = await execute_recalling(
         *registry_with(tmp_path, first=None), service_refusing(queries), task_input=task_input
     )
 
     assert [len(query) for query in queries] == lengths
     assert [line["next_query_chars"] for line in shrunk] == lengths[1:]
-    assert result.error.code == ErrorCode.MEM_003
+    assert result.error is None
+    assert failed == [ErrorCode.MEM_003]
 
 
 @pytest.mark.parametrize(
@@ -380,13 +390,14 @@ async def test_a_short_query_is_only_searched_again_when_it_got_shorter(
 async def test_other_recall_failures_are_not_searched_again(tmp_path, code, status):
     queries: list[str] = []
 
-    result, shrunk, _ = await execute_recalling(
+    result, shrunk, _, failed = await execute_recalling(
         *registry_with(tmp_path, first=None), service_refusing(queries, code=code, status=status)
     )
 
     assert len(queries) == 1
     assert shrunk == []
-    assert result.error.code == code
+    assert result.error is None
+    assert failed == [code]
 
 
 async def test_explicit_memory_search_is_neither_cut_nor_shortened():
@@ -473,30 +484,156 @@ async def test_memory_search_returns_entries_with_provenance():
 
 
 class FailingRecall:
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+
     async def __call__(self, task) -> str:
-        raise RuntimeError("index corrupt")
+        raise self.error
 
 
-async def test_recall_failure_becomes_an_error_event_not_an_exception():
-    """같은 실패가 execute 에선 TaskResult 인데 stream 에서만 예외면 소비자가
-    두 경로를 다르게 다뤄야 한다."""
-    from aaestro.core.events import ErrorEvent
+def memory_error(code: str) -> AaestroError:
+    """질의 값을 실은 회상 실패 — 로그로 새는지 보려고 일부러 싣는다."""
+    return AaestroError(
+        category=ErrorCategory.MEMORY, code=code, message="secret-query", details={"q": "secret"}
+    )
 
-    executor = make_executor([text("done")], recall=FailingRecall())
 
+async def run_task(executor, *, streaming: bool):
+    """(출력, 에러) — execute 와 stream 을 같은 모양으로 본다."""
+    if not streaming:
+        result = await executor.execute(make_task())
+        return result.output, result.error
     events = [event async for event in executor.stream(make_task())]
-
-    assert isinstance(events[-1], ErrorEvent)
-    assert events[-1].error.code == ErrorCode.MEM_004
+    return getattr(events[-1], "output", None), getattr(events[-1], "error", None)
 
 
-async def test_recall_failure_in_execute_is_a_failed_result():
-    executor = make_executor([text("done")], recall=FailingRecall())
+def requests_of(executor):
+    return executor._chain.links[0].model.requests
 
-    result = await executor.execute(make_task())
 
-    assert result.status.value == "failed"
-    assert result.error.code == ErrorCode.MEM_004
+both_paths = pytest.mark.parametrize("streaming", [False, True], ids=["execute", "stream"])
+
+
+@both_paths
+@pytest.mark.parametrize(
+    ("error", "code"),
+    [
+        (memory_error("MEM_003"), "MEM_003"),
+        (memory_error("MEM_004"), "MEM_004"),
+        (memory_error("VAL_002"), "VAL_002"),
+        (RuntimeError("secret-query"), "INTERNAL_001"),
+        (TimeoutError("secret-query"), "INTERNAL_001"),
+    ],
+    ids=["MEM_003", "MEM_004", "VAL_002", "RuntimeError", "TimeoutError"],
+)
+async def test_a_failed_recall_leaves_only_a_notice_in_the_request(error, code, streaming):
+    """회상 실패는 태스크를 끝내지 않는다 — memory 없는 실행 + 안내 part 하나 (#1305)."""
+    schemas = (MEMORY_SEARCH_SPEC,)
+    executor = make_executor([text("done")], recall=FailingRecall(error), tool_schemas=schemas)
+    plain = make_executor([text("done")], tool_schemas=schemas)
+
+    with capture_logs() as logs:
+        output, failure = await run_task(executor, streaming=streaming)
+    await run_task(plain, streaming=streaming)
+
+    assert failure is None
+    assert output == {"content": "done"}
+    [(system, [opening], tools)] = requests_of(executor)
+    [(plain_system, [plain_opening], plain_tools)] = requests_of(plain)
+    assert (system, tools) == (plain_system, plain_tools)
+    assert opening.parts == (*plain_opening.parts, RECALL_FAILED_NOTICE)
+
+    [warning] = [line for line in logs if line["log_level"] == "warning"]
+    expected = {
+        "event": "auto-recall failed, task continues without recalled memory",
+        "log_level": "warning",
+        "agent": "researcher",
+        "task_id": make_task().task_id,
+        "error_code": code,
+    }
+    if code == "INTERNAL_001":
+        expected["exception_type"] = type(error).__name__
+    assert warning == expected
+    assert "secret" not in str(logs)
+
+
+async def test_the_notice_is_left_out_when_memory_search_is_not_advertised():
+    """부를 수 없는 도구를 안내하지 않는다 — 요청은 memory 없는 실행과 같다."""
+    executor = make_executor([text("done")], recall=FailingRecall(RuntimeError("down")))
+    plain = make_executor([text("done")])
+
+    await executor.execute(make_task())
+    await plain.execute(make_task())
+
+    assert requests_of(executor) == requests_of(plain)
+
+
+@both_paths
+async def test_a_denied_recall_still_fails_the_task(streaming):
+    """권한 거부는 진행 대상이 아니다 — 선언 · 회수가 어긋난 채 조용히 돌지 않게 (#1305)."""
+    executor = make_executor(
+        [text("done")],
+        recall=FailingRecall(memory_error("MEM_001")),
+        tool_schemas=(MEMORY_SEARCH_SPEC,),
+    )
+
+    _, failure = await run_task(executor, streaming=streaming)
+
+    assert failure.code == ErrorCode.MEM_001
+    assert requests_of(executor) == []
+
+
+class InterruptedRecall:
+    """끊기면 그대로 올리거나 (``masks=False``) 정리 중의 다른 예외로 가리는 회상."""
+
+    def __init__(self, *, masks: bool) -> None:
+        self.masks = masks
+        self.waiting = asyncio.Event()
+
+    async def __call__(self, task) -> str:
+        self.waiting.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            if self.masks:
+                raise RuntimeError("connection cleanup failed") from None
+            raise
+        return ""
+
+
+interruptions = pytest.mark.parametrize("masks", [False, True], ids=["plain", "masked"])
+
+
+@both_paths
+@interruptions
+async def test_cancelling_during_recall_is_a_cancellation(masks, streaming):
+    recall = InterruptedRecall(masks=masks)
+    cleanups: list[int] = []
+    executor = make_executor([text("done")], recall=recall, on_cleanup=lambda: cleanups.append(1))
+
+    task = asyncio.create_task(run_task(executor, streaming=streaming))
+    await recall.waiting.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert cleanups == [1]
+    assert requests_of(executor) == []
+
+
+@both_paths
+@interruptions
+async def test_the_task_deadline_during_recall_is_to_001(masks, streaming):
+    executor = make_executor([text("done")], recall=InterruptedRecall(masks=masks))
+    task = make_task(config={"timeout_s": 0.05})
+
+    if streaming:
+        failure = [event async for event in executor.stream(task)][-1].error
+    else:
+        failure = (await executor.execute(task)).error
+
+    assert failure.code == ErrorCode.TO_001
+    assert requests_of(executor) == []
 
 
 @pytest.mark.parametrize("arguments", [{}, {"query": ""}, {"query": "   "}])

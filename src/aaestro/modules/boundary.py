@@ -90,6 +90,13 @@ PEER_DELIVERY_NOTICE = (
 """``ask_peer`` 가 치환된 응답을 돌려준 턴 경계의 user 턴 part (#372). 도구 결과 본문은 데이터라
 거기 둔 안내는 무력화되므로 steer 처럼 tool 결과 뒤에 둔다. 치환이 없으면 대화가 같다."""
 
+RECALL_FAILED_NOTICE = (
+    f"{NOTICE_PREFIX} Stored memories could not be loaded for this task. If it depends on "
+    "established conventions or earlier context, look them up with memory_search."
+)
+"""자동 회상이 실패한 태스크에서 회상 블록 자리에 놓이는 part (#1305). 고정 문자열이다 — 실패 사유는
+모델이 아니라 운영자의 것이라 로그에만 남는다."""
+
 SUMMARY_MAX_WORDS = 1500
 """컴팩션 요약 지시가 요구하는 길이 상한 — 코드가 자르지 않는다.
 
@@ -596,6 +603,7 @@ __all__ = [
     "BOUNDARY_NOTICE",
     "DELIVERY_NOTICE",
     "PEER_DELIVERY_NOTICE",
+    "RECALL_FAILED_NOTICE",
     "TASK_CONTEXT",
     "DEFAULT_RENDER_LIMIT",
     "FENCE_COST",
