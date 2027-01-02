@@ -110,7 +110,7 @@ UNWIND_WRITE_RETRY = RetryPolicy(
     max_delay_s=2.0,
     retryable_categories=(ErrorCategory.STORAGE,),
 )
-"""되감기가 적는 FAILED · LOST 기록의 쓰기 재시도 — 일시 저장소 오류 (`STOR_003` retryable) 만."""
+"""되감기의 FAILED · LOST, 해체의 LOST 쓰기 재시도 — 일시 저장소 오류 (`STOR_003` retryable) 만."""
 
 OPERATOR_DEPLOYER: Final = "@operator"
 """운영자 주체 — `aaestro.orchestrator.owners.OPERATOR` 와 같은 값 (runtime 은 orchestrator 를
@@ -1543,14 +1543,21 @@ class DeploymentManager:
                 self.launcher.release_sidecars(manifest.name, deployment=deployment_id)
         self._release_ports(deployment_id, provisions, manifests)
         # 되감긴 배포의 신원이 살아 있으면 존재하지 않는 컨테이너 이름으로 강제 지점을 통과한다
-        self._revoke_identities(deployment_id)
-        left = list(dict.fromkeys([*await self._left_behind(deployment_id, attempted), *survivors]))
+        unrevoked = self._revoke_before_halt(deployment_id) is not None
+        unlisted = False
+        try:
+            left = await self._left_behind(deployment_id, attempted)
+        except Exception as check_err:  # noqa: BLE001 — 확인 실패가 원래 기동 실패와 기록 쓰기를 가리지 않는다
+            left, unlisted = [], True  # 남았을 수 있다 — LOST 로 두고 다음 해체가 다시 본다 (#1300)
+            bound.warning("rollback leftovers could not be checked", error_code=_code(check_err))
+        left = list(dict.fromkeys([*left, *survivors]))
 
         async def settle_record() -> None:
-            if left:
+            if left or unlisted or unrevoked:
                 # 되감기가 지우지 못한 레플리카가 남았다 — FAILED 면 teardown 이 바로 반환해 다시
                 # 지울 길이 없다. 다시 해체할 수 있게 LOST 로 남긴다 (#623)
-                reason = f"agent containers not removed: {', '.join(left)} (deploy failed: {err})"
+                left_reason = _left_reason(left, unlisted=unlisted, unrevoked=unrevoked)
+                reason = f"{left_reason} (deploy failed: {err})"
                 if not await self._mark_lost(record, reason, [], over=own):
                     await self._mark_lost_over_ended(record, reason)
             else:
@@ -1775,13 +1782,18 @@ class DeploymentManager:
                         survivors.append(name)
             # 해체를 요청한 이상 신원은 죽인다 — 정지 하나가 실패했다고 모든 신원이 살아 남으면
             # 운영자가 끝냈다고 믿는 배포가 강제 지점을 계속 통과한다
-            self._revoke_identities(record.deployment_id)
+            unrevoked = self._revoke_before_halt(record.deployment_id)
+        if unrevoked is not None:
+            failures.append(unrevoked)  # 신원이 살아 있을 수 있다 — LOST 로 두고 다시 회수한다
         # 제거에 실패하거나 정지가 넘어진 레플리카는 launcher 에 남는다 — STOPPED 로 적으면
         # teardown 이 바로 반환해 다시 지울 길이 없다. 예외를 올리기 **전에** LOST 로 남긴다
-        left = list(
-            dict.fromkeys([*await self._left_behind(record.deployment_id, names), *survivors])
-        )
         unlisted = False
+        try:
+            left = await self._left_behind(record.deployment_id, names)
+        except Exception as err:  # noqa: BLE001 — LOST 를 적은 뒤 아래에서 올린다
+            failures.append(err)
+            left, unlisted = [], True  # 남았을 수 있다 — 다음 해체가 다시 본다 (#1300)
+        left = list(dict.fromkeys([*left, *survivors]))
         if record.status == DeploymentStatus.LOST:
             # 기록이 모르는 에이전트는 위가 찾지 못한다 — launcher 가 쥔 것과 라벨로 본다. READY 는
             # 재부착의 선예약도 세므로 보지 않는다 (그 기록의 레플리카는 위가 찾는다)
@@ -1794,13 +1806,20 @@ class DeploymentManager:
             # 사유에만 적으면 운영자가 그 컨테이너를 직접 지운 뒤의 해체가 네트워크를 모른다 (#1283)
             record = _with_names(record, held)
         touched: list[DeploymentRecord] = []
-        if left or unlisted:
-            reason = (
-                f"agent containers not removed: {', '.join(left)}"
-                if left
-                else "deployment containers could not be listed"
-            )
-            await self._mark_lost(record, reason, touched)
+        if left or unlisted or unrevoked is not None:
+            reason = _left_reason(left, unlisted=unlisted, unrevoked=unrevoked is not None)
+            try:
+                await retrying(
+                    UNWIND_WRITE_RETRY,
+                    functools.partial(self._mark_lost, record, reason, touched),
+                    sleep=self.sleep,
+                    deployment_id=record.deployment_id,
+                )
+            except Exception as err:
+                if not failures:
+                    raise
+                # 올릴 것은 먼저 난 실패다 (#1300)
+                self._bind_log(record).error("deployment not marked lost", error_code=_code(err))
         if failures:
             raise failures[0]
         if touched:
@@ -3250,16 +3269,18 @@ class DeploymentManager:
         if self.access is not None:
             self.access.revoke_deployment(deployment_id)
 
-    def _revoke_before_halt(self, deployment_id: str) -> None:
-        """해체를 멈추며 신원을 회수한다 — 회수가 실패해도 멈춘 원인을 가리지 않는다."""
+    def _revoke_before_halt(self, deployment_id: str) -> Exception | None:
+        """해체 · 되감기의 신원 회수 — 실패해도 먼저 난 원인을 가리지 않게 올리지 않고 돌려준다."""
         try:
             self._revoke_identities(deployment_id)
-        except AaestroError as err:
+        except Exception as err:  # noqa: BLE001 — 로그로 드러내고 호출자가 LOST 로 남긴다
             log.error(
                 "deployment identities not revoked",
                 deployment_id=deployment_id,
-                error_code=err.code,
+                error_code=_code(err),
             )
+            return err
+        return None
 
     def _revoke_orphaned_identities(self, record: DeploymentRecord) -> None:
         if self.access is not None and self.access.revoke_deployment(record.deployment_id):
@@ -3645,6 +3666,18 @@ class DeploymentManager:
 
     def _bind_log(self, record: DeploymentRecord) -> Any:
         return log.bind(deployment_id=record.deployment_id, graph=record.graph)
+
+
+def _left_reason(left: Sequence[str], *, unlisted: bool, unrevoked: bool) -> str:
+    """해체 · 되감기가 LOST 로 남기는 사유 — 신원 회수 실패는 컨테이너 쪽 사유에 덧붙인다."""
+    reasons = []
+    if left:
+        reasons.append(f"agent containers not removed: {', '.join(left)}")
+    elif unlisted:
+        reasons.append("deployment containers could not be listed")
+    if unrevoked:
+        reasons.append("agent identities not revoked")
+    return "; ".join(reasons)
 
 
 def _with_names(record: DeploymentRecord, names: set[str]) -> DeploymentRecord:

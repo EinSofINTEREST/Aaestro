@@ -1820,6 +1820,301 @@ async def test_teardown_stops_every_agent_and_keeps_the_record(manager, docker):
     assert manager.get(record.deployment_id).status == DeploymentStatus.STOPPED
 
 
+class UnreadableNames(RefusingStore):
+    """``broken`` 인 동안 이름 표 조회가 매번 저장소 오류로 실패한다 (#1300)."""
+
+    broken = False
+
+    def names_of(self, deployment_id: str):
+        if self.broken:
+            raise AaestroError(ErrorCategory.STORAGE, ErrorCode.STOR_003, "names locked")
+        return super().names_of(deployment_id)
+
+
+@pytest.mark.parametrize("status", [DeploymentStatus.READY, DeploymentStatus.STARTING])
+async def test_a_teardown_that_cannot_read_the_name_table_leaves_the_record_lost(
+    workspace, docker, healthy, status
+):
+    """끝의 확인이 실패해도 기록은 `lost` 다 — 컨테이너 없는 `ready` · `starting` 이 남지 않는다."""
+    store = UnreadableNames()
+    manager = _manager_on(workspace, docker, store)
+    record = await manager.deploy(TWO)
+    if status == DeploymentStatus.STARTING:
+        # 기동이 끊겨 남은 기록 — 레플리카 기록이 없다
+        store.upsert(dataclasses.replace(record, status=status, agents=()))
+    store.broken = True
+
+    with pytest.raises(AaestroError) as caught:
+        await manager.teardown(record.deployment_id)
+
+    assert (caught.value.code, caught.value.message) == (ErrorCode.STOR_003, "names locked")
+    assert running(docker) == []
+    assert store.get(record.deployment_id).status == DeploymentStatus.LOST
+
+    store.broken = False
+    stopped = await manager.teardown(record.deployment_id)
+    assert stopped.status == DeploymentStatus.STOPPED
+    assert store.names_of(record.deployment_id) == []
+
+
+async def test_a_teardown_whose_final_check_alone_fails_says_it_could_not_list(
+    manager, docker, monkeypatch
+):
+    """남은 이름을 하나도 모르는 확인 실패도 `stopped` · `ready` 가 아니라 `lost` 다 (#1300)."""
+    record = await manager.deploy(TWO)
+
+    async def unread(deployment_id: str, names: object) -> list[str]:
+        raise AaestroError(ErrorCategory.STORAGE, ErrorCode.STOR_003, "names locked")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(manager, "_left_behind", unread)
+        with pytest.raises(AaestroError, match="names locked"):
+            await manager.teardown(record.deployment_id)
+
+    left = manager.get(record.deployment_id)
+    assert (left.status, left.error) == (
+        DeploymentStatus.LOST,
+        "deployment containers could not be listed",
+    )
+    assert (await manager.teardown(record.deployment_id)).status == DeploymentStatus.STOPPED
+
+
+async def test_a_failed_lost_write_does_not_hide_why_the_teardown_failed(
+    workspace, docker, healthy
+):
+    """`lost` 쓰기까지 실패해도 올라가는 것은 원래의 조회 오류다 (#1300)."""
+    store = UnreadableNames(DeploymentStatus.LOST)
+    manager = _manager_on(workspace, docker, store)
+    record = await manager.deploy(TWO)
+    store.broken = True
+
+    with structlog.testing.capture_logs() as logs, pytest.raises(AaestroError) as caught:
+        await manager.teardown(record.deployment_id)
+
+    assert caught.value.message == "names locked"
+    [unmarked] = [e for e in logs if e["event"] == "deployment not marked lost"]
+    assert unmarked["error_code"] == ErrorCode.STOR_003
+
+
+async def test_a_rollback_that_cannot_read_the_name_table_ends_lost_with_the_original_failure(
+    workspace, docker, healthy, monkeypatch
+):
+    """되감기의 확인이 실패해도 `starting` 이 남지 않고 호출자는 원래 기동 실패를 받는다 (#1300)."""
+    store = UnreadableNames()
+
+    async def sick(self: ControlClient) -> HealthStatus:
+        return HealthStatus(status=HealthState.UNHEALTHY)
+
+    monkeypatch.setattr(ControlClient, "health", sick)
+    manager = _manager_on(workspace, docker, store)
+    manager.ready_timeout_s = 0.0
+
+    rollback = manager._rollback  # noqa: SLF001
+
+    async def broken_rollback(launched) -> None:
+        store.broken = True
+        await rollback(launched)
+
+    monkeypatch.setattr(manager, "_rollback", broken_rollback)
+    with pytest.raises(AaestroError) as caught:
+        await manager.deploy(TWO)
+
+    assert caught.value.code == ErrorCode.RT_002
+    (record,) = store.list()
+    assert record.status == DeploymentStatus.LOST
+    assert running(docker) == []
+
+    store.broken = False
+    stopped = await manager.teardown(record.deployment_id)
+    assert stopped.status == DeploymentStatus.STOPPED
+
+
+async def test_a_rollback_whose_final_check_alone_fails_ends_lost(
+    manager, docker, healthy, monkeypatch
+):
+    """남은 이름을 하나도 모르는 확인 실패도 `failed` 가 아니라 `lost` 다 (#1300)."""
+
+    async def sick(self: ControlClient) -> HealthStatus:
+        return HealthStatus(status=HealthState.UNHEALTHY)
+
+    async def unread(deployment_id: str, names: object) -> list[str]:
+        raise AaestroError(ErrorCategory.STORAGE, ErrorCode.STOR_003, "names locked")
+
+    monkeypatch.setattr(ControlClient, "health", sick)
+    monkeypatch.setattr(manager, "_left_behind", unread)
+    manager.ready_timeout_s = 0.0
+
+    with structlog.testing.capture_logs() as logs, pytest.raises(AaestroError) as caught:
+        await manager.deploy(TWO)
+
+    assert caught.value.code == ErrorCode.RT_002
+    (record,) = manager.store.list()
+    assert record.status == DeploymentStatus.LOST
+    assert (record.error or "").startswith("deployment containers could not be listed (deploy")
+    [unchecked] = [e for e in logs if e["event"] == "rollback leftovers could not be checked"]
+    assert (unchecked["log_level"], unchecked["error_code"]) == ("warning", ErrorCode.STOR_003)
+
+
+IDENTITIES_LOCKED = AaestroError(ErrorCategory.STORAGE, ErrorCode.STOR_003, "identities locked")
+
+
+def _refuse_revocation(
+    patched: pytest.MonkeyPatch, registry: AccessRegistry, error: Exception = IDENTITIES_LOCKED
+) -> None:
+    def locked(deployment_id: str, now: object) -> int:
+        raise error
+
+    patched.setattr(registry.store, "revoke_identities", locked)
+
+
+@pytest.mark.parametrize(
+    "error", [IDENTITIES_LOCKED, RuntimeError("identities locked")], ids=["typed", "untyped"]
+)
+async def test_a_teardown_that_cannot_revoke_identities_ends_lost_until_they_are_revoked(
+    manager, docker, monkeypatch, error
+):
+    """신원이 살아 있을 수 있으면 `stopped` 로 닫지 않는다 — 다음 해체가 다시 회수한다 (#1300)."""
+    registry = with_access(manager)
+    record = await manager.deploy(TWO)
+    credential = record.agents[0].access_credential
+
+    with monkeypatch.context() as patched, structlog.testing.capture_logs() as logs:
+        _refuse_revocation(patched, registry, error)
+        with pytest.raises(type(error), match="identities locked"):
+            await manager.teardown(record.deployment_id)
+
+    assert running(docker) == []
+    left = manager.get(record.deployment_id)
+    assert (left.status, left.error) == (DeploymentStatus.LOST, "agent identities not revoked")
+    assert "deployment identities not revoked" in [e["event"] for e in logs]
+    assert registry.identify(credential)
+
+    assert (await manager.teardown(record.deployment_id)).status == DeploymentStatus.STOPPED
+    with pytest.raises(AaestroError):
+        registry.identify(credential)
+
+
+async def test_a_rollback_that_cannot_revoke_identities_ends_lost_with_the_original_failure(
+    manager, docker, healthy, monkeypatch
+):
+    """회수 실패가 원래 기동 실패를 가리지 않고, 다음 해체가 다시 회수한다 (#1300)."""
+
+    async def sick(self: ControlClient) -> HealthStatus:
+        return HealthStatus(status=HealthState.UNHEALTHY)
+
+    registry = with_access(manager)
+    monkeypatch.setattr(ControlClient, "health", sick)
+    manager.ready_timeout_s = 0.0
+
+    with monkeypatch.context() as patched:
+        _refuse_revocation(patched, registry)
+        with pytest.raises(AaestroError) as caught:
+            await manager.deploy(TWO)
+
+    assert caught.value.code == ErrorCode.RT_002
+    (record,) = manager.store.list()
+    assert record.status == DeploymentStatus.LOST
+    assert (record.error or "").startswith("agent identities not revoked (deploy failed: ")
+    assert running(docker) == []
+    assert (await manager.teardown(record.deployment_id)).status == DeploymentStatus.STOPPED
+
+
+async def test_a_failed_revocation_does_not_replace_the_cancel_of_a_teardown(manager, monkeypatch):
+    """정지 도중 끊긴 해체의 취소를 `finally` 의 회수 실패가 덮지 않는다 (#1300)."""
+    registry = with_access(manager)
+    record = await manager.deploy(TWO)
+
+    async def canceled(name: str, *, deployment: str) -> None:
+        raise asyncio.CancelledError
+
+    with monkeypatch.context() as patched:
+        _refuse_revocation(patched, registry)
+        patched.setattr(manager.launcher, "stop", canceled)
+        with pytest.raises(asyncio.CancelledError):
+            await manager._stop(record, record.declared)  # noqa: SLF001
+    assert (await manager.teardown(record.deployment_id)).status == DeploymentStatus.STOPPED
+
+
+async def test_a_teardown_with_several_failures_raises_the_first_and_records_both_reasons(
+    workspace, docker, healthy, monkeypatch
+):
+    """회수와 이름 표 조회가 함께 실패하면 먼저 난 회수 오류가 올라가고 사유에는 둘 다 남는다."""
+    store = UnreadableNames()
+    manager = _manager_on(workspace, docker, store)
+    registry = with_access(manager)
+    record = await manager.deploy(TWO)
+    store.broken = True
+    _refuse_revocation(monkeypatch, registry)
+
+    with pytest.raises(AaestroError, match="identities locked"):
+        await manager.teardown(record.deployment_id)
+
+    left = store.get(record.deployment_id)
+    assert left.status == DeploymentStatus.LOST
+    assert left.error == (
+        f"agent containers not removed: {', '.join(record.declared)}; agent identities not revoked"
+    )
+
+
+async def test_a_rollback_with_several_failures_records_both_reasons(
+    manager, docker, healthy, monkeypatch
+):
+    """되감기의 사유에도 확인 실패와 회수 실패가 함께 남는다 (#1300)."""
+
+    async def sick(self: ControlClient) -> HealthStatus:
+        return HealthStatus(status=HealthState.UNHEALTHY)
+
+    async def unread(deployment_id: str, names: object) -> list[str]:
+        raise AaestroError(ErrorCategory.STORAGE, ErrorCode.STOR_003, "names locked")
+
+    _refuse_revocation(monkeypatch, with_access(manager))
+    monkeypatch.setattr(ControlClient, "health", sick)
+    monkeypatch.setattr(manager, "_left_behind", unread)
+    manager.ready_timeout_s = 0.0
+
+    with pytest.raises(AaestroError) as caught:
+        await manager.deploy(TWO)
+
+    assert caught.value.code == ErrorCode.RT_002
+    (record,) = manager.store.list()
+    assert (record.error or "").startswith(
+        "deployment containers could not be listed; agent identities not revoked (deploy failed: "
+    )
+
+
+async def test_a_transient_lost_write_of_a_teardown_is_retried(workspace, docker, healthy):
+    """해체의 `lost` 쓰기도 되감기처럼 일시 저장소 오류에 다시 시도한다 (#1300)."""
+    store = UnreadableNames(DeploymentStatus.LOST, times=2)
+    manager = _manager_on(workspace, docker, store)
+    record = await manager.deploy(TWO)
+    store.broken = True
+
+    with pytest.raises(AaestroError, match="names locked"):
+        await manager.teardown(record.deployment_id)
+
+    assert len(store.errors) == 2
+    assert store.get(record.deployment_id).status == DeploymentStatus.LOST
+
+
+async def test_a_failed_lost_write_alone_is_raised_and_never_ends_stopped(
+    workspace, docker, healthy, monkeypatch
+):
+    """앞선 실패 없이 남은 것만 있으면 `lost` 쓰기 오류가 올라간다 — `stopped` 로 닫지 않는다."""
+    store = RefusingStore(DeploymentStatus.LOST)
+    manager = _manager_on(workspace, docker, store)
+    record = await manager.deploy(TWO)
+
+    async def left(agent: str, deployment_id: str) -> bool:
+        return True
+
+    monkeypatch.setattr(manager, "_stop_sidecars", left)
+    with pytest.raises(AaestroError) as caught:
+        await manager.teardown(record.deployment_id)
+
+    assert caught.value is store.errors[-1]
+    assert store.get(record.deployment_id).status == DeploymentStatus.READY
+
+
 async def test_shutdown_lets_a_teardown_in_flight_finish_before_the_lifespan_ends(
     manager, monkeypatch
 ):
