@@ -18,6 +18,7 @@ import signal
 import threading
 import types
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -93,6 +94,10 @@ log = structlog.get_logger(__name__)
 # 질의는 나누지 않고 통째로 임베딩된다 — 글자당 토큰이 많은 글도 임베딩 입력 상한
 # (약 8k 토큰) 안에 들게 한다
 RECALL_QUERY_MAX_CHARS = 2000
+
+# 임베딩 endpoint 가 질의를 거절하면 반씩 줄여 다시 검색한다 — 2000 → 1000 → 500 → 250 (#1295)
+RECALL_QUERY_MAX_ATTEMPTS = 4
+EMBEDDING_REFUSED_STATUSES = frozenset({"400", "413", "422"})
 
 
 def load_manifest(path: Path) -> AgentManifest:
@@ -638,6 +643,56 @@ def _recall_policy(manifest: AgentManifest, registry: Any) -> Any:
     return MemorysetLoader(registry).load(spaces[0].ref).manifest.spec.recall
 
 
+def _recall_query_limit(manifest: AgentManifest, registry: Any) -> int:
+    """회상 질의의 글자 상한 — 선언된 임베딩 입력 상한 중 가장 작은 것을 따른다 (#1295).
+
+    여기서 보이는 것은 manifest 의 space 뿐이다 — group · global · run space 의 상한은
+    :func:`_search_shrinking` 이 거절을 받고 맞춘다.
+    """
+    from aaestro.modules.memoryset import MemorysetLoader
+
+    loader = MemorysetLoader(registry)
+    declared = (
+        loader.load(space.ref).manifest.spec.index.embedding.max_input_chars
+        for space in manifest.spec.memory.spaces
+    )
+    return min([RECALL_QUERY_MAX_CHARS, *(limit for limit in declared if limit is not None)])
+
+
+async def _search_shrinking(
+    search: Callable[[str], Awaitable[Any]], query: str, *, agent: str, task_id: str
+) -> str:
+    """회상 검색 — 임베딩이 질의를 거절하면 반으로 줄여 다시 검색한다 (#1295).
+
+    같은 요청의 재시도 (05 Retry Rules 1, tenacity) 가 아니라 입력을 바꾸는 축소다 — backoff 없음.
+    """
+    attempt = 1
+    while True:
+        try:
+            return str(await search(query))
+        except AaestroError as err:
+            refused = (
+                err.code == ErrorCode.MEM_003
+                and str(err.details.get("status")) in EMBEDDING_REFUSED_STATUSES
+            )
+            # 한 글자는 더 줄지 않는다 — 같은 요청을 되풀이하지 않는다
+            if not refused or attempt >= RECALL_QUERY_MAX_ATTEMPTS or len(query) <= 1:
+                raise
+            shorter = query[: len(query) // 2]
+            log.warning(
+                "recall query refused by the embedding endpoint, searching with a shorter one",
+                agent=agent,
+                task_id=task_id,
+                error_code=err.code,
+                attempt=attempt,
+                max_attempts=RECALL_QUERY_MAX_ATTEMPTS,
+                query_chars=len(query),
+                next_query_chars=len(shorter),
+            )
+            query = shorter
+            attempt += 1
+
+
 def _task_recall(
     manifest: AgentManifest, registry: Any, memory: Any, *, metrics: Metrics | None = None
 ) -> Any:
@@ -654,27 +709,30 @@ def _task_recall(
     if recall_for_task is None:
         return None
 
+    from aaestro.agentd.executor import encodable
+
+    limit = _recall_query_limit(manifest, registry)
+
     async def recall(task: TaskRequest, *, refine: Any = None) -> str:
         # 회상 질의는 태스크 입력이다 — 프롬프트 전체를 쓰면 템플릿 문구가
         # 검색을 지배한다
         # run 은 태스크마다 다르다 — 클라이언트에 두면 동시 태스크끼리 섞인다 (#610).
         # A2A 태스크는 레지스트리가 호출자의 run 참여를 확인했을 때만 run 을 싣는다 (#765)
-        query = json.dumps(task.input, ensure_ascii=False)
-        if len(query) > RECALL_QUERY_MAX_CHARS:
+        # 짝 없는 surrogate 는 치환한다 — 입력의 글자 하나로 회상이 실패하지 않게 (#1295)
+        query = encodable(json.dumps(task.input, ensure_ascii=False))
+        if len(query) > limit:
             log.warning(
                 "recall query truncated",
                 agent=manifest.name,
                 task_id=task.task_id,
                 original_chars=len(query),
-                limit=RECALL_QUERY_MAX_CHARS,
+                limit=limit,
             )
-            query = query[:RECALL_QUERY_MAX_CHARS]
-        run_id = task.memory_run_id
-        if refine is None:
-            context = str(await recall_for_task(query, policy=policy, run_id=run_id))
-        else:
-            # 회상 필터 (#596) — 결정 모델이 문턱을 넘은 기억을 예산 전에 거른다
-            context = str(await recall_for_task(query, policy=policy, run_id=run_id, refine=refine))
+            query = query[:limit]
+        # 회상 필터 (#596) — 결정 모델이 문턱을 넘은 기억을 예산 전에 거른다
+        filtered = {} if refine is None else {"refine": refine}
+        search = partial(recall_for_task, policy=policy, run_id=task.memory_run_id, **filtered)
+        context = await _search_shrinking(search, query, agent=manifest.name, task_id=task.task_id)
         if metrics is not None:
             # 태스크마다 한 번, 빈 회상은 0 — 주입량 추적 (09 Metrics)
             metrics.histogram("aaestro_memory_recall_injected_tokens").labels(

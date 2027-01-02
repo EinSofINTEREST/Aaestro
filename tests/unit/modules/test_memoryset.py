@@ -118,6 +118,25 @@ def test_zero_hybrid_weights_are_rejected(tmp_path):
     assert exc_info.value.code == "MOD_003"
 
 
+def test_embedding_input_limit_is_optional_and_loaded(tmp_path):
+    loader = _write_memoryset(tmp_path, "  scope: run\n" + INDEX + "      max_input_chars: 500\n")
+
+    embedding = loader.load("memorysets/custom@0.1.0").manifest.spec.index.embedding
+    assert embedding.max_input_chars == 500
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "true", "'500'", "500.0"])
+def test_embedding_input_limit_must_be_a_positive_integer(tmp_path, value):
+    loader = _write_memoryset(
+        tmp_path, "  scope: run\n" + INDEX + f"      max_input_chars: {value}\n"
+    )
+
+    with pytest.raises(AaestroError) as exc_info:
+        loader.load("memorysets/custom@0.1.0")
+
+    assert exc_info.value.code == "MOD_003"
+
+
 def test_invalid_scope_raises_mod_003(tmp_path):
     loader = _write_memoryset(tmp_path, "  scope: task\n" + INDEX)
 

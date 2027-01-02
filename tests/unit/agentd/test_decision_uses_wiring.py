@@ -27,7 +27,7 @@ from aaestro.memory.entry import MemoryEntry, MemoryKind, MemorySource
 from aaestro.modules.memoryset import RecallSpec
 from aaestro.observability.metrics import Metrics
 from aaestro.protocols.mcp.session import ToolResult
-from tests.fixtures.builders import async_render, make_task
+from tests.fixtures.builders import async_render, make_manifest, make_task
 from tests.fixtures.fake_decision import FakeDecisionModel
 from tests.fixtures.fake_model import FakeModel, FakeTools, calls, text
 from tests.fixtures.log_render import rendered
@@ -72,7 +72,7 @@ def memory_recall(monkeypatch):
     monkeypatch.setattr(
         agentd, "_recall_policy", lambda manifest, registry: RecallSpec(auto=True, k=5)
     )
-    return agentd._task_recall(None, None, access)
+    return agentd._task_recall(make_manifest(), None, access)
 
 
 def run(model, *, recall=None, decision=None, uses=USES, tools=None) -> Executor:
@@ -398,11 +398,11 @@ async def test_recall_filter_bug_still_screens_the_hits(monkeypatch):
     assert (line["decision_use"], line["error_code"]) == ("recall_filter", "DEC_001")
 
 
-async def test_task_recall_observes_the_injected_tokens_histogram(monkeypatch):
-    from types import SimpleNamespace
+PLANNER = make_manifest(metadata={"name": "planner"})
 
+
+async def test_task_recall_observes_the_injected_tokens_histogram(monkeypatch):
     from aaestro.observability.metrics import Metrics
-    from tests.fixtures.builders import make_task
 
     class Memory:
         async def recall_for_task(self, query, **_):
@@ -412,7 +412,7 @@ async def test_task_recall_observes_the_injected_tokens_histogram(monkeypatch):
         agentd, "_recall_policy", lambda manifest, registry: RecallSpec(auto=True, k=5)
     )
     metrics = Metrics()
-    recall = agentd._task_recall(SimpleNamespace(name="planner"), None, Memory(), metrics=metrics)
+    recall = agentd._task_recall(PLANNER, None, Memory(), metrics=metrics)
 
     await recall(make_task(input={"q": 1}))
 
@@ -423,10 +423,7 @@ async def test_task_recall_observes_the_injected_tokens_histogram(monkeypatch):
 
 
 async def test_task_recall_observes_zero_for_an_empty_recall(monkeypatch):
-    from types import SimpleNamespace
-
     from aaestro.observability.metrics import Metrics
-    from tests.fixtures.builders import make_task
 
     class Memory:
         async def recall_for_task(self, query, **_):
@@ -436,7 +433,7 @@ async def test_task_recall_observes_zero_for_an_empty_recall(monkeypatch):
         agentd, "_recall_policy", lambda manifest, registry: RecallSpec(auto=True, k=5)
     )
     metrics = Metrics()
-    recall = agentd._task_recall(SimpleNamespace(name="planner"), None, Memory(), metrics=metrics)
+    recall = agentd._task_recall(PLANNER, None, Memory(), metrics=metrics)
 
     await recall(make_task(input={"q": 1}))
 
@@ -446,11 +443,8 @@ async def test_task_recall_observes_zero_for_an_empty_recall(monkeypatch):
 
 
 async def test_task_recall_observes_the_shared_token_estimate(monkeypatch):
-    from types import SimpleNamespace
-
     from aaestro.memory import recall as recall_module
     from aaestro.observability.metrics import Metrics
-    from tests.fixtures.builders import make_task
 
     class Memory:
         async def recall_for_task(self, query, **_):
@@ -461,7 +455,7 @@ async def test_task_recall_observes_the_shared_token_estimate(monkeypatch):
     )
     monkeypatch.setattr(recall_module, "estimate_tokens", lambda value: 99)
     metrics = Metrics()
-    recall = agentd._task_recall(SimpleNamespace(name="planner"), None, Memory(), metrics=metrics)
+    recall = agentd._task_recall(PLANNER, None, Memory(), metrics=metrics)
 
     await recall(make_task(input={"q": 1}))
 

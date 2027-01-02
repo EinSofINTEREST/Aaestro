@@ -171,6 +171,7 @@ spec:
       provider: openai-compatible
       model: text-embedding-3-small   # 버전 고정 — 변경 시 재인덱싱 + version bump
       dimensions: 1536
+      # max_input_chars: 500     # 선택 — 모델의 입력 상한 (글자). auto-recall 질의만 자른다 (#1295)
     chunk:
       max_tokens: 400            # 장문 content 분할 단위
       overlap_tokens: 40
@@ -305,7 +306,8 @@ append() ──▶ 저장 (즉시 commit) ──▶ 인덱싱 큐 ──▶ embe
 ### Embedding Model Pinning
 
 1. Embedding 모델/차원은 memoryset 버전에 고정 — 모델 교체는 **version bump + 전체
-   재인덱싱** (혼합 임베딩 공간 금지)
+   재인덱싱** (혼합 임베딩 공간 금지). `max_input_chars` 는 질의에만 쓰여 더하거나 바꿔도 재인덱싱이 필요 없다 —
+   게시된 버전은 불변이므로 version bump (patch) 는 한다
 2. 재인덱싱은 저장소 worker 에서 직렬로 돌아 끝날 때까지 그 서비스의 검색 · append 가 기다린다 (감수한 한계, Write Path 5 와 같다) — 검색은 반쯤 바뀐 인덱스를 보지 않고, 완료 시 한 번에 바뀌며, 실패하면 구 인덱스가 그대로 남는다
 
 ## Retrieval API
@@ -420,9 +422,19 @@ agentd 가 태스크 프롬프트를 구성할 때:
 지시가 그 자리를 가리킨다, #446).
 
 1. **Auto-recall**: 태스크 진입 시 task input 기반 1회 자동 검색 — memoryset 의
-   `recall` 설정 (k, min_score, budget_tokens) 적용. 검색 질의는 태스크 입력의 JSON 이고 앞 2000자
+   `recall` 설정 (k, min_score, budget_tokens) 적용. 검색 질의는 태스크 입력의 JSON 이고 (짝 없는
+   surrogate 는 도구 결과와 같이 `?` 로 치환한다, #1295 — 명시적 검색의 `query` 는 그대로 `VAL_002`) 앞 2000자
    (`RECALL_QUERY_MAX_CHARS`) 까지만 쓴다 — 큰 입력이 Memory Service 의 본문 상한을 넘어 태스크를 실패시키지
    않게 (#1269). 값이 본문 상한보다 훨씬 작은 것은 질의를 나누지 않고 통째로 임베딩하기 때문이다 (임베딩 입력 상한 약 8k 토큰). 자르면 WARN `recall query truncated` (`original_chars` · `limit`, 질의 내용은 싣지 않는다)
+   - **임베딩 입력 상한** (#1295): manifest 가 부착한 memoryset 이 `index.embedding.max_input_chars` 를 선언하면 2000 과
+     선언값 중 가장 작은 것으로 자른다 (선언 없는 space 는 제한 없음). agentd 가 보는 것은 manifest 의 space 뿐이라
+     group · global · run space 의 선언은 반영되지 않는다. 그래도 임베딩 endpoint 가 질의를 거절하면 (`MEM_003`,
+     `details.status` 400 · 413 · 422) 반으로 줄여 최대 3번 다시 검색하고 (WARN, `attempt` · `max_attempts` 와 길이만), 그래도
+     실패하면 마지막 실패를 올린다. 입력을 바꾸는 축소라 05 의 재시도 (backoff) 가 아니다. 명시적 검색
+     (`memory_search` · HTTP) 은 자르지도 줄이지도 않는다. 거절된 시도마다 Memory Service 의 search `failed` 메트릭과
+     감사 줄이 하나씩 남는다 (축소로 성공한 회상도 `failed` 가 남는다) — `aaestro_memory_recall_injected_tokens` 는 성공한
+     태스크당 1회 그대로다. 한계: 입력 탓이 아닌 거절 (모델 이름 오류 등) 에서도 태스크마다 최대 4번 호출한다.
+     그 밖의 status 로 거절하는 endpoint 와 상한이 250자 미만인 모델은 `max_input_chars` 를 선언해야 한다
    - **회상 필터** (선택, manifest `spec.decision.recall_filter`): 검색 상위 k 를 결정 모델에
      "이 기억이 지금 태스크에 직접 쓸모가 있는가"(predicate) 로 **한 요청에** 묻고, `reject`
      는 뺀다. `uncertain` 은 `keep`(기본) — 검색 점수가 이미 통과시킨 것을 결정 모델이

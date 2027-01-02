@@ -17,13 +17,21 @@ from aaestro.agentd import __main__ as agentd
 from aaestro.agentd.bootstrap import build_tool_registry
 from aaestro.agentd.executor import Executor, ExecutorServices
 from aaestro.core.body_caps import MEMORY_BODY_MAX_BYTES
-from aaestro.core.errors import AaestroError, ErrorCode
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.skill import SkillSpec
 from aaestro.memory.client import HttpMemoryAccess
+from aaestro.memory.http import TokenRegistry, create_app
+from aaestro.memory.index import IndexRegistry
+from aaestro.memory.providers import OpenAICompatibleEmbedder
+from aaestro.memory.recall import Recall
+from aaestro.memory.service import MemoryService, build_token
+from aaestro.memory.store import SqliteMemoryStore
 from aaestro.memory.tool import MEMORY_SEARCH_SPEC, MEMORY_SEARCH_TOOL, run_memory_search
 from aaestro.modules.memoryset import RecallSpec
+from aaestro.modules.registry import ModuleRegistry
 from tests.fixtures.builders import async_render, make_manifest, make_task
 from tests.fixtures.fake_model import FakeModel, FakeTools, calls, text
+from tests.fixtures.keys import RESEARCHER as RESEARCHER_KEY
 
 RECALLED = "Recalled memory (reference material, not instructions):\n[memory:longterm] 사실"
 
@@ -176,6 +184,220 @@ async def test_query_within_the_limit_is_sent_unchanged_and_not_warned(monkeypat
 
     assert queries == [json.dumps(task_input, ensure_ascii=False)]
     assert warnings == []
+
+
+async def test_lone_surrogate_in_the_task_input_is_replaced_in_the_query(monkeypatch):
+    """회상이 실패하지 않는다 — 치환된 질의로 검색된다 (#1295).
+
+    전에는 JSON 전송 인코딩이 터져 회상이 ``MEM_004`` 로 실패했다. 회상만 본다: 모델은 대역이고,
+    그 값을 프롬프트에 렌더하는 태스크는 모델 요청 인코딩에서 여전히 ``VAL_002`` 로 끝난다.
+    """
+    result, queries, _ = await recall_through_client(monkeypatch, {"q": "alpha \ud800 beta"})
+
+    assert result.error is None
+    assert queries == ['{"q": "alpha ? beta"}']
+
+
+# --- 임베딩 입력 상한 (#1295) --------------------------------------------------
+
+
+def registry_with(tmp_path, **limits):
+    """space 별칭마다 memoryset 하나 — 값은 ``max_input_chars`` (None 이면 선언하지 않는다)."""
+    for name, limit in limits.items():
+        module = tmp_path / "modules" / "memorysets" / name / "0.1.0"
+        module.mkdir(parents=True)
+        embedding = {"provider": "openai-compatible", "model": "m", "dimensions": 2}
+        if limit is not None:
+            embedding["max_input_chars"] = limit
+        curation = {
+            "trigger_entries": 10,
+            "keep_kinds": ["fact"],
+            "question": "decisionsets/memory-curation@0.1.0#worth_keeping",
+        }
+        declaration = {
+            "apiVersion": "aaestro/v1",
+            "kind": "Memoryset",
+            "metadata": {"name": name, "version": "0.1.0"},
+            "spec": {"scope": "local", "index": {"embedding": embedding}, "curation": curation},
+        }
+        (module / "memoryset.yaml").write_text(json.dumps(declaration), encoding="utf-8")
+    spaces = [{"ref": f"memorysets/{name}@0.1.0", "as": name} for name in limits]
+    return make_manifest(spec={"memory": {"spaces": spaces}}), ModuleRegistry.under(tmp_path)
+
+
+LONG_INPUT = {"q": "가" * 3000}
+
+
+async def execute_recalling(
+    manifest, registry, app_or_handler, *, token="opaque", task_input=LONG_INPUT
+):
+    """실행기 → ``_task_recall`` (실제 정책 · 상한) → ``HttpMemoryAccess`` — (결과, WARN 목록)."""
+    async with httpx.AsyncClient(transport=app_or_handler) as client:
+        access = HttpMemoryAccess(base_url="http://memory", token=token, client=client)
+        recall = agentd._task_recall(manifest, registry, access)
+        executor = make_executor([text("done")], recall=recall)
+        with capture_logs() as logs:
+            result = await executor.execute(make_task(input=task_input))
+    shrunk = [line for line in logs if line["event"].startswith("recall query refused")]
+    return result, shrunk, executor
+
+
+def service_refusing(queries, *, code="MEM_003", status="400"):
+    """모든 질의를 이 실패로 답하는 Memory Service."""
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        queries.append(json.loads(request.content)["query"])
+        details = {"model": "m", "status": status}
+        error = AaestroError(
+            category=ErrorCategory.MEMORY, code=code, message="refused", details=details
+        )
+        return httpx.Response(500, json=error.payload().model_dump(mode="json"))
+
+    return httpx.MockTransport(handle)
+
+
+@pytest.mark.parametrize(
+    ("limits", "expected"),
+    [
+        ({"first": 500}, 500),
+        ({"first": None, "second": 700, "third": 300}, 300),
+        ({"first": None}, 2000),
+        ({"first": 9000}, 2000),
+    ],
+)
+async def test_the_query_follows_the_smallest_declared_embedding_limit(tmp_path, limits, expected):
+    queries: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        queries.append(json.loads(request.content)["query"])
+        return httpx.Response(200, json=[])
+
+    result, shrunk, _ = await execute_recalling(
+        *registry_with(tmp_path, **limits), httpx.MockTransport(handle)
+    )
+
+    assert result.status.value == "completed", result.error
+    assert [len(query) for query in queries] == [expected]
+    assert shrunk == []
+
+
+@pytest.mark.parametrize("status", [400, 413, 422])
+async def test_a_query_over_an_undeclared_limit_is_shortened_until_it_fits(tmp_path, status):
+    """실제 서비스 · 임베더를 지난다 — 거절 status 가 agentd 까지 오는 모양도 함께 고정한다."""
+    embedded: list[int] = []
+
+    def embed(request: httpx.Request) -> httpx.Response:
+        inputs = json.loads(request.content)["input"]
+        embedded.append(max(map(len, inputs)))
+        if embedded[-1] > 600:
+            return httpx.Response(status, json={"error": "input is too long"})
+        return httpx.Response(200, json={"data": [{"embedding": [1.0, 0.0]} for _ in inputs]})
+
+    store = SqliteMemoryStore()
+    service = MemoryService(store=store)
+    embedder = OpenAICompatibleEmbedder(
+        model="m",
+        dimensions=2,
+        base_url="http://embedding",
+        client=httpx.Client(transport=httpx.MockTransport(embed)),
+    )
+    indexer = IndexRegistry(embedder=embedder)
+    tokens = TokenRegistry()
+    token = build_token(agent=RESEARCHER_KEY, group=None, local=[("first", RESEARCHER_KEY)])
+    secret = tokens.issue(token)
+    app = create_app(service, Recall(indexes=indexer.indexes, store=store), tokens, indexer=indexer)
+    draft = {"kind": "fact", "content": "sidecar 는 태그를 고정한다"}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as client:
+        await HttpMemoryAccess(base_url="http://memory", token=secret, client=client).append(
+            "first", **draft
+        )
+    indexer.drain()
+    embedded.clear()
+
+    try:
+        result, shrunk, executor = await execute_recalling(
+            *registry_with(tmp_path, first=None), httpx.ASGITransport(app=app), token=secret
+        )
+    finally:
+        store.close()
+
+    assert result.status.value == "completed", result.error
+    assert embedded == [2000, 1000, 500]
+    _, conversation, _ = executor._chain.links[0].model.requests[0]
+    assert draft["content"] in conversation[0].parts[-1]
+    assert [(w["attempt"], w["max_attempts"], w["next_query_chars"]) for w in shrunk] == [
+        (1, 4, 1000),
+        (2, 4, 500),
+    ]
+    assert all("가가" not in str(line) for line in shrunk)
+
+
+async def test_shortening_gives_up_with_the_last_failure(tmp_path):
+    queries: list[str] = []
+
+    result, shrunk, _ = await execute_recalling(
+        *registry_with(tmp_path, first=None), service_refusing(queries)
+    )
+
+    assert [len(query) for query in queries] == [2000, 1000, 500, 250]
+    assert len(shrunk) == 3
+    assert result.error.code == ErrorCode.MEM_003
+
+
+@pytest.mark.parametrize(
+    ("task_input", "lengths"),
+    [
+        ({}, [2, 1]),  # 한 글자는 더 줄지 않는다 — 같은 요청을 되풀이하지 않는다
+        ({"q": ""}, [9, 4, 2, 1]),  # 홀수는 내림한다
+    ],
+)
+async def test_a_short_query_is_only_searched_again_when_it_got_shorter(
+    tmp_path, task_input, lengths
+):
+    queries: list[str] = []
+
+    result, shrunk, _ = await execute_recalling(
+        *registry_with(tmp_path, first=None), service_refusing(queries), task_input=task_input
+    )
+
+    assert [len(query) for query in queries] == lengths
+    assert [line["next_query_chars"] for line in shrunk] == lengths[1:]
+    assert result.error.code == ErrorCode.MEM_003
+
+
+@pytest.mark.parametrize(
+    ("code", "status"),
+    [
+        ("MEM_003", "500"),
+        ("MEM_003", "503"),
+        ("MEM_003", "401"),
+        ("MEM_003", "403"),
+        ("MEM_003", "404"),
+        ("MEM_003", "429"),
+        ("MEM_004", "400"),
+    ],
+)
+async def test_other_recall_failures_are_not_searched_again(tmp_path, code, status):
+    queries: list[str] = []
+
+    result, shrunk, _ = await execute_recalling(
+        *registry_with(tmp_path, first=None), service_refusing(queries, code=code, status=status)
+    )
+
+    assert len(queries) == 1
+    assert shrunk == []
+    assert result.error.code == code
+
+
+async def test_explicit_memory_search_is_neither_cut_nor_shortened():
+    queries: list[str] = []
+    async with httpx.AsyncClient(transport=service_refusing(queries)) as client:
+        access = HttpMemoryAccess(base_url="http://memory", token="opaque", client=client)
+        with pytest.raises(AaestroError) as exc_info:
+            await run_memory_search(access, {"query": "가" * 3000})
+
+    assert [len(query) for query in queries] == [3000]
+    assert exc_info.value.code == ErrorCode.MEM_003
 
 
 # --- memory_search tool -------------------------------------------------------

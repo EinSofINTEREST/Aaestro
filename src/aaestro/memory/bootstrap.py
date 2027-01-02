@@ -112,7 +112,11 @@ def _embedding_source(
         index = loader.load(ref).manifest.spec.index
         if embedding is None:
             embedding, chunk, chosen = index.embedding, index.chunk, ref
-        elif index.embedding != embedding:
+        # 질의 상한은 벡터 공간을 바꾸지 않는다 (#1295)
+        elif (
+            index.embedding.model_copy(update={"max_input_chars": embedding.max_input_chars})
+            != embedding
+        ):
             # 재인덱싱 없이 섞으면 두 벡터 공간이 한 인덱스에 들어간다
             log.warning(
                 "memoryset declares a different embedding",

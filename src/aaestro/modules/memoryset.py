@@ -39,6 +39,7 @@ class EmbeddingSpec(BaseModel):
     """Embedding model pinning.
 
     임베딩 모델 고정 — 변경은 version bump + 전체 재인덱싱을 수반한다.
+    ``max_input_chars`` 만은 auto-recall 질의를 자르는 데만 쓰여 재인덱싱이 필요 없다 (#1295).
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -46,6 +47,7 @@ class EmbeddingSpec(BaseModel):
     provider: str
     model: str
     dimensions: int = Field(gt=0)
+    max_input_chars: int | None = Field(default=None, gt=0, strict=True)
 
 
 class ChunkSpec(BaseModel):

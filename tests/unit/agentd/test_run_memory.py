@@ -22,7 +22,7 @@ from aaestro.memory.client import MEMORY_RUN_HEADER, HttpMemoryAccess
 from aaestro.memory.tool import MEMORY_SEARCH_TOOL
 from aaestro.modules.memoryset import RecallSpec
 from aaestro.modules.registry import ModuleRegistry
-from tests.fixtures.builders import async_render, make_task
+from tests.fixtures.builders import async_render, make_manifest, make_task
 from tests.fixtures.fake_model import FakeModel, text
 from tests.fixtures.keys import PLANNER, RESEARCH_PIPELINE, RESEARCHER
 from tests.unit.memory.test_run_header import REPO_ROOT, fact, watched
@@ -152,7 +152,7 @@ async def recalled_run(monkeypatch, refine, **task) -> str | None:
     monkeypatch.setattr(
         agentd, "_recall_policy", lambda manifest, registry: RecallSpec(auto=True, k=5)
     )
-    recall = agentd._task_recall(None, None, Memory())
+    recall = agentd._task_recall(make_manifest(), None, Memory())
     await recall(make_task(run_id="run-a", **task), refine=refine)
     assert len(seen) == 1
     return seen[0]

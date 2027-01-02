@@ -398,7 +398,13 @@ Answer it.
 
 Memoryset 은 memory space 의 정책을 고정합니다: scope (`run | local | group | global`),
 임베딩 모델(버전 고정), 청킹, 하이브리드 검색 가중치, 정리 (`curation` — 결정 모델 판정으로만 정리하며 TTL 은 없다), recall 기본값
-(k, 최소 점수, 토큰 예산). `recall.k` 는 Memory Service 검색 상한인 200 까지다 (넘으면 `MOD_003`). 부착 위치는 scope 와 일치해야 합니다: manifest(local),
+(k, 최소 점수, 토큰 예산). `recall.k` 는 Memory Service 검색 상한인 200 까지다 (넘으면 `MOD_003`).
+`index.embedding.max_input_chars` (선택, 양의 정수) 는 임베딩 모델의 입력 상한을 글자 수로 선언합니다: 늘 2000자에서 자르는 auto-recall 질의를
+에이전트 manifest 의 memoryset 들이 선언한 값 중 가장 작은 것으로 자릅니다. group · global · 그래프 space 에 선언한 상한은 에이전트가 보지 못합니다.
+그래도 임베딩 endpoint 가 질의를 거절하면 (`400` · `413` · `422`) auto-recall 이 질의를 반으로 줄여 최대 세 번 다시 검색합니다. 명시적 검색은 자르지 않습니다.
+거절된 시도마다 Memory Service 에 검색 `failed` 메트릭과 감사 줄이 하나씩 남습니다 — 줄인 질의가 성공해도 남습니다. 입력 탓이 아닌 거절 (모델 이름 오류 등) 에서도
+태스크마다 최대 네 번 호출합니다. 그 밖의 status 로 거절하는 endpoint 와 상한이 250자 미만인 모델은 `max_input_chars` 를 선언합니다.
+태스크 입력의 짝 없는 surrogate 는 auto-recall 질의에서 `?` 로 치환하고, 그것이 든 명시적 검색은 거절합니다 (`VAL_002`). 부착 위치는 scope 와 일치해야 합니다: manifest(local),
 그래프(run), `groups/<name>.yaml`(group), `groups/global.yaml`(global).
 배포 검증이 이를 강제합니다 (불일치는 `MOD_003`, 해석되지 않는 그룹 · 그래프 space 는 `MOD_001`).
 또한 `service` 그래프가 `curation` 없는 run scope memoryset 을 부착하면 거절하고, 영구 스코프 (local · group · global) 도 `curation` 이 필수입니다.
@@ -1304,7 +1310,7 @@ state 는 태스크 입력과 호출의 이름 · 인자뿐이고 provider 의 s
   (예: skillset `requires.env` ⊆ agent `env_allowlist`)
 - Breaking change 기준 (semver): tool 이름/시그니처 변경·삭제, 필수 프롬프트 변수
   변경 → **major**; 하위 호환 추가 → minor; 그래프 state schema 변경 → major;
-  임베딩 모델 변경 → minor 이상 + 전체 재인덱싱;
+  임베딩 모델 변경 → minor 이상 + 전체 재인덱싱 (`max_input_chars` 만 바꾸면 patch, 재인덱싱 없음);
   스킬팩: skill 삭제 · 이름 변경 → **major**, skill 추가 · `description` 변경 → minor,
   본문 · 참조 · 스크립트 수정 → patch
 - 에이전트 · 그래프의 `metadata.display_name` 만 변경 → patch

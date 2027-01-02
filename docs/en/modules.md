@@ -444,7 +444,15 @@ render rules is tracked by the framework version.
 A memoryset pins the policy of a memory space: scope (`run | local | group | global`),
 embedding model (fixed per version), chunking, hybrid search weights, curation (decision-model
 judged cleanup — there is no TTL), and recall defaults (k, min score, token budget). `recall.k` is capped at 200, the Memory
-Service search limit (`MOD_003` above it). Attachment location must match the
+Service search limit (`MOD_003` above it). `index.embedding.max_input_chars` (optional, a positive integer) declares
+the embedding model's input limit in characters: the auto-recall query, always cut at 2000 characters, is cut at the
+smallest value declared by the memorysets in the agent's manifest. Limits declared on group, global or graph spaces
+are not visible to the agent. If the embedding endpoint still refuses the query (`400`, `413` or `422`), auto-recall halves
+it and searches again, up to three times. Explicit searches are never cut. Each refused attempt leaves one `failed`
+search metric and audit line in the Memory Service, even when a shorter query then succeeds. One of these refusals
+caused by something else (e.g. a wrong model name) also costs up to four calls per task. Declare `max_input_chars` for an endpoint that
+refuses with any other status and for a model whose limit is below 250 characters. An unpaired surrogate in the task
+input is replaced with `?` in the auto-recall query; an explicit search that contains one is refused (`VAL_002`). Attachment location must match the
 scope: manifest (local), graph (run), `groups/<name>.yaml` (group),
 `groups/global.yaml` (global).
 Deploy validation enforces it (`MOD_003` on a mismatch, `MOD_001` for a group or graph space that
@@ -1455,7 +1463,8 @@ each other. Resource lookup resolves **local > group > global**.
   (e.g. skillset `requires.env` ⊆ agent `env_allowlist`)
 - Breaking-change guide (semver): tool rename/signature change/removal and required
   prompt-variable changes → **major**; backward-compatible additions → minor;
-  graph state schema changes → major; embedding model changes → minor+ with full reindex;
+  graph state schema changes → major; embedding model changes → minor+ with full reindex
+  (`max_input_chars` alone → patch, no reindex);
   skillpack: removing or renaming a skill → **major**, adding a skill or changing a
   `description` → minor, body/reference/script edits → patch
 - Changing only `metadata.display_name` of an agent or graph → patch
