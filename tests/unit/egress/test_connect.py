@@ -521,8 +521,27 @@ async def test_an_unencodable_host_is_refused_without_the_registry_or_a_connecti
         ("xn--bcher-kva.example:443", "xn--bcher-kva.example"),
         ("93.184.216.34:8443", "93.184.216.34:8443"),
         ("[2606:2800:220:1::1]:443", "2606:2800:220:1::1"),
+        # 레지스트리가 선언 · 규칙과 같은 이름으로 판정한다 (#1312)
+        ("evªil.example:443", "evail.example"),
+        ("1572395042:443", "93.184.216.34"),
+        ("0x5DB8D822:8443", "93.184.216.34:8443"),
+        ("0135.0270.0330.042:443", "93.184.216.34"),
+        ("[2606:2800:220:1:0:0::1]:443", "2606:2800:220:1::1"),
+        ("1.2.3.4.example:443", "1.2.3.4.example"),
     ],
-    ids=["63-label", "end-dot", "punycode", "ipv4-port", "ipv6"],
+    ids=[
+        "63-label",
+        "end-dot",
+        "punycode",
+        "ipv4-port",
+        "ipv6",
+        "compat-letter",
+        "decimal",
+        "hex",
+        "octal",
+        "long-ipv6",
+        "name-like-address",
+    ],
 )
 async def test_an_encodable_host_is_still_decided_and_tunnelled(authority, target):
     registry = Registry()
@@ -544,7 +563,8 @@ async def test_an_encodable_host_is_still_decided_and_tunnelled(authority, targe
     ("host", "status", "asked"),
     [
         ("한글.example", 400, []),  # 풀린 글자에 제어 문자가 섞여 target 규칙에 걸린다
-        ("bücher.example", 403, ["bã¼cher.example"]),  # 다른 이름으로 판정된다
+        # 다른 이름으로 판정된다
+        ("bücher.example", 403, ["bã¼cher.example".encode("idna").decode()]),
     ],
 )
 async def test_a_utf8_host_is_never_taken_for_the_name_it_spells(host, status, asked):
@@ -562,10 +582,38 @@ async def test_a_utf8_host_is_never_taken_for_the_name_it_spells(host, status, a
     assert opened == []
 
 
+@pytest.mark.parametrize("host", ["evªil.example", "ev\xadail.example", "a´b.example"])
+async def test_the_recorded_name_is_the_one_connected_to(host):
+    """로그가 선언할 이름을 말한다 — 지워지는 글자 · 공백이 드는 이름은 400 이다 (#1312)."""
+    registry = Registry()
+    resolved: list[str] = []
+
+    async def resolver(name, port):
+        resolved.append(name)
+        return []
+
+    proxy = ConnectProxy(access=registry, mode=EgressMode.RECORD, resolver=resolver)
+    async with running(proxy) as port:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        auth = "Proxy-Authorization: Bearer cred-researcher"
+        with structlog.testing.capture_logs() as logs:
+            writer.write(f"CONNECT {host}:443 HTTP/1.1\r\n{auth}\r\n\r\n".encode("latin-1"))
+            answer = (await reader.read()).decode()
+        writer.close()
+
+    named = ["evail.example"] if "ª" in host else []
+    assert [e["target"] for e in logs if e["event"] == "egress denied but recorded only"] == named
+    assert resolved == named
+    assert answer.startswith("HTTP/1.1 400 ") is not bool(named)
+
+
 # --- 사설 주소 --------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("address", ["10.0.0.5", "127.0.0.1", "169.254.169.254", "::1", "fd00::1"])
+@pytest.mark.parametrize(
+    "address",
+    ["10.0.0.5", "127.0.0.1", "169.254.169.254", "::1", "fd00::1", "64:ff9b::7f00:1"],
+)
 async def test_an_allowed_name_that_resolves_to_a_private_address_is_refused(address):
     """허용된 이름이 사설 주소로 풀리면 프록시가 에이전트 대신 내부망에 닿는다 (DNS rebinding)."""
     registry = Registry()
@@ -602,6 +650,16 @@ async def test_a_listed_private_destination_is_reachable():
 def test_public_addresses_are_told_apart():
     assert is_public(PUBLIC) and is_public("2606:4700::1111")
     assert not any(is_public(a) for a in ["10.1.2.3", "192.168.0.1", "100.64.0.1", "0.0.0.0"])  # noqa: S104
+
+
+def test_an_address_with_an_ipv4_inside_is_judged_by_the_ipv4():
+    """NAT64 게이트웨이가 ``64:ff9b::a.b.c.d`` 를 ``a.b.c.d`` 로 보낸다 (#1312)."""
+    assert is_public("64:ff9b::8.8.8.8") and is_public("::ffff:8.8.8.8")
+    for inside in ["127.0.0.1", "10.0.0.5", "169.254.169.254", "100.64.0.1", "224.0.0.1"]:
+        assert not is_public(f"64:ff9b::{inside}"), inside
+        assert not is_public(f"::ffff:{inside}"), inside
+    # 6to4 · Teredo · 지역용 NAT64 대역은 안의 주소와 무관하게 공개 대역이 아니다
+    assert not any(is_public(a) for a in ["2002:7f00:1::", "2001:0:1::1", "64:ff9b:1::7f00:1"])
 
 
 # --- 예약 이름 (#361 리뷰) -----------------------------------------------------------

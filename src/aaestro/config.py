@@ -727,7 +727,9 @@ class DecisionProviderConfig(BaseModel):
         # 스킴 · 호스트 · 포트 · 자격은 MCP url 과 같은 검사 — 자격은 프록시가 주입한다
         require_http_url(self.base_url, what, credentials_hint="the egress proxy injects them")
         parts = split_url(self.base_url)
-        if parts is None or parts.query or parts.fragment:  # None 은 위 검사가 이미 거절했다
+        # 빈 쿼리 · 조각은 urlsplit 이 없는 것과 같게 읽지만 뒤에 붙인 API 경로를 삼킨다 (#1312).
+        # None 은 위 검사가 이미 거절했다
+        if parts is None or "?" in self.base_url or "#" in self.base_url:
             raise ValueError(f"{what} must not carry a query or fragment")
         # 어댑터가 /v1/... 을 붙인다 — 그 밖의 경로는 프록시 prefix 일 수 있어 둔다
         if parts.path.rstrip("/").endswith("/v1"):

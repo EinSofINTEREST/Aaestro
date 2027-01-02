@@ -382,19 +382,103 @@ def test_a_grant_with_an_empty_port_opens_the_default_https_target(registry, ste
     [
         ("[::1]:", "::1"),
         ("2001:db8::", "2001:db8::"),  # 대괄호 없는 IPv6 의 끝 콜론은 주소의 일부다
-        ("evil.example::", "evil.example::"),
-        ("한글.example::", "xn--bj0bj06e.example::"),
-        (":", ":"),  # 빈 호스트 — 어떤 판정과도 맞지 않는다
-        (":443", ""),
         ("evil.example：8443", "evil.example:8443"),
         ("[::1]：8443", "::1:8443"),
-        ("：", ":"),
-        # 글자 하나가 콜론 여럿이 되는 것은 포트 구분자가 아니다 — 어떤 URL 도 이 이름을 대지 못한다
-        ("evil.example⩴443", "evil.example::=443"),
+        ("[fe80::1%ｌｏ]", "fe80::1%lo"),  # 대괄호 안의 zone 이름도 URL 과 같은 이름이 된다
+        ("[fe80::1%ｌｏ]:8443", "fe80::1%lo:8443"),
+        ("evil.example:65535", "evil.example:65535"),
+        ("_dmarc.evil.example", "_dmarc.evil.example"),
     ],
 )
 def test_only_the_empty_port_of_a_host_is_dropped(written, target):
     assert declared_egress_target(written) == target
+
+
+@pytest.mark.parametrize("record", ["ask", "revoke", "grant"])
+@pytest.mark.parametrize(
+    "written",
+    [
+        "evil.example:443:", "evil.example::", "한글.example::", "[::1", "[::1]x", "::1]",
+        ":", ":443", "：", "[]:443", ".", ".:443",
+        "evil.example⩴443",  # 글자 하나가 콜론 여럿이 된다 — 어떤 URL 도 이 이름을 대지 못한다
+        "evil.example:https", "evil.example:0", "evil.example:65536", "evil.example:-1",
+        "https://evil.example/mcp", "evil.example/mcp", "user@evil.example",
+        "1:2:3", "a..b", "a" * 64 + ".example", "한" * 60 + ".example",
+        "ev\\105l.example", "ｅv\\105l.example",  # 해석기가 이스케이프를 푼다 (#1301)
+        "a¨b.example",  # NFKC 로 공백이 든다
+    ],
+)  # fmt: skip
+def test_a_rule_target_that_is_not_a_host_is_refused_not_recorded(
+    registry, steward, written, record
+):
+    """기록하면 어떤 판정과도 맞지 않는다 — 운영자는 막았다고 믿는다 (#1312)."""
+    with pytest.raises(AaestroError) as caught:
+        if record == "grant":
+            registry.grant(
+                steward, WORKER, ResourceKind.EGRESS, written,
+                ttl_s=300, reason="r", requested_by=WORKER,
+            )  # fmt: skip
+        else:
+            getattr(registry, record)(WORKER, ResourceKind.EGRESS, written, reason="r")
+
+    err = caught.value
+    assert err.code == ErrorCode.VAL_002
+    # 받은 값은 싣지 않는다
+    assert err.message == "egress target must be host or host:port"
+    assert err.details == {"resource": "egress", "field": "target"}
+    assert err.__cause__ is None and err.__context__ is None
+    assert registry.store.rules(WORKER) == []
+
+
+_SPELLINGS = ["1572395042", "0x5DB8D822", "0135.0270.0330.042", "93.12113954", "１572395042"]
+
+
+@pytest.mark.parametrize(
+    ("host", "rules", "target"),
+    [(s, ["93.184.216.34", *_SPELLINGS], "93.184.216.34") for s in [*_SPELLINGS, "93.184.216.34"]]
+    + [
+        (f"[{s}]", ["2001:db8::1", "[2001:db8:0:0::1]", "2001:0DB8::0001"], "2001:db8::1")
+        for s in ["2001:db8:0:0::1", "2001:DB8::1"]
+    ],
+)
+@pytest.mark.parametrize("port", ["", ":8443"])
+def test_a_rule_on_an_address_covers_every_spelling_of_it(
+    registry, workspace, host, rules, target, port
+):
+    """해석기는 숫자 하나 · 16진 · 8진도 주소로 읽는다 — 표준형으로 회수해도 막혀야 한다 (#1312)."""
+    target += port
+    registry.baselines = {
+        ResourceKind.EGRESS: declare_mcp(workspace, f"https://{host}{port}/mcp"),
+    }
+    assert registry.decide(WORKER, ResourceKind.EGRESS, target).outcome is Outcome.ALLOW
+
+    for written in rules:
+        spelled = f"[{written.strip('[]')}]{port}" if port and ":" in written else written + port
+        rule = registry.revoke(WORKER, ResourceKind.EGRESS, spelled, reason="r")
+        assert rule.target == target
+        assert registry.decide(WORKER, ResourceKind.EGRESS, target).outcome is Outcome.DENY
+        registry.lift(rule.rule_id)
+
+
+def test_a_numeric_address_in_runtime_egress_is_declared_by_its_standard_form(workspace):
+    document = agent(WORKER)
+    # 63자를 넘는 레이블은 CONNECT 가 거절한다 — 그 선언 하나로 나머지 판정이 터지지 않는다
+    document["spec"]["runtime"] = {"egress": ["0x5db8d822:8443", "a" * 64, "api.x"]}
+    write(workspace / "agents" / WORKER / "manifest.yaml", document)
+
+    declared = EgressBaseline(Catalog.under(workspace)).declared_for(WORKER)
+
+    assert declared == [("93.184.216.34:8443", None), ("api.x", None)]
+
+
+@pytest.mark.parametrize(
+    "host",
+    ["1.2.3.4.example", "093.184.216.34", "4294967296", "1.2.3.256", "1.2.3.4.5", "1e3", "0x",
+     "0xg", "fe80:0::1%lo"],
+)  # fmt: skip
+def test_a_host_the_resolver_looks_up_as_a_name_keeps_its_spelling(host):
+    """zone 이 붙은 주소도 적힌 대로다 — 해석기의 답에는 zone 이 없다."""
+    assert egress_target(host) == host
 
 
 def test_a_rule_and_a_url_name_the_same_host_for_every_bmp_character():
@@ -409,23 +493,7 @@ def test_a_rule_and_a_url_name_the_same_host_for_every_bmp_character():
     assert differing == []
 
 
-@pytest.mark.parametrize(
-    ("written", "target"),
-    [
-        ("한" * 60 + ".example", "한" * 60 + ".example"),
-        ("[fe80::1%ｌｏ]", "fe80::1%lo"),  # 대괄호 안의 zone 이름도 URL 과 같은 이름이 된다
-        ("[fe80::1%ｌｏ]:8443", "fe80::1%lo:8443"),
-    ],
-)
-def test_a_non_ascii_egress_rule_that_is_not_a_name_is_not_encoded(registry, written, target):
-    assert registry.revoke(WORKER, ResourceKind.EGRESS, written, reason="r").target == target
-
-
-@pytest.mark.parametrize("record", ["ask", "revoke"])
-@pytest.mark.parametrize("written", ["ev\\105l.example", "ｅv\\105l.example"])
-def test_an_escaped_spelling_is_neither_declared_nor_a_name_for_another_host(
-    registry, workspace, written, record
-):
+def test_an_escaped_spelling_is_not_declared(registry, workspace):
     """``evil.example`` 의 회수를 비껴가던 표기 — 선언이 아무 목적지도 열지 않는다 (#1301)."""
     baseline = declare_mcp(workspace, "https://ev\\105l.example/mcp")
     registry.baselines = {ResourceKind.EGRESS: baseline}
@@ -433,14 +501,6 @@ def test_an_escaped_spelling_is_neither_declared_nor_a_name_for_another_host(
     assert baseline.declared_for(WORKER) == []
     decision = registry.decide(WORKER, ResourceKind.EGRESS, "ev\\105l.example")
     assert decision.outcome is Outcome.DENY
-    rule = getattr(registry, record)(WORKER, ResourceKind.EGRESS, written, reason="r")
-    assert rule.target == written
-
-
-def test_an_egress_target_with_a_non_numeric_port_is_kept_as_given(registry):
-    rule = registry.revoke(WORKER, ResourceKind.EGRESS, "api.x:https", reason="r")
-
-    assert rule.target == "api.x:https"
 
 
 def test_an_ask_survives_reopening_the_sqlite_store(workspace, tmp_path, clock):

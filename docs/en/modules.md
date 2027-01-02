@@ -1391,7 +1391,7 @@ spec:
 
 Providers live in the configuration, one entry per name with an adapter `kind` (an unknown `kind`
 is `CFG_001`). A server with the Jev wire format (Posek, for example) is `kind: jev` with its own
-`base_url`; an `http` URL needs `allow_plaintext: true`:
+`base_url` — a query or fragment in it, even an empty one (`https://h?`), is `CFG_001`; an `http` URL needs `allow_plaintext: true`:
 
 ```yaml
 decision:
